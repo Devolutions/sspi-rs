@@ -164,7 +164,7 @@ impl AsRepSessionKeyExtractor<'_> {
 
                 use crate::pk_init::{
                     KeyAgreement, Wrapper, check_kdc_dh_key_info_nonce, extract_server_dh_public_key,
-                    extract_server_ecdh_public_key,
+                    extract_server_ecdh_public_key, validate_dh_public_key,
                 };
                 use crate::pku2u::{extract_pa_pk_as_rep, extract_server_nonce};
                 use crate::{Error, ErrorKind, check_if_empty};
@@ -198,6 +198,7 @@ impl AsRepSessionKeyExtractor<'_> {
                         verify_kdc_reply(&signed_data, ca_cert.as_ref(), *enforce_ca_cert, *now)?;
                         check_kdc_dh_key_info_nonce(&signed_data, nonces.pk_authenticator)?;
                         let public_key = extract_server_dh_public_key(&signed_data, Some(*now))?;
+                        validate_dh_public_key(&public_key, &dh_parameters.modulus)?;
                         dh_parameters.other_public_key = Some(public_key);
 
                         generate_key(
