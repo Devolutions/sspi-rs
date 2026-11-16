@@ -127,6 +127,24 @@ pub fn extract_certificate_by_thumbprint(thumbprint: &[u8]) -> Result<(Vec<u8>, 
     Ok((raw_cert.to_vec(), picky_asn1_der::from_bytes(&raw_cert)?))
 }
 
+/// Owns a CSP context handle and releases it on drop.
+///
+/// UNTESTED: each acquired handle must be released exactly once and never used afterwards.
+/// A context that is released and then used (or released twice) is a use-after-free in the CSP.
+/// When changing code that holds a `CryptContext`, never call `CryptReleaseContext` on its handle directly.
+struct CryptContext(HCRYPTPROV);
+
+impl Drop for CryptContext {
+    fn drop(&mut self) {
+        // SAFETY:
+        // - The handle was obtained from a successful `CryptAcquireContextW` function call and is released only here.
+        // - `dwFlags` parameter is reserved for future use and must be zero.
+        if let Err(err) = unsafe { CryptReleaseContext(self.0, 0) } {
+            warn!(error = ?err, "Failed to release the crypto context");
+        }
+    }
+}
+
 #[instrument(level = "trace", ret)]
 fn acquire_key_container_context(key_container_name: &str) -> Result<HCRYPTPROV> {
     let mut container_name = key_container_name
@@ -312,16 +330,17 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
             format!("failed acquire crypt context handle: {err:?}"),
         ));
     }
+    let crypt_context = CryptContext(crypt_context_handle);
 
     let mut key_container_name_len = 0;
     let mut is_first = true;
     loop {
         // SAFETY:
-        // - `crypt_context_handle` is obtained from the successful `CryptAcquireContextW` function call.
+        // - `crypt_context` holds a handle obtained from the successful `CryptAcquireContextW` function call.
         // - `key_container_name_len` is a local variable.
         if let Err(_err) = unsafe {
             CryptGetProvParam(
-                crypt_context_handle,
+                crypt_context.0,
                 PP_ENUMCONTAINERS,
                 None,
                 &mut key_container_name_len,
@@ -334,12 +353,12 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
         let mut key_container_name = vec![0; key_container_name_len.try_into()?];
 
         // SAFETY:
-        // - `crypt_context_handle` is obtained from the successful `CryptAcquireContextW` function call.
+        // - `crypt_context` holds a handle obtained from the successful `CryptAcquireContextW` function call.
         // - `key_container_name` is a locally allocated buffer sufficient length (length was obtained using the `CryptGetProvParam` call above).
         // - `key_container_name_len` is a local variable.
         if let Err(_err) = unsafe {
             CryptGetProvParam(
-                crypt_context_handle,
+                crypt_context.0,
                 PP_ENUMCONTAINERS,
                 Some(key_container_name.as_mut_ptr()),
                 &mut key_container_name_len,
@@ -367,20 +386,8 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
         if let Ok(certificate) = unsafe { get_key_container_certificate(context) }
             && certificate.tbs_certificate.serial_number.0 == cert_serial_number
         {
-            // SAFETY: `crypt_context_handle` is obtained from the successful `CryptAcquireContextW` function call.
-            let reader_name = unsafe { get_reader_name(crypt_context_handle) };
-
-            // SAFETY:
-            // - The `crypt_context_handle` was obtained using successful `CryptAcquireContextW` function call.
-            // - `dwFlags` parameter is reserved for future use and must be zero.
-            if let Err(err) = unsafe { CryptReleaseContext(crypt_context_handle, 0) } {
-                return Err(Error::new(
-                    ErrorKind::InternalError,
-                    format!("failed to release the crypto context: {err:?}"),
-                ));
-            }
-
-            let reader_name = match reader_name {
+            // SAFETY: `crypt_context` holds a handle obtained from the successful `CryptAcquireContextW` function call.
+            let reader_name = match unsafe { get_reader_name(crypt_context.0) } {
                 Ok(reader_name) => reader_name,
                 Err(err) => {
                     error!(?err);
@@ -395,16 +402,6 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
                 csp_name: CSP_NAME.to_owned(),
             });
         }
-    }
-
-    // SAFETY:
-    // - The `crypt_context_handle` was obtained using successful `CryptAcquireContextW` function call.
-    // - `dwFlags` parameter is reserved for future use and must be zero.
-    if let Err(err) = unsafe { CryptReleaseContext(crypt_context_handle, 0) } {
-        return Err(Error::new(
-            ErrorKind::InternalError,
-            format!("failed to release the crypto context: {err:?}"),
-        ));
     }
 
     Err(Error::new(ErrorKind::InternalError, "Cannot get smart card info"))
