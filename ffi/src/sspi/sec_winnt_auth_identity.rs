@@ -81,6 +81,41 @@ pub unsafe fn get_auth_data_identity_version_and_flags(p_auth_data: *const c_voi
     }
 }
 
+/// Owns the packed credentials buffer returned by `CredUIPromptForWindowsCredentialsW`.
+///
+/// The buffer holds the user's password, so it is wiped before it is freed with `CoTaskMemFree`, as the function
+/// documentation requires.
+///
+/// UNTESTED: the buffer must be wiped and freed on every path, including unpacking errors.
+/// Otherwise, the plaintext password leaks and stays in process memory.
+/// When changing the prompt code, keep the buffer in this guard until unpacking is done.
+#[cfg(feature = "tsssp")]
+struct PromptedCredentials {
+    buffer: *mut c_void,
+    len: u32,
+}
+
+#[cfg(feature = "tsssp")]
+impl Drop for PromptedCredentials {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoTaskMemFree;
+
+        let buffer = self.buffer.cast::<u8>();
+        // `u32` always fits in `usize` on Windows targets.
+        let len = usize::try_from(self.len).unwrap_or_default();
+        for i in 0..len {
+            // SAFETY: `CredUIPromptForWindowsCredentialsW` returned `buffer` with room for `len` bytes.
+            let byte = unsafe { buffer.add(i) };
+            // SAFETY: `byte` lies within the buffer.
+            // A volatile write keeps the compiler from eliding the wipe of memory that is freed next.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+
+        // SAFETY: `CredUIPromptForWindowsCredentialsW` allocates the buffer with `CoTaskMemAlloc`.
+        unsafe { CoTaskMemFree(Some(self.buffer.cast_const())) };
+    }
+}
+
 /// The only one purpose of this function is to handle CredSSP credentials passed into the AcquireCredentialsHandle function.
 ///
 /// # Safety
@@ -155,10 +190,15 @@ unsafe fn credssp_auth_data_to_identity_buffers(p_auth_data: *const c_void) -> R
                 ));
             }
 
+            let out_buffer = PromptedCredentials {
+                buffer: out_buffer,
+                len: out_buffer_size,
+            };
+
             // SAFETY:
             // `out_buffer` and `out_buffer_size` are initialized and valid because the result of
             // `CredUIPromptForWindowsCredentialsW` function is guaranteed to be successful due to the prior check.
-            unsafe { unpack_sec_winnt_auth_identity_ex2_w_sized(out_buffer, out_buffer_size) }
+            unsafe { unpack_sec_winnt_auth_identity_ex2_w_sized(out_buffer.buffer, out_buffer.len) }
         } else {
             // When we try to pass the plain password in the `ClearTextPassword` .rdp file property,
             // the CredSSP credentials will have the type `CredsspSubmitBufferBothOld` and
