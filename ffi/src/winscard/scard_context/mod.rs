@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::borrow::Cow;
 use std::ffi::CStr;
 use std::ptr;
@@ -328,6 +331,83 @@ unsafe fn guids_to_uuids(guids: LpCGuid, len: u32) -> WinScardResult<Option<Vec<
     })
 }
 
+/// Maximum length of an ATR, including TS.
+const MAX_ATR_LEN: usize = 33;
+
+/// Returns the ATR that starts at `pb_atr`, with the length the ATR itself encodes.
+///
+/// `SCardListCards` receives the ATR without its length, so the length is derived from the ATR structure
+/// defined in ISO/IEC 7816-3:2006 section 8.2 "Answer-to-Reset":
+///
+/// - TS, the initial character.
+/// - T0, whose high nibble Y1 flags the presence of TA1, TB1, TC1, and TD1 (bits 5 to 8),
+///   and whose low nibble K is the number of historical bytes.
+/// - The interface bytes. Each present TDi flags the presence of TA(i+1) to TD(i+1) in its high nibble
+///   and indicates a protocol T in its low nibble.
+/// - K historical bytes.
+/// - TCK, the check byte, which is present unless only T=0 is indicated.
+///
+/// The bytes are read one at a time, and a byte is read only once the bytes before it prove that it belongs to the ATR,
+/// so a buffer holding exactly one ATR is never read past its end.
+///
+/// # Safety
+///
+/// `pb_atr` must be non-null and point to a valid ATR, readable for its whole length.
+unsafe fn atr_from_ptr<'a>(pb_atr: LpCByte) -> WinScardResult<&'a [u8]> {
+    const TD_PRESENT: u8 = 0x80;
+    const TA_TB_TC_PRESENT: u8 = 0x70;
+
+    let too_long = || {
+        Error::new(
+            ErrorKind::InvalidParameter,
+            format!("ATR is longer than {MAX_ATR_LEN} bytes"),
+        )
+    };
+    let read = |index: usize| {
+        if !(index < MAX_ATR_LEN) {
+            return Err(too_long());
+        }
+
+        // SAFETY: Every byte before `index` belongs to the ATR and announces the byte at `index`,
+        // so it is part of the ATR the caller guarantees to be readable.
+        let byte = unsafe { pb_atr.add(index) };
+        // SAFETY: `byte` points into the ATR, as stated above.
+        Ok(unsafe { byte.read() })
+    };
+
+    // T0 follows TS.
+    let t0 = read(1)?;
+    let historical_len = usize::from(t0 & 0x0F);
+    let mut indicator = t0;
+    let mut tck_present = false;
+    let mut len = 1 /* TS */ + 1 /* T0 */;
+
+    loop {
+        len += usize::try_from((indicator & TA_TB_TC_PRESENT).count_ones())?;
+
+        if indicator & TD_PRESENT == 0 {
+            break;
+        }
+
+        let td = read(len)?;
+        len += 1 /* TDi */;
+        tck_present |= td & 0x0F != 0;
+        indicator = td;
+    }
+
+    len += historical_len;
+    if tck_present {
+        len += 1 /* TCK */;
+    }
+
+    if !(len <= MAX_ATR_LEN) {
+        return Err(too_long());
+    }
+
+    // SAFETY: `len` is the length of the ATR, which the caller guarantees to be readable.
+    Ok(unsafe { from_raw_parts(pb_atr, len) })
+}
+
 /// The `SCardListCardsA` function searches the `smart card database` and provides a list of named cards
 /// previously introduced to the system by the user.
 ///
@@ -336,7 +416,7 @@ unsafe fn guids_to_uuids(guids: LpCGuid, len: u32) -> WinScardResult<Option<Vec<
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
-/// - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+/// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
@@ -351,8 +431,6 @@ pub unsafe extern "system" fn SCardListCardsA(
     msz_cards: *mut u8,
     pcch_cards: LpDword,
 ) -> ScardStatus {
-    use std::slice::from_raw_parts;
-
     check_handle!(context);
     check_null!(msz_cards);
     check_null!(pcch_cards);
@@ -370,10 +448,12 @@ pub unsafe extern "system" fn SCardListCardsA(
     let atr = if pb_atr.is_null() {
         None
     } else {
-        // SAFETY:
-        // - `pb_attr` is guaranteed to be non-null due to the prior check.
-        // - `pb_attr` is valid for reads for 32 bytes.
-        Some(unsafe { from_raw_parts(pb_atr, 32) })
+        Some(try_execute!(
+            // SAFETY:
+            // - `pb_atr` is guaranteed to be non-null due to the prior check.
+            // - `pb_atr` points to a valid ATR, readable for its whole length.
+            unsafe { atr_from_ptr(pb_atr) }
+        ))
     };
     let required_interfaces = try_execute!(
         // SAFETY:
@@ -402,7 +482,7 @@ pub unsafe extern "system" fn SCardListCardsA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
-/// - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+/// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
@@ -417,8 +497,6 @@ pub unsafe extern "system" fn SCardListCardsW(
     msz_cards: *mut u16,
     pcch_cards: LpDword,
 ) -> ScardStatus {
-    use std::slice::from_raw_parts;
-
     check_handle!(context);
     check_null!(msz_cards);
     check_null!(pcch_cards);
@@ -436,10 +514,12 @@ pub unsafe extern "system" fn SCardListCardsW(
     let atr = if pb_atr.is_null() {
         None
     } else {
-        // SAFETY:
-        // - `pb_attr` is guaranteed to be non-null due to the prior check.
-        // - `pb_attr` is valid for reads for 32 bytes.
-        Some(unsafe { from_raw_parts(pb_atr, 32) })
+        Some(try_execute!(
+            // SAFETY:
+            // - `pb_atr` is guaranteed to be non-null due to the prior check.
+            // - `pb_atr` points to a valid ATR, readable for its whole length.
+            unsafe { atr_from_ptr(pb_atr) }
+        ))
     };
     let required_interfaces = try_execute!(
         // SAFETY:
