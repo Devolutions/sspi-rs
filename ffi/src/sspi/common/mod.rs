@@ -17,15 +17,15 @@ use sspi::{
 #[cfg(windows)]
 use symbol_rename_macro::rename_symbol;
 
-use super::credentials_attributes::CredentialsAttributes;
 use super::sec_buffer::{
     PSecBuffer, PSecBufferDesc, SecBuffer, copy_to_c_sec_buffer, p_sec_buffers_to_security_buffers,
 };
 use super::sec_handle::{
-    CredentialsHandle, PCredHandle, PCtxtHandle, data_representation, p_ctxt_handle_to_sspi_context,
+    CredentialsHandle, PCredHandle, PCtxtHandle, create_sspi_context, data_representation,
+    p_ctxt_handle_to_sspi_context,
 };
 use super::utils::log_sec_handle;
-use crate::sspi::sec_handle::{SecHandle, SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
+use crate::sspi::sec_handle::{SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
 
 /// The `FreeCredentialsHandle` function notifies the security system that the credentials are no longer needed.
 ///
@@ -85,7 +85,7 @@ pub unsafe extern "system" fn FreeCredentialsHandle(ph_credential: PCredHandle) 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn AcceptSecurityContext(
     ph_credential: PCredHandle,
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_input: PSecBufferDesc,
     f_context_req: u32,
     target_data_rep: u32,
@@ -117,22 +117,22 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         let context_requirements = ServerRequestFlags::from_bits_retain(f_context_req);
         let target_data_representation = try_execute!(data_representation(target_data_rep));
 
-        // `phContext` is null on the first call, so the new security context starts from a zeroed handle.
-        let mut first_call_context = SecHandle { dw_lower: 0, dw_upper: 0 };
-        if ph_context.is_null() {
-            ph_context = &mut first_call_context;
-        }
-
-        let mut sspi_context_ptr = try_execute!(
-            // SAFETY:
-            // - `ph_context` is either null or convertible to a reference.
-            // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                ph_context,
-                Some(security_package_name.as_str()),
-                &attributes,
-            )}
-        );
+        // A null or zeroed `phContext` starts a new security context, which is handed over to the caller only on success.
+        // SAFETY: `ph_context` is either null or convertible to a reference.
+        let new_sspi_context = if unsafe { ph_context.as_ref() }.is_none_or(|context| context.dw_upper == 0) {
+            Some(try_execute!(create_sspi_context(&security_package_name, &attributes)))
+        } else {
+            None
+        };
+        let mut sspi_context_ptr = match &new_sspi_context {
+            Some(new_sspi_context) => new_sspi_context.as_ptr(),
+            None => try_execute!(
+                // SAFETY:
+                // - `ph_context` is convertible to a reference.
+                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
+            ),
+        };
 
         // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
@@ -186,20 +186,24 @@ pub unsafe extern "system" fn AcceptSecurityContext(
             unsafe { copy_to_c_sec_buffer(p_buffers, &output_tokens, false) }
         );
 
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let ph_new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-
-        let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
-        ph_new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-
-        ph_new_context.dw_lower = try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into();
-
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe {
             *pf_context_attr = f_context_req;
         }
 
         let result = try_execute!(result_status);
+
+        let dw_lower = try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into();
+        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+
+        // SAFETY: `ph_new_context` is convertible to a reference.
+        let ph_new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
+        ph_new_context.dw_lower = dw_lower;
+        ph_new_context.dw_upper = dw_upper;
+        if let Some(new_sspi_context) = new_sspi_context {
+            new_sspi_context.release();
+        }
+
         result.status.to_u32().unwrap()
     }
 }
@@ -232,11 +236,7 @@ pub unsafe extern "system" fn CompleteAuthToken(ph_context: PCtxtHandle, p_token
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
         // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
@@ -291,11 +291,7 @@ pub unsafe extern "system" fn DeleteSecurityContext(ph_context: PCtxtHandle) -> 
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
         // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
@@ -439,11 +435,7 @@ pub unsafe extern "system" fn EncryptMessage(
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
         // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
@@ -522,11 +514,7 @@ pub unsafe extern "system" fn DecryptMessage(
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
         // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
