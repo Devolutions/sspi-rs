@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 
 use libc::c_void;
 use num_traits::{FromPrimitive, ToPrimitive};
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
+use secrecy::{ExposeSecret, SecretBox};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "scard")]
 use sspi::SmartCardType;
@@ -1767,6 +1767,28 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
             // - The memory region `psz_new_password` points to is valid for reads of bytes up to and including null-terminator.
             try_execute!(unsafe { CStr::from_ptr(psz_new_password) }.to_str(), ErrorKind::InvalidParameter);
 
+        // SAFETY: `p_output` is a non-null pointer to a valid `SecBufferDesc` structure, per the safety preconditions.
+        unsafe {
+            change_account_password(security_package_name, domain, username, password, new_password, p_output)
+        }
+    }
+}
+
+/// Changes the account password on behalf of [`ChangeAccountPasswordA`] and [`ChangeAccountPasswordW`].
+///
+/// # Safety
+///
+/// `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
+/// It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
+unsafe fn change_account_password(
+    security_package_name: &str,
+    domain: &str,
+    username: &str,
+    password: &str,
+    new_password: &str,
+    p_output: PSecBufferDesc,
+) -> SecurityStatus {
+    catch_panic! {
         // SAFETY: `p_output` is convertible to a reference.
         let p_output = unsafe { p_output.as_mut() }.expect("p_output pointer should not be null");
         let len = try_execute!(usize::try_from(p_output.c_buffers), ErrorKind::InvalidParameter);
@@ -1856,8 +1878,8 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
     psz_account_name: *mut SecWChar,
     psz_old_password: *mut SecWChar,
     psz_new_password: *mut SecWChar,
-    b_impersonating: bool,
-    dw_reserved: u32,
+    _b_impersonating: bool,
+    _dw_reserved: u32,
     p_output: PSecBufferDesc,
 ) -> SecurityStatus {
     catch_panic! {
@@ -1868,7 +1890,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
         check_null!(psz_new_password);
         check_null!(p_output);
 
-        let mut security_package_name = try_execute!(
+        let security_package_name = try_execute!(
             // SAFETY:
             // - `psz_package_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_package_name` contains a valid null-terminator at the end of string.
@@ -1877,7 +1899,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             unsafe { U16CString::from_ptr_str(psz_package_name) }.to_string().map_err(Error::from)
         );
 
-        let mut domain = try_execute!(
+        let domain = try_execute!(
             // SAFETY:
             // - `psz_domain_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_domain_name` contains a valid null-terminator at the end of string.
@@ -1885,7 +1907,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_domain_name` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_domain_name) }.to_string().map_err(Error::from)
         );
-        let mut username = try_execute!(
+        let username = try_execute!(
             // SAFETY:
             // - `psz_account_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_account_name` contains a valid null-terminator at the end of string.
@@ -1893,7 +1915,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_account_name` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_account_name) }.to_string().map_err(Error::from)
         );
-        let mut password = SecretBox::new(Box::new(try_execute!(
+        let password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_old_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_old_password` contains a valid null-terminator at the end of string.
@@ -1901,7 +1923,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_old_password` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_old_password) }.to_string().map_err(Error::from)
         )));
-        let mut new_password = SecretBox::new(Box::new(try_execute!(
+        let new_password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_new_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_new_password` contains a valid null-terminator at the end of string.
@@ -1910,22 +1932,14 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             unsafe { U16CString::from_ptr_str(psz_new_password) }.to_string().map_err(Error::from)
         )));
 
-        // SAFETY:
-        // * `security_package_name' is a `String`.
-        // * `domain' is a `String`.
-        // * `username' is a `String`.
-        // * `password' is a `String`.
-        // * `new_password' is a `String`.
-        // * `p_output' is not-null pointer to a valid `SecBufferDesc` structure.
+        // SAFETY: `p_output` is a non-null pointer to a valid `SecBufferDesc` structure, per the safety preconditions.
         unsafe {
-            ChangeAccountPasswordA(
-                security_package_name.as_mut_ptr().cast(),
-                domain.as_mut_ptr().cast(),
-                username.as_mut_ptr().cast(),
-                password.expose_secret_mut().as_mut_ptr().cast(),
-                new_password.expose_secret_mut().as_mut_ptr().cast(),
-                b_impersonating,
-                dw_reserved,
+            change_account_password(
+                &security_package_name,
+                &domain,
+                &username,
+                password.expose_secret(),
+                new_password.expose_secret(),
                 p_output,
             )
         }

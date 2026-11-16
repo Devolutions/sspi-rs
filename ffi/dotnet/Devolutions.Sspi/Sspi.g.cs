@@ -414,7 +414,7 @@ namespace Devolutions.Sspi
         ///    It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "ChangeAccountPasswordW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint ChangeAccountPasswordW(ushort* psz_package_name, ushort* psz_domain_name, ushort* psz_account_name, ushort* psz_old_password, ushort* psz_new_password, [MarshalAs(UnmanagedType.U1)] bool b_impersonating, uint dw_reserved, SecBufferDesc* p_output);
+        public static extern uint ChangeAccountPasswordW(ushort* psz_package_name, ushort* psz_domain_name, ushort* psz_account_name, ushort* psz_old_password, ushort* psz_new_password, [MarshalAs(UnmanagedType.U1)] bool _b_impersonating, uint _dw_reserved, SecBufferDesc* p_output);
 
         [DllImport(__DllName, EntryPoint = "QueryContextAttributesExA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint QueryContextAttributesExA(SecHandle* _ph_context, uint _ul_attribute, void* _p_buffer, uint _cb_buffer);
