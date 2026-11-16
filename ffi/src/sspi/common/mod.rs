@@ -9,10 +9,10 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use ffi_types::sspi::{PTimeStamp, SecurityStatus};
 use libc::c_void;
-use num_traits::cast::{FromPrimitive, ToPrimitive};
+use num_traits::cast::ToPrimitive;
 use sspi::{
-    BufferType, DataRepresentation, DecryptionFlags, EncryptionFlags, Error, ErrorKind, SecurityBuffer,
-    SecurityBufferRef, SecurityBufferType, ServerRequestFlags, Sspi, SspiImpl,
+    BufferType, DecryptionFlags, EncryptionFlags, Error, ErrorKind, SecurityBuffer, SecurityBufferRef,
+    SecurityBufferType, ServerRequestFlags, Sspi, SspiImpl,
 };
 #[cfg(windows)]
 use symbol_rename_macro::rename_symbol;
@@ -21,7 +21,9 @@ use super::credentials_attributes::CredentialsAttributes;
 use super::sec_buffer::{
     PSecBuffer, PSecBufferDesc, SecBuffer, copy_to_c_sec_buffer, p_sec_buffers_to_security_buffers,
 };
-use super::sec_handle::{CredentialsHandle, PCredHandle, PCtxtHandle, p_ctxt_handle_to_sspi_context};
+use super::sec_handle::{
+    CredentialsHandle, PCredHandle, PCtxtHandle, data_representation, p_ctxt_handle_to_sspi_context,
+};
 use super::utils::log_sec_handle;
 use crate::sspi::sec_handle::{SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
 
@@ -111,6 +113,10 @@ pub unsafe extern "system" fn AcceptSecurityContext(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ServerRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
@@ -155,8 +161,8 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         let mut auth_data = Some(auth_data);
         let builder = sspi_context.accept_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ServerRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.accept_security_context_impl(builder)).resolve_with_default_network_client();
@@ -415,6 +421,11 @@ pub unsafe extern "system" fn EncryptMessage(
         check_null!(ph_context);
         check_null!(p_message);
 
+        let flags = try_execute!(EncryptionFlags::from_bits(f_qop).ok_or_else(|| Error::new(
+            ErrorKind::OperationNotSupported,
+            format!("unsupported quality of protection: {f_qop:#x}"),
+        )));
+
         // SAFETY:
         // - `p_message` is guaranteed to be non-null due to the prior check.
         // - `p_message` points to a valid `SecBufferDesc` structure.
@@ -455,10 +466,7 @@ pub unsafe extern "system" fn EncryptMessage(
             unsafe { p_sec_buffers_to_decrypt_buffers(raw_buffers) }
         );
 
-        let result_status = sspi_context.encrypt_message(
-            EncryptionFlags::from_bits(f_qop.try_into().unwrap()).unwrap(),
-            &mut message,
-        );
+        let result_status = sspi_context.encrypt_message(flags, &mut message);
 
         try_execute!(
             // SAFETY:
