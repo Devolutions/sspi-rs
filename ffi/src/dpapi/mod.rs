@@ -13,6 +13,7 @@ use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
 use dpapi_transport::ProxyOptions;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
+use sspi::Secret;
 use tokio::runtime::Builder;
 use url::Url;
 use uuid::Uuid;
@@ -119,11 +120,13 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
-        let secret =
+        // UNTESTED: The secret copy is wrapped in `Secret` before any fallible step, so it is zeroed on every return path.
+        // Keep it wrapped from the moment it is copied when reordering the parameter parsing below.
+        let secret: Secret<Vec<u8>> =
             // SAFETY:
             // - `secret` is non-null and properly-aligned.
             // - The memory region `secret` points to is valid for reads of `secret_len` elements.
-            unsafe { from_raw_parts(secret, try_execute!(secret_len.try_into(), NTE_INVALID_PARAMETER)) }.to_owned();
+            unsafe { from_raw_parts(secret, try_execute!(secret_len.try_into(), NTE_INVALID_PARAMETER)) }.to_owned().into();
         let sid = try_execute!(
             // SAFETY:
             // - `sid` is guaranteed to be non-null due to the prior check.
@@ -158,7 +161,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             unsafe { CStr::from_ptr(username.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         );
-        let password = try_execute!(
+        // UNTESTED: The password copy is wrapped in `Secret` at once, so it is zeroed on every return path.
+        let password: Secret<String> = try_execute!(
             // SAFETY:
             // - `password` is guaranteed to be non-null due to the prior check.
             // - The memory region `password` contains a valid null-terminator at the end of string.
@@ -166,7 +170,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             unsafe { CStr::from_ptr(password.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         )
-        .to_owned();
+        .to_owned()
+        .into();
         let client_computer_name = if !computer_name.is_null() {
             Some(
                 try_execute!(
@@ -213,13 +218,13 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         let blob_data = try_execute!(
             runtime.block_on(n_crypt_protect_secret::<NativeTransport>(
                 CryptProtectSecretArgs {
-                    data: secret.into(),
+                    data: secret,
                     sid,
                     root_key_id,
                     server,
                     proxy,
                     username,
-                    password: password.into(),
+                    password,
                     client_computer_name,
                     network_client: &mut network_client,
                     kerberos_config: None,
@@ -347,7 +352,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             unsafe { CStr::from_ptr(username.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         );
-        let password = try_execute!(
+        // UNTESTED: The password copy is wrapped in `Secret` at once, so it is zeroed on every return path.
+        let password: Secret<String> = try_execute!(
             // SAFETY:
             // - `password` is guaranteed to be non-null due to the prior check.
             // - The memory region `password` contains a valid null-terminator at the end of string.
@@ -355,7 +361,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             unsafe { CStr::from_ptr(password.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         )
-        .to_owned();
+        .to_owned()
+        .into();
         let client_computer_name = if !computer_name.is_null() {
             Some(
                 try_execute!(
@@ -405,7 +412,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                     server,
                     proxy,
                     username,
-                    password: password.into(),
+                    password,
                     client_computer_name,
                     kerberos_config: None,
                     network_client: &mut network_client
