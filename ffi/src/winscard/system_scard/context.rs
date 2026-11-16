@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ffi::CString;
 use std::fmt;
-use std::ptr::{self, null, null_mut};
+use std::ptr::{null, null_mut};
 #[cfg(target_os = "windows")]
 use std::slice::from_raw_parts;
 
@@ -540,6 +540,7 @@ impl WinScardContext for SystemScardContext {
 
         #[cfg(target_os = "windows")]
         use ffi_types::winscard::ScardReaderStateA as ScardReaderState;
+        #[cfg(target_os = "windows")]
         use winscard::winscard::CurrentState;
 
         #[cfg(not(target_os = "windows"))]
@@ -552,9 +553,12 @@ impl WinScardContext for SystemScardContext {
             .collect::<Result<Vec<CString>, NulError>>()?;
 
         for (reader_state, c_reader) in reader_states.iter_mut().zip(c_readers.iter()) {
+            #[cfg(not(target_os = "windows"))]
+            states.push(ScardReaderState::new(c_reader.as_ptr().cast(), reader_state));
+            #[cfg(target_os = "windows")]
             states.push(ScardReaderState {
                 sz_reader: c_reader.as_ptr().cast(),
-                pv_user_data: ptr::with_exposed_provenance_mut(reader_state.user_data),
+                pv_user_data: std::ptr::with_exposed_provenance_mut(reader_state.user_data),
                 dw_current_state: reader_state.current_state.bits(),
                 dw_event_state: reader_state.event_state.bits(),
                 cb_atr: reader_state.atr_len.try_into()?,
@@ -568,7 +572,7 @@ impl WinScardContext for SystemScardContext {
                 // SAFETY:
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
                 // - `states.as_mut_ptr()` is a properly-aligned, both readable and writable pointer
-                //   to a locally allocated `Vec` that contains `ScardReaderStateA` structures.
+                //   to a locally allocated `Vec` that contains pcsc-lite `SCARD_READERSTATE` structures.
                 // - `states.len()` is a valid length of a `states` array.
                 unsafe {
                     (self.api.SCardGetStatusChange)(
@@ -604,10 +608,15 @@ impl WinScardContext for SystemScardContext {
 
         // We do not need to change all fields. Only event state and atr values can be changed.
         for (state, reader_state) in states.iter().zip(reader_states.iter_mut()) {
-            reader_state.event_state = CurrentState::from_bits(state.dw_event_state)
-                .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
-            reader_state.atr_len = state.cb_atr.try_into()?;
-            reader_state.atr = state.rgb_atr;
+            #[cfg(not(target_os = "windows"))]
+            state.update(reader_state)?;
+            #[cfg(target_os = "windows")]
+            {
+                reader_state.event_state = CurrentState::from_bits(state.dw_event_state)
+                    .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
+                reader_state.atr_len = state.cb_atr.try_into()?;
+                reader_state.atr = state.rgb_atr;
+            }
         }
 
         Ok(())
