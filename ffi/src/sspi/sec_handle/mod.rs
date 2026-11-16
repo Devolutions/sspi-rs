@@ -482,28 +482,26 @@ fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negoti
     Negotiate::new_client(negotiate_config.with_enforce_kdc_ca_cert(enforce_kdc_ca_cert))
 }
 
-/// Transforms [&mut PCtxtHandle] to [*mut SspiHandle].
+/// Transforms [PCtxtHandle] to [*mut SspiHandle].
 ///
-/// *Note*: `*context` **can** be NULL: the function will create a new security context if [PCtxHandle] is NULL.
+/// A zeroed handle gets a new security context of `security_package_name`.
+/// A null `context` fails with [`ErrorKind::InvalidHandle`], so callers that accept a null handle on the first call pass a zeroed local handle instead.
 ///
 /// # Safety
 ///
-/// The caller have to ensure that either `*(context)` is null or the pointer is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
+/// The caller have to ensure that either `context` is null or the pointer is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
 #[instrument(ret)]
 pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
-    context: &mut PCtxtHandle,
+    context: PCtxtHandle,
     security_package_name: Option<&str>,
     attributes: &CredentialsAttributes,
 ) -> Result<NonNull<SspiHandle>> {
-    if (*context).is_null() {
-        *context = into_raw_ptr(SecHandle {
-            dw_lower: 0,
-            dw_upper: 0,
-        });
+    if context.is_null() {
+        return Err(Error::new(ErrorKind::InvalidHandle, "security context handle is null"));
     }
 
-    // SAFETY: `*context` is guaranteed to be non-null due to the prior check.
-    if unsafe { (*(*context)).dw_upper } == 0 {
+    // SAFETY: `context` is guaranteed to be non-null due to the prior check.
+    if unsafe { (*context).dw_upper } == 0 {
         if security_package_name.is_none() {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
@@ -558,8 +556,8 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
             }
         });
 
-        // SAFETY: `*context` is convertible to a reference.
-        let context = unsafe { (*context).as_mut() }.expect("context should not be null");
+        // SAFETY: `context` is non-null and convertible to a reference.
+        let context = unsafe { context.as_mut() }.expect("context should not be null");
 
         context.dw_lower = SecurityPackageId::from_package_name(name)?.into();
         context.dw_upper = into_raw_ptr(sspi_context).expose_provenance().try_into()?;
@@ -567,8 +565,8 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
         debug!(?context);
     }
 
-    // SAFETY: `*context` is guaranteed to be non-null due to the prior check.
-    let dw_upper = unsafe { &**context }.dw_upper;
+    // SAFETY: `context` is guaranteed to be non-null due to the prior check.
+    let dw_upper = unsafe { &*context }.dw_upper;
     let addr = usize::try_from(dw_upper)?;
     Ok(NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("dw_upper must be initialized"))
 }
@@ -849,12 +847,18 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let target_data_representation = try_execute!(data_representation(target_data_rep));
 
+        // `phContext` is null on the first call, so the new security context starts from a zeroed handle.
+        let mut first_call_context = SecHandle { dw_lower: 0, dw_upper: 0 };
+        if ph_context.is_null() {
+            ph_context = &mut first_call_context;
+        }
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 Some(security_package_name.as_str()),
                 &attributes
             )}
@@ -907,9 +911,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
 
         let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
         new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-        // SAFETY:
-        // `ph_context` is guaranteed to be non-null since it is initialized in the `p_ctxt_handle_to_sspi_context`
-        // if it was previously null.
+        // SAFETY: `ph_context` is non-null because a null one was replaced with `first_call_context`.
         new_context.dw_lower = unsafe { (*ph_context).dw_lower };
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
@@ -998,12 +1000,18 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let target_data_representation = try_execute!(data_representation(target_data_rep));
 
+        // `phContext` is null on the first call, so the new security context starts from a zeroed handle.
+        let mut first_call_context = SecHandle { dw_lower: 0, dw_upper: 0 };
+        if ph_context.is_null() {
+            ph_context = &mut first_call_context;
+        }
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 Some(security_package_name.as_str()),
                 &attributes,
             )}
@@ -1058,9 +1066,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
 
         let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
         new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-        // SAFETY:
-        // `ph_context` is guaranteed to be non-null since it is initialized in the `p_ctxt_handle_to_sspi_context`
-        // if it was previously null.
+        // SAFETY: `ph_context` is non-null because a null one was replaced with `first_call_context`.
         new_context.dw_lower = unsafe { (*ph_context).dw_lower };
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
@@ -1078,7 +1084,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
 /// - `p_buffer` must be a non-null, valid pointer to some attribute structure.
 #[allow(clippy::useless_conversion)]
 unsafe fn query_context_attributes_common(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
     is_wide: bool,
@@ -1091,7 +1097,7 @@ unsafe fn query_context_attributes_common(
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe {
-                p_ctxt_handle_to_sspi_context(&mut ph_context, None, &CredentialsAttributes::default())
+                p_ctxt_handle_to_sspi_context(ph_context, None, &CredentialsAttributes::default())
             }
         );
 
