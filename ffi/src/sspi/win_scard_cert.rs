@@ -348,6 +348,11 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
         } {
             break;
         }
+        // UNTESTED: every container that is skipped below must still advance the enumeration.
+        // Otherwise, the next iteration requests `CRYPT_FIRST` again and loops forever on the same container.
+        // Keep this assignment before the first `continue` when changing the loop.
+        is_first = false;
+
         let mut key_container_name = String::from_utf8(key_container_name).unwrap();
         // remove null char
         key_container_name.pop();
@@ -390,8 +395,6 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
                 csp_name: CSP_NAME.to_owned(),
             });
         }
-
-        is_first = false;
     }
 
     // SAFETY:
