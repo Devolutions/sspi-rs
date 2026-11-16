@@ -25,7 +25,7 @@ use super::sec_handle::{
     CredentialsHandle, PCredHandle, PCtxtHandle, data_representation, p_ctxt_handle_to_sspi_context,
 };
 use super::utils::log_sec_handle;
-use crate::sspi::sec_handle::{SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
+use crate::sspi::sec_handle::{SecHandle, SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
 
 /// The `FreeCredentialsHandle` function notifies the security system that the credentials are no longer needed.
 ///
@@ -117,12 +117,18 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         let context_requirements = ServerRequestFlags::from_bits_retain(f_context_req);
         let target_data_representation = try_execute!(data_representation(target_data_rep));
 
+        // `phContext` is null on the first call, so the new security context starts from a zeroed handle.
+        let mut first_call_context = SecHandle { dw_lower: 0, dw_upper: 0 };
+        if ph_context.is_null() {
+            ph_context = &mut first_call_context;
+        }
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 Some(security_package_name.as_str()),
                 &attributes,
             )}
@@ -211,10 +217,7 @@ pub unsafe extern "system" fn AcceptSecurityContext(
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_CompleteAuthToken"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn CompleteAuthToken(
-    mut ph_context: PCtxtHandle,
-    p_token: PSecBufferDesc,
-) -> SecurityStatus {
+pub unsafe extern "system" fn CompleteAuthToken(ph_context: PCtxtHandle, p_token: PSecBufferDesc) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_context);
         check_null!(p_token);
@@ -230,7 +233,7 @@ pub unsafe extern "system" fn CompleteAuthToken(
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 None,
                 &CredentialsAttributes::default()
             )}
@@ -277,7 +280,7 @@ pub unsafe extern "system" fn CompleteAuthToken(
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_DeleteSecurityContext"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DeleteSecurityContext(mut ph_context: PCtxtHandle) -> SecurityStatus {
+pub unsafe extern "system" fn DeleteSecurityContext(ph_context: PCtxtHandle) -> SecurityStatus {
     catch_panic!(
         check_null!(ph_context);
 
@@ -289,7 +292,7 @@ pub unsafe extern "system" fn DeleteSecurityContext(mut ph_context: PCtxtHandle)
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 None,
                 &CredentialsAttributes::default()
             )}
@@ -412,7 +415,7 @@ pub extern "system" fn QuerySecurityContextToken(_ph_context: PCtxtHandle, _toke
 #[cfg_attr(windows, rename_symbol(to = "Rust_EncryptMessage"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn EncryptMessage(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     f_qop: u32,
     p_message: PSecBufferDesc,
     _message_seq_no: u32,
@@ -437,7 +440,7 @@ pub unsafe extern "system" fn EncryptMessage(
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 None,
                 &CredentialsAttributes::default()
             )}
@@ -500,7 +503,7 @@ pub unsafe extern "system" fn EncryptMessage(
 #[cfg_attr(windows, rename_symbol(to = "Rust_DecryptMessage"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DecryptMessage(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_message: PSecBufferDesc,
     _message_seq_no: u32,
     pf_qop: *mut u32,
@@ -520,7 +523,7 @@ pub unsafe extern "system" fn DecryptMessage(
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
+                ph_context,
                 None,
                 &CredentialsAttributes::default()
             )}
