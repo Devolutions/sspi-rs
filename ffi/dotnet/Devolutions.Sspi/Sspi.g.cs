@@ -665,7 +665,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
-        ///  - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+        ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
         ///  - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
         ///  - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
@@ -682,7 +682,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
-        ///  - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+        ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
         ///  - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
         ///  - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
