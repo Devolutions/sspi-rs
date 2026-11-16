@@ -372,7 +372,14 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
         // Keep this assignment before the first `continue` when changing the loop.
         is_first = false;
 
-        let mut key_container_name = String::from_utf8(key_container_name).unwrap();
+        // `PP_ENUMCONTAINERS` returns names in the ANSI code page, which are not always valid UTF-8.
+        let mut key_container_name = match String::from_utf8(key_container_name) {
+            Ok(key_container_name) => key_container_name,
+            Err(err) => {
+                warn!(error = ?err, "Skipping a key container whose name is not valid UTF-8");
+                continue;
+            }
+        };
         // remove null char
         key_container_name.pop();
 
