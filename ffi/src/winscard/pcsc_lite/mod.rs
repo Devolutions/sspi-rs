@@ -259,6 +259,20 @@ cfg_select! {
     }
 }
 
+/// Returns `symbol` if the library exports it, or an error naming the missing symbol.
+///
+/// A missing symbol must never be transmuted: Rust function pointers are never null, and the first call would crash.
+fn required_symbol(symbol: *mut libc::c_void, name: &str) -> WinScardResult<*mut libc::c_void> {
+    if symbol.is_null() {
+        return Err(Error::new(
+            ErrorKind::InternalError,
+            format!("pcsc-lite library does not export {name}"),
+        ));
+    }
+
+    Ok(symbol)
+}
+
 pub fn initialize_pcsc_lite_api() -> WinScardResult<PcscLiteApiFunctionTable> {
     let user_selected_lib = env::var(PCSC_LITE_LIB_PATH_ENV).ok();
     let candidates: &[&str] = if let Some(lib_path) = user_selected_lib.as_deref() {
@@ -318,7 +332,7 @@ pub fn initialize_pcsc_lite_api() -> WinScardResult<PcscLiteApiFunctionTable> {
 
     macro_rules! load_fn {
         ($func_name:literal) => {{
-            let fn_ptr = load_sym!($func_name);
+            let fn_ptr = required_symbol(load_sym!($func_name), $func_name)?;
             transmute_fn!(fn_ptr)
         }};
     }
@@ -332,6 +346,7 @@ pub fn initialize_pcsc_lite_api() -> WinScardResult<PcscLiteApiFunctionTable> {
             // - `req_name` is correct and hardcoded in the code.
             let io_request_ptr = unsafe { dlsym(handle, req_name.as_ptr()) };
             debug!(?io_request_ptr, $req_name);
+            let io_request_ptr = required_symbol(io_request_ptr, $req_name)?;
 
             // SAFETY:
             // - `*mut c_void` and `*const ScardIoRequest` are both C pointers. They have the same layout.
@@ -399,7 +414,7 @@ mod tests {
 
     use winscard::winscard::{CurrentState, ReaderState};
 
-    use super::{MAX_ATR_SIZE, ScardReaderState, win_scard_ctl_code_to_pcsc_lite};
+    use super::{MAX_ATR_SIZE, ScardReaderState, required_symbol, win_scard_ctl_code_to_pcsc_lite};
 
     fn reader_state(atr_len: usize) -> ReaderState<'static> {
         ReaderState {
@@ -462,5 +477,20 @@ mod tests {
     fn non_smart_card_control_codes_are_passed_through() {
         // `FILE_DEVICE_KEYBOARD`.
         assert_eq!(0x000B_0004, win_scard_ctl_code_to_pcsc_lite(0x000B_0004));
+    }
+
+    #[test]
+    fn missing_symbol_is_an_error() {
+        let err = required_symbol(ptr::null_mut(), "SCardTransmit").unwrap_err();
+
+        assert!(err.description.contains("SCardTransmit"), "{err:?}");
+    }
+
+    #[test]
+    fn exported_symbol_is_returned() {
+        let mut symbol = 0_u8;
+        let symbol = ptr::from_mut(&mut symbol).cast::<libc::c_void>();
+
+        assert_eq!(required_symbol(symbol, "SCardTransmit").unwrap(), symbol);
     }
 }
