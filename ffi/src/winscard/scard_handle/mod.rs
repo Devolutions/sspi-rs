@@ -399,7 +399,16 @@ impl WinScardHandle {
         let context = self.context()?;
 
         let readers = context.write_multi_string(&readers, readers_buf_type)?;
-        let atr = context.write_to_out_buf(status.atr.as_ref(), atr_but_type)?;
+        let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
+            Ok(atr) => atr,
+            Err(err) => {
+                // The caller does not free the buffers of a failed call.
+                if let OutBuffer::Allocated(readers) = readers {
+                    context.free_buffer(readers.as_ptr().cast());
+                }
+                return Err(err);
+            }
+        };
 
         Ok(FfiScardStatus {
             readers,
@@ -421,7 +430,16 @@ impl WinScardHandle {
         let context = self.context()?;
 
         let readers = context.write_multi_string_wide(&readers, readers_buf_type)?;
-        let atr = context.write_to_out_buf(status.atr.as_ref(), atr_but_type)?;
+        let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
+            Ok(atr) => atr,
+            Err(err) => {
+                // The caller does not free the buffers of a failed call.
+                if let OutBuffer::Allocated(readers) = readers {
+                    context.free_buffer(readers.as_ptr().cast());
+                }
+                return Err(err);
+            }
+        };
 
         Ok(FfiScardStatus {
             readers,
@@ -590,4 +608,12 @@ pub(super) unsafe fn copy_io_request_to_scard_io_request(
     pci_buffer.copy_from_slice(&io_request.pci_info);
 
     Ok(())
+}
+
+#[cfg(test)]
+impl WinScardContextHandle {
+    /// Returns the number of buffers allocated in this context and not yet freed.
+    pub(super) fn allocation_count(&self) -> usize {
+        self.allocations.len()
+    }
 }
