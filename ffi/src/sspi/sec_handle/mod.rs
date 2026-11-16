@@ -862,8 +862,8 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let mut input_tokens = try_execute!(input_tokens);
 
         // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
-        let len = unsafe { (*p_output).c_buffers };
-        let len = try_execute!(len.try_into(), ErrorKind::InvalidParameter);
+        let c_buffers = unsafe { (*p_output).c_buffers };
+        let len = try_execute!(c_buffers.try_into(), ErrorKind::InvalidParameter);
 
         // SAFETY:
         // - `p_output_buffers` is guaranteed to be non-null due to the prior check.
@@ -891,10 +891,10 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
 
         // SAFETY:
         // - `p_buffers` is a valid pointer to an array of security buffers.
-        // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+        // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
         // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
         //   that is valid for writes of `cb_buffer` bytes.
-        try_execute!(unsafe { copy_to_c_sec_buffer(p_output_buffers, &output_tokens, allocate) });
+        try_execute!(unsafe { copy_to_c_sec_buffer(p_output_buffers, c_buffers, &output_tokens, allocate) });
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe { *pf_context_attr = f_context_req; }
@@ -1023,8 +1023,8 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let mut input_tokens = try_execute!(input_tokens);
 
         // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
-        let len = unsafe { (*p_output).c_buffers };
-        let len = try_execute!(len.try_into(), ErrorKind::InvalidParameter);
+        let c_buffers = unsafe { (*p_output).c_buffers };
+        let len = try_execute!(c_buffers.try_into(), ErrorKind::InvalidParameter);
 
         // SAFETY:
         // - `p_output_buffers` is guaranteed to be non-null due to the prior check.
@@ -1053,10 +1053,10 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
-            unsafe { copy_to_c_sec_buffer(p_output_buffers, &output_tokens, allocate) }
+            unsafe { copy_to_c_sec_buffer(p_output_buffers, c_buffers, &output_tokens, allocate) }
         );
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
@@ -1864,10 +1864,10 @@ unsafe fn change_account_password(
 
         // SAFETY:
         // - `p_output.p_buffers` is a valid pointer to an array of security buffers.
-        // - The memory region `p_output.p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+        // - The memory region `p_output.p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
         // - For each element in the `p_output.p_buffers` array, the `pv_buffer` pointer points to a valid memory,
         //   that is valid for writes of `cb_buffer` bytes.
-        try_execute!(unsafe { copy_to_c_sec_buffer(p_output.p_buffers, &output_tokens, false) });
+        try_execute!(unsafe { copy_to_c_sec_buffer(p_output.p_buffers, p_output.c_buffers, &output_tokens, false) });
 
         try_execute!(result_status);
 

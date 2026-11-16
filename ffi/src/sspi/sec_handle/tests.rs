@@ -1967,3 +1967,72 @@ fn failed_first_accept_security_context_returns_no_context() {
     assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
     free_credentials_handle(&mut cred_handle);
 }
+
+#[test]
+fn accept_security_context_writes_no_output_buffer_beyond_c_buffers() {
+    let mut client_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
+    let mut server_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
+
+    let mut negotiate = [0_u8; 1024];
+    let mut negotiate_buffer = SecBuffer {
+        cb_buffer: negotiate.len().try_into().expect("negotiate length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: negotiate.as_mut_ptr().cast(),
+    };
+    let mut negotiate_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut negotiate_buffer,
+    };
+    let mut client_context = empty_handle();
+    let status = first_ntlm_initialize_security_context(
+        &mut client_cred_handle,
+        0,
+        SECURITY_NATIVE_DREP,
+        null_mut(),
+        &mut negotiate_desc,
+        &mut client_context,
+    );
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+
+    let mut challenge = [0_u8; 1024];
+    let challenge_buffer = SecBuffer {
+        cb_buffer: challenge.len().try_into().expect("challenge length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: challenge.as_mut_ptr().cast(),
+    };
+    // The array has a buffer, but the descriptor gives the server none to write the CHALLENGE message to.
+    let mut challenge_buffers = [challenge_buffer];
+    let mut challenge_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 0,
+        p_buffers: challenge_buffers.as_mut_ptr(),
+    };
+    let mut server_context = empty_handle();
+    let mut attrs = 0;
+
+    let status = unsafe {
+        AcceptSecurityContext(
+            &mut server_cred_handle,
+            null_mut(),
+            &mut negotiate_desc,
+            0,
+            SECURITY_NATIVE_DREP,
+            &mut server_context,
+            &mut challenge_desc,
+            &mut attrs,
+            null_mut(),
+        )
+    };
+
+    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
+    assert_eq!(
+        (challenge_buffers[0].cb_buffer, challenge_buffers[0].pv_buffer),
+        (1024, challenge.as_mut_ptr().cast())
+    );
+    assert_eq!(challenge, [0; 1024]);
+    assert_eq!(unsafe { DeleteSecurityContext(&mut client_context) }, 0);
+    free_credentials_handle(&mut client_cred_handle);
+    free_credentials_handle(&mut server_cred_handle);
+}

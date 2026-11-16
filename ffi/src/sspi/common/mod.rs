@@ -177,13 +177,15 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         // - `p_output` is guaranteed to be non-null due to the prior check.
         // - `p_output` points to a valid `SecBufferDesc` structure.
         let p_buffers = unsafe { (*p_output).p_buffers };
+        // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
+        let c_buffers = unsafe { (*p_output).c_buffers };
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
-            unsafe { copy_to_c_sec_buffer(p_buffers, &output_tokens, false) }
+            unsafe { copy_to_c_sec_buffer(p_buffers, c_buffers, &output_tokens, false) }
         );
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
@@ -466,7 +468,7 @@ pub unsafe extern "system" fn EncryptMessage(
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
             // - There is enough space in the buffers, since we are writing encrypted data back to the same buffers it was read.
@@ -547,7 +549,7 @@ pub unsafe extern "system" fn DecryptMessage(
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
             // - There is enough space in the buffers, since we are writing decrypted data back to the same buffers it was read.
