@@ -1759,6 +1759,7 @@ fn first_ntlm_initialize_security_context(
     }
 }
 
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the security context created by the failed call is freed.
 #[test]
 fn initialize_security_context_rejects_too_small_output_buffer() {
     // The NTLM NEGOTIATE message is longer than 4 bytes, so it cannot fit into the output buffer.
@@ -1791,6 +1792,8 @@ fn initialize_security_context_rejects_too_small_output_buffer() {
     // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
     assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
     assert_eq!(output, [0; 256]);
+    // oracle: InitializeSecurityContext documentation: a failed call returns no security context to delete.
+    assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
     free_credentials_handle(&mut cred_handle);
 }
 
@@ -1913,4 +1916,54 @@ fn initialize_security_context_rejects_unknown_input_buffer_type() {
 
     // oracle: SSPI status codes, SEC_E_INVALID_TOKEN: "The token supplied to the function is invalid."
     assert_eq!(status, ErrorKind::InvalidToken.to_u32().unwrap());
+}
+
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the security context created by the failed call is freed.
+#[test]
+fn failed_first_accept_security_context_returns_no_context() {
+    let mut cred_handle = acquire_ntlm_credentials_handle("failed_asc_user", "domain");
+    // Not an NTLM message: the NTLM signature is missing.
+    let mut token = [0xFF_u8; 64];
+    let mut input_buffer = SecBuffer {
+        cb_buffer: token.len().try_into().expect("token length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: token.as_mut_ptr().cast(),
+    };
+    let mut input = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut input_buffer,
+    };
+    let mut output = [0_u8; 1024];
+    let mut output_buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut output_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut output_buffer,
+    };
+    let mut new_context = empty_handle();
+    let mut attrs = 0;
+
+    let status = unsafe {
+        AcceptSecurityContext(
+            &mut cred_handle,
+            null_mut(),
+            &mut input,
+            0,
+            SECURITY_NATIVE_DREP,
+            &mut new_context,
+            &mut output_desc,
+            &mut attrs,
+            null_mut(),
+        )
+    };
+
+    assert!(!is_handshake_status(status), "unexpected status: {status:#x?}");
+    // oracle: AcceptSecurityContext documentation: a failed call returns no security context to delete.
+    assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
+    free_credentials_handle(&mut cred_handle);
 }
