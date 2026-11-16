@@ -23,6 +23,7 @@ use self::api::{n_crypt_protect_secret, n_crypt_unprotect_secret};
 // https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret#return-value
 const ERROR_SUCCESS: u32 = 0;
 const NTE_INVALID_PARAMETER: u32 = 0x80090027;
+const NTE_BUFFER_TOO_SMALL: u32 = 0x80090028;
 const NTE_INTERNAL_ERROR: u32 = 0x8009002d;
 const NTE_NO_MEMORY: u32 = 0x8009000e;
 const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x80070005;
@@ -50,8 +51,15 @@ fn failure_status(status: u32) -> u32 {
 /// Parameters:
 /// * `LpCUuid` is the session id.
 /// * `LpCStr` is the destination of the proxied connection.
-/// * `Lpbyte` is the session token buffer. It must be preallocated.
-/// * `LpDword` is the session token buffer length.
+/// * `LpByte` is the session token buffer, allocated by the caller.
+/// * `LpDword` is the session token length.
+///   On input, it is the buffer size in bytes.
+///   On output, it is the length of the UTF-8 session token written to the buffer, without a null terminator.
+///
+/// Returns 0 on success.
+/// When the token does not fit, the callback sets the length to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+/// It is then called once more with a buffer of that size, up to 65536 bytes.
+/// Any other value is a failure.
 type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
 
 /// Encrypts the secret using the DPAPI.
@@ -77,6 +85,9 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 /// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
 ///   This parameter can be NULL.
 /// * `get_session_token_fn` must be safe to call provided parameters are valid.
+///   It receives the buffer size in its `token_len` parameter and must not write past it.
+///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more with a buffer of that size, up to 65536 bytes.
 /// * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
@@ -288,6 +299,9 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
 ///   This parameter can be NULL.
 /// * `get_session_token_fn` must be safe to call provided parameters are valid.
+///   It receives the buffer size in its `token_len` parameter and must not write past it.
+///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more with a buffer of that size, up to 65536 bytes.
 /// * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
