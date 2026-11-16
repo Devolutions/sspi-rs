@@ -40,7 +40,7 @@ fn acquire_ntlm_credentials_handle() -> SecHandle {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy_get_key,
+            None,
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -48,9 +48,7 @@ fn acquire_ntlm_credentials_handle() -> SecHandle {
     };
     assert_eq!(status, 0);
 
-    return cred_handle;
-
-    extern "system" fn dummy_get_key(_: *mut c_void, _: *mut c_void, _: u32, _: *mut *mut c_void, _: *mut i32) {}
+    cred_handle
 }
 
 /// Builds a `SEC_PKG_CREDENTIALS_KDC_PROXY_SETTINGS` header followed by `payload`.
