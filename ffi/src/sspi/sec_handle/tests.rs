@@ -415,6 +415,8 @@ fn initialize_security_context_w() {
     for iteration in 1..=MAX_AUTH_STEPS {
         // Client side.
         let mut client_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*client_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let client_status = unsafe {
             InitializeSecurityContextW(
@@ -449,6 +451,8 @@ fn initialize_security_context_w() {
 
         // Server side.
         let mut server_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*server_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let server_status = unsafe {
             AcceptSecurityContext(
@@ -628,6 +632,8 @@ fn initialize_security_context_a() {
     for iteration in 1..=MAX_AUTH_STEPS {
         // Client side.
         let mut client_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*client_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let client_status = unsafe {
             InitializeSecurityContextA(
@@ -662,6 +668,8 @@ fn initialize_security_context_a() {
 
         // Server side.
         let mut server_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*server_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let server_status = unsafe {
             AcceptSecurityContext(
@@ -1704,4 +1712,69 @@ fn initialize_security_context_should_fail_with_invalid_parameter() {
             .to_u32()
             .expect("ErrorKind is castable to u32")
     );
+}
+
+/// Calls `InitializeSecurityContextW` for the first time, so a new NTLM security context is created.
+fn first_ntlm_initialize_security_context(
+    cred_handle: &mut SecHandle,
+    f_context_req: u32,
+    target_data_rep: u32,
+    p_input: *mut SecBufferDesc,
+    output: &mut SecBufferDesc,
+    new_context: &mut SecHandle,
+) -> u32 {
+    let target = "TERMSRV/example.com\0".encode_utf16().collect::<Vec<_>>();
+    let mut attrs = 0;
+
+    unsafe {
+        InitializeSecurityContextW(
+            cred_handle,
+            null_mut(),
+            target.as_ptr(),
+            f_context_req,
+            0,
+            target_data_rep,
+            p_input,
+            0,
+            new_context,
+            output,
+            &mut attrs,
+            null_mut(),
+        )
+    }
+}
+
+#[test]
+fn initialize_security_context_rejects_too_small_output_buffer() {
+    // The NTLM NEGOTIATE message is longer than 4 bytes, so it cannot fit into the output buffer.
+    const OUTPUT_LEN: usize = 4;
+
+    let mut cred_handle = acquire_ntlm_credentials_handle("small_output_user", "domain");
+    // The bytes after the first `OUTPUT_LEN` ones detect writes past the end of the output buffer.
+    let mut output = [0_u8; 256];
+    let mut buffer = SecBuffer {
+        cb_buffer: OUTPUT_LEN.try_into().expect("OUTPUT_LEN is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+    let mut new_context = empty_handle();
+
+    let status = first_ntlm_initialize_security_context(
+        &mut cred_handle,
+        0,
+        SECURITY_NATIVE_DREP,
+        null_mut(),
+        &mut buffer_desc,
+        &mut new_context,
+    );
+
+    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
+    assert_eq!(output, [0; 256]);
+    free_credentials_handle(&mut cred_handle);
 }

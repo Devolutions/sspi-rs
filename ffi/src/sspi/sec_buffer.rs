@@ -59,10 +59,13 @@ pub(crate) unsafe fn p_sec_buffers_to_security_buffers(raw_buffers: &[SecBuffer]
 
 /// Copies buffers from `from_buffers` to `to_buffers`.
 ///
+/// When `allocate` is `false`, a non-null `to_buffers[i].pv_buffer` is a caller-provided buffer of `to_buffers[i].cb_buffer` bytes.
+/// If any of them is too small for its data, the function fails with [`ErrorKind::BufferTooSmall`] and writes nothing.
+///
 /// # Safety
 ///
 /// The `to_buffers` must be a valid pointer to an array of security buffers. It must be valid for writes of `from_buffers.len()` elements.
-/// Additionally, if `allocate` is `false`, each `to_buffers[i].pv_buffer` must be a valid pointer for writes of `from_buffers[i].buffer.len()` elements.
+/// Additionally, if `allocate` is `false`, each non-null `to_buffers[i].pv_buffer` must be a valid pointer for writes of `to_buffers[i].cb_buffer` bytes.
 pub(crate) unsafe fn copy_to_c_sec_buffer(
     to_buffers: PSecBuffer,
     from_buffers: &[SecurityBuffer],
@@ -76,9 +79,25 @@ pub(crate) unsafe fn copy_to_c_sec_buffer(
     // - `to_buffers` is guaranteed to be non-null due to the prior check.
     // - The memory region `to_buffers` points to is valid for writes of `from_buffers.len()` elements.
     let to_buffers = unsafe { from_raw_parts_mut(to_buffers, from_buffers.len()) };
+
+    if !allocate {
+        for (buffer, to_buffer) in from_buffers.iter().zip(to_buffers.iter()) {
+            let capacity = usize::try_from(to_buffer.cb_buffer)?;
+            if !to_buffer.pv_buffer.is_null() && !(buffer.buffer.len() <= capacity) {
+                return Err(Error::new(
+                    ErrorKind::BufferTooSmall,
+                    format!(
+                        "output buffer of {capacity} bytes is too small for {} bytes",
+                        buffer.buffer.len()
+                    ),
+                ));
+            }
+        }
+    }
+
     for (buffer, to_buffer) in from_buffers.iter().zip(to_buffers.iter_mut()) {
         let buffer_size = buffer.buffer.len();
-        to_buffer.cb_buffer = buffer_size.try_into().unwrap();
+        to_buffer.cb_buffer = buffer_size.try_into()?;
         to_buffer.buffer_type = buffer.buffer_type.into();
         if allocate || to_buffer.pv_buffer.is_null() {
             // SAFETY: Memory allocation is safe.
