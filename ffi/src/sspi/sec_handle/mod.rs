@@ -1566,7 +1566,8 @@ pub extern "system" fn SetContextAttributesW(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String.
-/// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+/// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+///   followed by its strings, valid for reads of `cb_buffer` bytes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesA"))]
 #[unsafe(no_mangle)]
@@ -1574,7 +1575,7 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
     ph_credential: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
-    _cb_buffer: u32,
+    cb_buffer: u32,
 ) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_credential);
@@ -1607,8 +1608,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
             let kdc_proxy_settings = try_execute!(
                 // SAFETY:
                 // - `p_buffer` is not-null.
-                // - `p_buffer` points to a valid `SecPkgCredentialsKdcProxySettingsW` structure.
-                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null")) }
+                // - `p_buffer` is valid for reads of `cb_buffer` bytes.
+                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null"), cb_buffer) }
             );
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
@@ -1662,7 +1663,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
-/// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+/// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+///   followed by its strings, valid for reads of `cb_buffer` bytes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesW"))]
 #[unsafe(no_mangle)]
@@ -1670,7 +1672,7 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
     ph_credential: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
-    _cb_buffer: u32,
+    cb_buffer: u32,
 ) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_credential);
@@ -1702,8 +1704,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
             let kdc_proxy_settings = try_execute!(
                 // SAFETY:
                 // - `p_buffer` is not-null.
-                // - `p_buffer` points to a valid `SecPkgCredentialsKdcProxySettingsW` structure.
-                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null")) }
+                // - `p_buffer` is valid for reads of `cb_buffer` bytes.
+                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null"), cb_buffer) }
             );
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
