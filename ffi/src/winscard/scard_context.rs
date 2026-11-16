@@ -391,7 +391,7 @@ pub unsafe extern "system" fn SCardListCardsA(
         unsafe { save_out_buf(out_buf, msz_cards, pcch_cards) }
     );
 
-    ErrorKind::UnsupportedFeature.into()
+    ErrorKind::Success.into()
 }
 
 /// The `SCardListCardsW` function searches the `smart card database` and provides a list of named cards
