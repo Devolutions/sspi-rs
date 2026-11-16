@@ -14,9 +14,11 @@ mod inner {
     //! The FFI tests should not care about returned data correctness but rather check
     //! for memory corruptions and memory leaks.
 
+    use std::cell::Cell;
     use std::ffi::CStr;
     use std::slice::from_raw_parts_mut;
 
+    use dpapi::gkdi::GkdiError;
     use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
     use dpapi_transport::{ProxyOptions, Transport};
     use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
@@ -24,10 +26,28 @@ mod inner {
     use url::Url;
     use uuid::Uuid;
 
+    thread_local! {
+        static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
+    pub(crate) fn fail_next_call_with_hresult(hresult: u32) {
+        NEXT_HRESULT_ERROR.set(Some(hresult));
+    }
+
+    fn take_hresult_error() -> Result<()> {
+        match NEXT_HRESULT_ERROR.take() {
+            Some(hresult) => Err(GkdiError::BadHresult(hresult).into()),
+            None => Ok(()),
+        }
+    }
+
     #[allow(clippy::extra_unused_type_parameters)]
     pub(crate) async fn n_crypt_unprotect_secret<T: Transport>(
         args: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
     ) -> Result<Secret<Vec<u8>>> {
+        take_hresult_error()?;
+
         if let Some(ProxyOptions {
             proxy,
             get_session_token,
@@ -49,6 +69,8 @@ mod inner {
     pub(crate) async fn n_crypt_protect_secret<T: Transport>(
         args: CryptProtectSecretArgs<'_, '_, '_>,
     ) -> Result<Vec<u8>> {
+        take_hresult_error()?;
+
         if let Some(ProxyOptions {
             proxy,
             get_session_token,
