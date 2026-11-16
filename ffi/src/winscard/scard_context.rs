@@ -54,7 +54,7 @@ static WINSCARD_API: LazyLock<SCardApiFunctionTable> = LazyLock::new(|| {
     crate::winscard::system_scard::init_scard_api_table().expect("winscard module loading should not fail")
 });
 
-fn save_context(context: ScardContext) {
+pub(super) fn save_context(context: ScardContext) {
     SCARD_CONTEXTS
         .lock()
         .expect("SCARD_CONTEXTS mutex locking should not fail")

@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod tests;
+
 use std::ffi::CStr;
+use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use ffi_types::winscard::{
@@ -252,13 +256,17 @@ pub unsafe extern "system" fn SCardDisconnect(handle: ScardHandle, dw_dispositio
             .disconnect(try_execute!(dw_disposition.try_into(), ErrorKind::InvalidParameter))
     );
 
-    if let Ok(context) = scard.context() {
-        if context.remove_scard(handle) {
-            info!(?handle, "Successfully disconnected");
-        } else {
-            warn!("ScardHandle does not belong to the specified context")
-        }
+    let context = try_execute!(scard.context());
+    if !context.remove_scard(handle) {
+        warn!(?handle, "ScardHandle does not belong to its context");
+
+        return ErrorKind::InvalidHandle.into();
     }
+
+    // SAFETY: `handle` was created by `Box::into_raw` in `connect` and owned by its context until
+    // `remove_scard` above, so it is freed exactly once here.
+    drop(unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<WinScardHandle>(handle)) });
+    info!(?handle, "Successfully disconnected");
 
     ErrorKind::Success.into()
 }
