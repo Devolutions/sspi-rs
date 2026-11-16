@@ -422,8 +422,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `pc_packages` must be a pointer that is valid for reads.
-        ///  - `pp_package_info` must be a pointer that is valid both for reads and writes.
+        ///  - `pc_packages` must be a pointer that is valid for writes.
+        ///  - `pp_package_info` must be a pointer that is valid for writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "EnumerateSecurityPackagesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint EnumerateSecurityPackagesA(uint* pc_packages, SecPkgInfoA** pp_package_info);
@@ -436,8 +436,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `pc_packages` must be a pointer that is valid for reads.
-        ///  - `pp_package_info` must be a pointer that is valid both for reads and writes.
+        ///  - `pc_packages` must be a pointer that is valid for writes.
+        ///  - `pp_package_info` must be a pointer that is valid for writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "EnumerateSecurityPackagesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint EnumerateSecurityPackagesW(uint* pc_packages, SecPkgInfoW** pp_package_info);
