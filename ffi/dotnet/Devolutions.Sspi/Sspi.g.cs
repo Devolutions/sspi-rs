@@ -325,10 +325,11 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String.
-        ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+        ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+        ///    followed by its strings, valid for reads of `cb_buffer` bytes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint SetCredentialsAttributesA(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint _cb_buffer);
+        public static extern uint SetCredentialsAttributesA(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint cb_buffer);
 
         /// <summary>
         ///  Sets the `attributes` of a `credential`, such as the name associated with the credential. The information
@@ -342,10 +343,11 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
-        ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+        ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+        ///    followed by its strings, valid for reads of `cb_buffer` bytes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint SetCredentialsAttributesW(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint _cb_buffer);
+        public static extern uint SetCredentialsAttributesW(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint cb_buffer);
 
         /// <summary>
         ///  The `ChangeAccountPasswordA` function changes the password for a Windows domain account by using
