@@ -1815,3 +1815,87 @@ fn change_account_password_w_reaches_security_package() {
     // oracle: the NTLM package of this crate does not implement password changes.
     assert_eq!(status, ErrorKind::UnsupportedFunction.to_u32().unwrap());
 }
+
+/// Makes the first NTLM `InitializeSecurityContextW` call with a large enough output buffer and returns its status.
+///
+/// Releases the created security context and the credentials handle.
+fn first_ntlm_initialize_security_context_status(
+    f_context_req: u32,
+    target_data_rep: u32,
+    p_input: *mut SecBufferDesc,
+) -> u32 {
+    let mut cred_handle = acquire_ntlm_credentials_handle("parameter_user", "domain");
+    let mut output = [0_u8; 1024];
+    let mut buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+    let mut new_context = empty_handle();
+
+    let status = first_ntlm_initialize_security_context(
+        &mut cred_handle,
+        f_context_req,
+        target_data_rep,
+        p_input,
+        &mut buffer_desc,
+        &mut new_context,
+    );
+
+    if status == ContinueNeeded.to_u32().unwrap() {
+        assert_eq!(unsafe { DeleteSecurityContext(&mut new_context) }, 0);
+    }
+    free_credentials_handle(&mut cred_handle);
+
+    status
+}
+
+#[test]
+fn initialize_security_context_accepts_unknown_request_flags() {
+    // A bit no `ISC_REQ_*` flag of this crate defines.
+    const UNKNOWN_FLAG: u32 = 0x0800_0000;
+
+    let status = first_ntlm_initialize_security_context_status(UNKNOWN_FLAG, SECURITY_NATIVE_DREP, null_mut());
+
+    // oracle: Windows SSPI ignores `fContextReq` bits the package does not use, and NTLM always continues after NEGOTIATE.
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+}
+
+#[test]
+fn initialize_security_context_rejects_unknown_target_data_representation() {
+    // Neither SECURITY_NATIVE_DREP (0x10) nor SECURITY_NETWORK_DREP (0).
+    const UNKNOWN_DREP: u32 = 5;
+
+    let status = first_ntlm_initialize_security_context_status(0, UNKNOWN_DREP, null_mut());
+
+    // oracle: SSPI status codes, SEC_E_INVALID_PARAMETER: "One or more of the parameters passed to the function was invalid."
+    assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
+}
+
+#[test]
+fn initialize_security_context_rejects_unknown_input_buffer_type() {
+    // A value no `SECBUFFER_*` type of `sspi.h` defines.
+    const UNKNOWN_BUFFER_TYPE: u32 = 0x7FFF;
+
+    let mut data = [0_u8; 4];
+    let mut buffer = SecBuffer {
+        cb_buffer: data.len().try_into().expect("data length is a valid u32"),
+        buffer_type: UNKNOWN_BUFFER_TYPE,
+        pv_buffer: data.as_mut_ptr().cast(),
+    };
+    let mut input = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+
+    let status = first_ntlm_initialize_security_context_status(0, SECURITY_NATIVE_DREP, &mut input);
+
+    // oracle: SSPI status codes, SEC_E_INVALID_TOKEN: "The token supplied to the function is invalid."
+    assert_eq!(status, ErrorKind::InvalidToken.to_u32().unwrap());
+}

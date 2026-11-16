@@ -51,7 +51,8 @@ pub(crate) unsafe fn p_sec_buffers_to_security_buffers(raw_buffers: &[SecBuffer]
                     // - The memory region `raw_buffer.pv_buffer` points to is valid for reads of `raw_buffer.cb_buffer` elements.
                     unsafe { from_raw_parts(raw_buffer.pv_buffer.cast::<u8>(), cb_buffer_usize) }.to_vec()
                 },
-                buffer_type: SecurityBufferType::try_from(u32::try_from(raw_buffer.buffer_type).unwrap()).unwrap(),
+                buffer_type: SecurityBufferType::try_from(raw_buffer.buffer_type)
+                    .map_err(|err| Error::new(ErrorKind::InvalidToken, err.description))?,
             })
         })
         .collect::<Result<Vec<SecurityBuffer>>>()

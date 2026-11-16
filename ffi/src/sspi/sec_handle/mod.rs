@@ -556,6 +556,16 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
     Ok(NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("dw_upper must be initialized"))
 }
 
+/// Parses the `TargetDataRep` parameter of `InitializeSecurityContext` and `AcceptSecurityContext`.
+pub(crate) fn data_representation(target_data_rep: u32) -> Result<DataRepresentation> {
+    DataRepresentation::from_u32(target_data_rep).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidParameter,
+            format!("invalid target data representation: {target_data_rep:#x}"),
+        )
+    })
+}
+
 fn verify_security_package(package_name: &str) -> Result<()> {
     match package_name {
         negotiate::PKG_NAME | pku2u::PKG_NAME | kerberos::PKG_NAME | ntlm::PKG_NAME => Ok(()),
@@ -818,6 +828,10 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
@@ -855,14 +869,13 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let mut auth_data = Some(auth_data);
         let mut builder = sspi_context.initialize_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ClientRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_target_name(service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
-        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
 
         // SAFETY:
@@ -964,6 +977,10 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
+
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
@@ -1001,14 +1018,13 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let mut auth_data = Some(auth_data);
         let mut builder = sspi_context.initialize_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ClientRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_target_name(&service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
-        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
 
         try_execute!(
