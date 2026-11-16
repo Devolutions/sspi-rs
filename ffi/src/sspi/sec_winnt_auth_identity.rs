@@ -998,7 +998,7 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: SecretSlice<u8>) -> 
 
     use sspi::credssp::NStatusCode;
     use windows::Win32::Security::Credentials::{
-        CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredUnmarshalCredentialW,
+        CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredFree, CredUnmarshalCredentialW,
     };
     use windows::core::PCWSTR;
 
@@ -1028,6 +1028,21 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: SecretSlice<u8>) -> 
         });
     }
 
+    /// Owns the credential allocated by `CredUnmarshalCredentialW` and releases it with `CredFree`.
+    ///
+    /// UNTESTED: the credential must be freed on every path, including the wrong credential type.
+    /// Otherwise, every marshaled certificate logon leaks it.
+    struct UnmarshaledCredential(*mut c_void);
+
+    impl Drop for UnmarshaledCredential {
+        fn drop(&mut self) {
+            // SAFETY: The pointer was allocated by a successful `CredUnmarshalCredentialW` call and is freed only here.
+            unsafe { CredFree(self.0.cast_const()) };
+        }
+    }
+
+    let credential = UnmarshaledCredential(credential);
+
     if cred_type != CertCredential {
         return Err(Error::new(
             ErrorKind::NoCredentials,
@@ -1035,15 +1050,14 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: SecretSlice<u8>) -> 
         ));
     }
 
-    let cert_credential = credential.cast::<CERT_CREDENTIAL_INFO>();
+    // SAFETY:
+    // - The `CredUnmarshalCredentialW` function result is guaranteed to be success due to prior check.
+    // - `cred_type` is guaranteed to be `CertCredential` due to prior check.
+    // Therefore, `credential` holds a valid pointer to the `CERT_CREDENTIAL_INFO` structure.
+    let cert_thumbprint = unsafe { (*credential.0.cast::<CERT_CREDENTIAL_INFO>()).rgbHashOfCert };
+    drop(credential);
 
-    let (raw_certificate, certificate) = extract_certificate_by_thumbprint(
-        // SAFETY:
-        // - The `CredUnmarshalCredentialW` function result is guaranteed to be success due to prior check.
-        // - `cred_type` is guaranteed to be `CertCredential` due to prior check.
-        // Therefore, `cert_credential` is a valid pointer to the `CERT_CREDENTIAL_INFO` structure.
-        unsafe { (*cert_credential).rgbHashOfCert }.as_ref(),
-    )?;
+    let (raw_certificate, certificate) = extract_certificate_by_thumbprint(cert_thumbprint.as_ref())?;
 
     let username = crate::sspi::scard_cert::extract_upn_from_certificate(&certificate)?;
     let username = Utf16String::from_str(&username).to_bytes_le();
