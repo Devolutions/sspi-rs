@@ -198,7 +198,7 @@ fn initialize_negotiate_security_context_with_package_list(user: &str, pkg_list:
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             (&raw mut credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -360,7 +360,7 @@ fn initialize_security_context_w() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut client_cred_handle,
             null_mut(),
@@ -375,7 +375,7 @@ fn initialize_security_context_w() {
             SECPKG_CRED_INBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut server_cred_handle,
             null_mut(),
@@ -577,7 +577,7 @@ fn initialize_security_context_a() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut client_cred_handle,
             null_mut(),
@@ -592,7 +592,7 @@ fn initialize_security_context_a() {
             SECPKG_CRED_INBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut server_cred_handle,
             null_mut(),
@@ -775,7 +775,7 @@ fn acquire_credentials_handle_w_null_credentials() {
                 SECPKG_CRED_OUTBOUND,
                 null::<c_void>(),
                 ptr::from_ref(&credentials).cast(),
-                dummy,
+                Some(dummy),
                 null::<c_void>(),
                 &mut cred_handle,
                 null_mut(),
@@ -818,7 +818,43 @@ fn acquire_credentials_handle_w_empty_credentials() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
+            null::<c_void>(),
+            &mut cred_handle,
+            null_mut(),
+        )
+    };
+    assert_eq!(status, 0);
+
+    assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
+}
+
+/// Also run it under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
+#[test]
+fn acquire_credentials_handle_w_without_get_key_fn() {
+    let pkg_name = "NTLM\0".encode_utf16().collect::<Vec<_>>();
+    let user = "user".encode_utf16().collect::<Vec<_>>();
+    let password = "password".encode_utf16().collect::<Vec<_>>();
+    let credentials = SecWinntAuthIdentityW {
+        user: user.as_ptr(),
+        user_length: user.len().try_into().unwrap(),
+        domain: null(),
+        domain_length: 0,
+        password: password.as_ptr(),
+        password_length: password.len().try_into().unwrap(),
+        flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+    };
+    let mut cred_handle = empty_handle();
+
+    // oracle: spec — `pGetKeyFn` is reserved and callers pass NULL (MS-DOCS AcquireCredentialsHandleW).
+    let status = unsafe {
+        AcquireCredentialsHandleW(
+            null_mut(),
+            pkg_name.as_ptr(),
+            SECPKG_CRED_OUTBOUND,
+            null::<c_void>(),
+            ptr::from_ref(&credentials).cast(),
+            None,
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -881,7 +917,7 @@ fn acquire_credentials_handle_a_null_credentials() {
                 SECPKG_CRED_OUTBOUND,
                 null::<c_void>(),
                 ptr::from_ref(&credentials).cast(),
-                dummy,
+                Some(dummy),
                 null::<c_void>(),
                 &mut cred_handle,
                 null_mut(),
@@ -924,7 +960,7 @@ fn acquire_credentials_handle_a_empty_credentials() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -1051,7 +1087,7 @@ fn acquire_ntlm_credentials_handle_with_password(user: &str, domain: &str, passw
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
