@@ -76,7 +76,7 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 ///
 /// * `secret` must be a non-null, properly-aligned pointer to the secret buffer, valid for reads of `secret_len` bytes.
 /// * `sid` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the SID.
-/// * `root_key` must be a valid, properly-aligned pointer to the root key UUID. This parameter is optional and can be NULL.
+/// * `root_key` must be a valid pointer to the root key UUID, which does not need to be aligned. This parameter is optional and can be NULL.
 /// * `server` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the target server hostname.
 /// * `username` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the username.
 /// * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
@@ -148,8 +148,10 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         )
         .to_owned();
         let root_key_id = if !root_key.is_null() {
-            // SAFETY: `root_key` is guaranteed to be non-null due to the prior check.
-            let id = unsafe { *root_key };
+            // SAFETY:
+            // - `root_key` is guaranteed to be non-null due to the prior check.
+            // - `root_key` points to a valid UUID, which callers may place at an unaligned address in a packed structure.
+            let id = unsafe { root_key.read_unaligned() };
             let root_key = Uuid::from_fields(id.data1, id.data2, id.data3, &id.data4);
 
             Some(root_key)
@@ -643,6 +645,46 @@ mod tests {
         assert_ne!(status, ERROR_SUCCESS);
         assert!(blob.is_null());
         assert_eq!(blob_len, 0);
+    }
+
+    #[test]
+    fn protect_secret_accepts_unaligned_root_key() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let root_key = ffi_types::Uuid {
+            data1: 0x0102_0304,
+            data2: 0x0506,
+            data3: 0x0708,
+            data4: [9, 10, 11, 12, 13, 14, 15, 16],
+        };
+        // The GUID is placed one byte past an aligned address, as in a packed caller structure.
+        #[repr(C, align(4))]
+        struct AlignedBuf([u8; size_of::<ffi_types::Uuid>() + 1]);
+        let mut root_key_buf = AlignedBuf([0; size_of::<ffi_types::Uuid>() + 1]);
+        let unaligned_root_key = root_key_buf.0[1..].as_mut_ptr().cast::<ffi_types::Uuid>();
+        unsafe { unaligned_root_key.write_unaligned(root_key) };
+        let mut blob: LpByte = null_mut();
+        let mut blob_len = 0;
+
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                unaligned_root_key,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        assert_eq!(status, ERROR_SUCCESS);
+        unsafe { DpapiFree(blob) };
     }
 
     #[test]
