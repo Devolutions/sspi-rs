@@ -553,6 +553,9 @@ namespace Devolutions.Sspi
         ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
         ///    This parameter can be NULL.
         ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
+        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
+        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
         ///  * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
@@ -585,6 +588,9 @@ namespace Devolutions.Sspi
         ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
         ///    This parameter can be NULL.
         ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
+        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
+        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
         ///  * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
