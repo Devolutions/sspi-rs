@@ -371,7 +371,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         &mut c_card_id,
                         freshness_counter,
-                        c_cache_key.into_raw().cast(),
+                        c_cache_key.as_ptr().cast_mut().cast(),
                         ptr::from_mut(&mut data).cast(),
                         &mut data_len,
                     )
@@ -443,7 +443,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         &mut c_card_id,
                         freshness_counter,
-                        c_cache_key.into_raw().cast(),
+                        c_cache_key.as_ptr().cast_mut().cast(),
                         value.as_ptr(),
                         value.len().try_into()?,
                     )
@@ -749,22 +749,26 @@ impl WinScardContext for SystemScardContext {
                 return Err(Error::new(ErrorKind::InternalError, "u32 to usize conversion error"));
             };
 
-            let name = if let Ok(name) = String::from_utf8(
-                // SAFETY: `data` pointer is a local pointer that was initialized by `SCardGetCardTypeProviderNameA` function.
-                unsafe { from_raw_parts(data, data_len) }.to_vec(),
-            ) {
-                name
-            } else {
-                try_execute!(
-                    // SAFETY:
-                    // - `h_context` is set by a previous call to `SCardEstablishContext`.
-                    // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
-                    unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
-                    "SCardFreeMemory failed"
-                )?;
+            // SAFETY: `data` pointer is a local pointer that was initialized by `SCardGetCardTypeProviderNameA` function.
+            let mut name = unsafe { from_raw_parts(data, data_len) }.to_vec();
 
-                return Err(Error::new(ErrorKind::InternalError, "u32 to usize conversion error"));
-            };
+            // UNTESTED: `data` must be freed on every path after a successful call, including success.
+            // Otherwise, every provider name query leaks the buffer allocated by `SCARD_AUTOALLOCATE`.
+            try_execute!(
+                // SAFETY:
+                // - `h_context` is set by a previous call to `SCardEstablishContext`.
+                // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
+                unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
+                "SCardFreeMemory failed"
+            )?;
+
+            // The returned length includes the null terminator.
+            if let Some(nul_position) = name.iter().position(|byte| *byte == 0) {
+                name.truncate(nul_position);
+            }
+
+            let name = String::from_utf8(name)
+                .map_err(|_| Error::new(ErrorKind::InternalError, "card type provider name is not valid UTF-8"))?;
 
             Ok(Cow::Owned(name))
         }
