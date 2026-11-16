@@ -497,9 +497,19 @@ namespace Devolutions.Sspi
         [DllImport(__DllName, EntryPoint = "SspiFreeAuthIdentity", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SspiFreeAuthIdentity(void* auth_data);
 
+        /// <summary>
+        ///  Returns the table of the exported SSPI functions.
+        ///
+        ///  Every call returns the same table, which the caller must not modify or free.
+        /// </summary>
         [DllImport(__DllName, EntryPoint = "InitSecurityInterfaceA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern SecurityFunctionTableA* InitSecurityInterfaceA();
 
+        /// <summary>
+        ///  Returns the table of the exported SSPI functions.
+        ///
+        ///  Every call returns the same table, which the caller must not modify or free.
+        /// </summary>
         [DllImport(__DllName, EntryPoint = "InitSecurityInterfaceW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern SecurityFunctionTableW* InitSecurityInterfaceW();
 
