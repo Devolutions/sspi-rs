@@ -20,10 +20,10 @@ use crate::sspi::common::{AcceptSecurityContext, DeleteSecurityContext, FreeCont
 use crate::sspi::credentials_attributes::CredentialsAttributes;
 use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
 use crate::sspi::sec_handle::{
-    AcquireCredentialsHandleA, AcquireCredentialsHandleW, CredentialsHandle, CredentialsRegistry,
-    InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS, QueryContextAttributesA,
-    QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW, SspiHandle,
-    credentials_by_handle,
+    AcquireCredentialsHandleA, AcquireCredentialsHandleW, ChangeAccountPasswordW, CredentialsHandle,
+    CredentialsRegistry, InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS,
+    QueryContextAttributesA, QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW,
+    SspiHandle, credentials_by_handle,
 };
 use crate::sspi::sec_pkg_info::{
     EnumerateSecurityPackagesA, EnumerateSecurityPackagesW, PSecPkgInfoA, PSecPkgInfoW, QuerySecurityPackageInfoA,
@@ -1778,4 +1778,41 @@ fn initialize_security_context_rejects_too_small_output_buffer() {
     assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
     assert_eq!(output, [0; 256]);
     free_credentials_handle(&mut cred_handle);
+}
+
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the strings are read within their bounds.
+#[test]
+fn change_account_password_w_reaches_security_package() {
+    let mut package = "NTLM\0".encode_utf16().collect::<Vec<_>>();
+    let mut domain = "domain\0".encode_utf16().collect::<Vec<_>>();
+    let mut account = "user\0".encode_utf16().collect::<Vec<_>>();
+    let mut old_password = "old_password\0".encode_utf16().collect::<Vec<_>>();
+    let mut new_password = "new_password\0".encode_utf16().collect::<Vec<_>>();
+    let mut output = [0_u8; 1024];
+    let mut buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+
+    let status = unsafe {
+        ChangeAccountPasswordW(
+            package.as_mut_ptr(),
+            domain.as_mut_ptr(),
+            account.as_mut_ptr(),
+            old_password.as_mut_ptr(),
+            new_password.as_mut_ptr(),
+            false,
+            0,
+            &mut buffer_desc,
+        )
+    };
+
+    // oracle: the NTLM package of this crate does not implement password changes.
+    assert_eq!(status, ErrorKind::UnsupportedFunction.to_u32().unwrap());
 }
