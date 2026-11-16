@@ -5,6 +5,7 @@ mod network_client;
 mod session_token;
 
 use std::ffi::{CStr, c_void};
+use std::ptr::null_mut;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use dpapi::rpc::auth::AuthError;
@@ -25,6 +26,22 @@ const NTE_INVALID_PARAMETER: u32 = 0x80090027;
 const NTE_INTERNAL_ERROR: u32 = 0x8009002d;
 const NTE_NO_MEMORY: u32 = 0x8009000e;
 const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x80070005;
+
+/// Returns `status` if it is a failure HRESULT, or [NTE_INTERNAL_ERROR] otherwise.
+///
+/// Error codes from the domain or KDC are untrusted, and one without the severity bit set would make a failed call
+/// look successful to a caller checking `FAILED(status)` or `status != ERROR_SUCCESS`.
+fn failure_status(status: u32) -> u32 {
+    const HRESULT_SEVERITY_ERROR: u32 = 0x8000_0000;
+
+    if status & HRESULT_SEVERITY_ERROR == 0 {
+        error!(status, "Error status is not a failure HRESULT");
+
+        NTE_INTERNAL_ERROR
+    } else {
+        status
+    }
+}
 
 /// Type that represents a function for obtaining the session token.
 ///
@@ -90,6 +107,16 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         check_null!(password);
         check_null!(blob);
         check_null!(blob_len);
+
+        // Every error path below leaves the outputs defined, so a caller that frees them on failure stays sound.
+        // SAFETY: `blob` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *blob = null_mut();
+        }
+        // SAFETY: `blob_len` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *blob_len = 0;
+        }
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -206,6 +233,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             error!("Output DPAPI blob is empty");
             return NTE_INTERNAL_ERROR;
         }
+        // Converted before the allocation, so no error path after it leaves `*blob` pointing to the allocation.
+        let blob_data_len = try_execute!(blob_data.len().try_into(), NTE_INTERNAL_ERROR);
 
         // SAFETY: Memory allocation is safe.
         let blob_buf = unsafe { libc::malloc(blob_data.len()).cast::<u8>() };
@@ -227,7 +256,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 
         // SAFETY: `blob_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *blob_len = try_execute!(blob_data.len().try_into(), NTE_INTERNAL_ERROR);
+            *blob_len = blob_data_len;
         }
 
         ERROR_SUCCESS
@@ -286,6 +315,16 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         check_null!(password);
         check_null!(secret);
         check_null!(secret_len);
+
+        // Every error path below leaves the outputs defined, so a caller that frees them on failure stays sound.
+        // SAFETY: `secret` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *secret = null_mut();
+        }
+        // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *secret_len = 0;
+        }
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -376,9 +415,13 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         let secret_data = match secret_data_result {
             Ok(secret_data) => secret_data,
             Err(Error::Auth(AuthError::Sspi(sspi_error))) => {
-                return u32::from(sspi_error.error_type)
+                error!(error = %sspi_error, "Authentication failed");
+                return failure_status(u32::from(sspi_error.error_type));
             },
-            Err(Error::Gkdi(dpapi::gkdi::GkdiError::BadHresult(hresult))) => { return hresult },
+            Err(Error::Gkdi(dpapi::gkdi::GkdiError::BadHresult(hresult))) => {
+                error!(hresult, "GetKey call failed");
+                return failure_status(hresult);
+            },
             Err(Error::Gkdi(dpapi::gkdi::GkdiError::IsNotAuthorized)) => { return HRESULT_ERROR_ACCESS_DENIED },
             Err(err) => {
                 error!(%err, "an error occurred");
@@ -390,6 +433,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             error!("Decrypted secret is empty.");
             return NTE_INTERNAL_ERROR;
         }
+        // Converted before the allocation, so no error path after it leaves `*secret` pointing to the allocation.
+        let secret_data_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
 
         // SAFETY: Memory allocation is safe.
         let secret_buf = unsafe { libc::malloc(secret_data.expose_secret().len()).cast::<u8>() };
@@ -411,7 +456,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
         // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *secret_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
+            *secret_len = secret_data_len;
         }
 
         ERROR_SUCCESS
@@ -450,7 +495,7 @@ mod tests {
     //!
     //! They check only the FFI layer, not the correctness of the DPAPI functions.
 
-    use std::ptr::{null, null_mut};
+    use std::ptr::{NonNull, null, null_mut};
 
     use super::*;
 
@@ -510,6 +555,74 @@ mod tests {
 
         unsafe { DpapiFree(blob) };
         unsafe { DpapiFree(decrypted_secret) };
+    }
+
+    /// Calls `DpapiUnprotectSecret` with outputs pre-set to garbage and returns the status and outputs.
+    fn unprotect_failing_with_hresult(hresult: u32) -> (u32, LpByte, Dword) {
+        let blob = b"DPAPI_blob";
+        let blob_len: u32 = blob.len().try_into().expect("blob length must fit into u32");
+        let mut secret: LpByte = NonNull::dangling().as_ptr();
+        let mut secret_len = Dword::MAX;
+
+        api::fail_next_call_with_hresult(hresult);
+        let status = unsafe {
+            DpapiUnprotectSecret(
+                blob.as_ptr(),
+                blob_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+
+        (status, secret, secret_len)
+    }
+
+    // oracle: spec MS-ERREF §2.1 HRESULT
+    #[test]
+    fn unprotect_secret_never_reports_success_for_server_success_hresult() {
+        for (name, hresult) in [("S_OK", 0), ("S_FALSE", 1)] {
+            let (status, secret, secret_len) = unprotect_failing_with_hresult(hresult);
+
+            assert!(status & 0x8000_0000 != 0, "{name}: status {status:#x} is not a failure");
+            assert!(secret.is_null(), "{name}: secret is not NULL");
+            assert_eq!(secret_len, 0, "{name}: secret length is not 0");
+        }
+    }
+
+    #[test]
+    fn protect_secret_clears_outputs_on_error() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        api::fail_next_call_with_hresult(HRESULT_ERROR_ACCESS_DENIED);
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        assert_ne!(status, ERROR_SUCCESS);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
     }
 
     #[test]
