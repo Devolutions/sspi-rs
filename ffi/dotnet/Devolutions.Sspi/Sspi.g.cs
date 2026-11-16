@@ -544,7 +544,7 @@ namespace Devolutions.Sspi
         ///
         ///  * `secret` must be a non-null, properly-aligned pointer to the secret buffer, valid for reads of `secret_len` bytes.
         ///  * `sid` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the SID.
-        ///  * `root_key` must be a valid, properly-aligned pointer to the root key UUID. This parameter is optional and can be NULL.
+        ///  * `root_key` must be a valid pointer to the root key UUID, which does not need to be aligned. This parameter is optional and can be NULL.
         ///  * `server` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the target server hostname.
         ///  * `username` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the username.
         ///  * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
