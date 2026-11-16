@@ -1154,7 +1154,7 @@ unsafe fn query_context_attributes_common(
 
                     nego_info.nego_state = SECPKG_NEGOTIATION_COMPLETE.try_into().unwrap();
 
-                    let package_info: RawSecPkgInfoW = package_info.into();
+                    let package_info = try_execute!(RawSecPkgInfoW::try_from(package_info));
                     nego_info.package_info = package_info.0;
                 } else {
                     let nego_info = p_buffer.cast::<SecNegoInfoA>();
@@ -1164,7 +1164,7 @@ unsafe fn query_context_attributes_common(
 
                     nego_info.nego_state = SECPKG_NEGOTIATION_COMPLETE.try_into().unwrap();
 
-                    let package_info: RawSecPkgInfoA = package_info.into();
+                    let package_info = try_execute!(RawSecPkgInfoA::try_from(package_info));
                     nego_info.package_info = package_info.0;
                 }
 
@@ -1407,13 +1407,13 @@ unsafe fn query_context_attributes_common(
         if is_wide {
             let nego_info = p_buffer.cast::<*mut SecPkgInfoW>();
 
-            let package_info: RawSecPkgInfoW = package_info.into();
+            let package_info = try_execute!(RawSecPkgInfoW::try_from(package_info));
             // SAFETY: `nego_info` is non-null because it was cast from a non-null `p_buffer`.
             unsafe { *nego_info = package_info.0; }
         } else {
             let nego_info = p_buffer.cast::<*mut SecPkgInfoA>();
 
-            let package_info: RawSecPkgInfoA = package_info.into();
+            let package_info = try_execute!(RawSecPkgInfoA::try_from(package_info));
             // SAFETY: `nego_info` is non-null because it was cast from a non-null `p_buffer`.
             unsafe { *nego_info = package_info.0; }
         }
