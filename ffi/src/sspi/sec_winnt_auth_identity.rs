@@ -1,4 +1,4 @@
-use std::ptr::copy_nonoverlapping;
+use std::ptr::{self, copy_nonoverlapping};
 use std::slice::from_raw_parts;
 
 #[cfg(feature = "tsssp")]
@@ -1254,38 +1254,31 @@ pub unsafe extern "system" fn SspiEncodeStringsAsAuthIdentity(
             return ErrorKind::InvalidParameter.to_u32().unwrap();
         }
 
-        // SAFETY: Memory allocation is safe.
-        let user = unsafe { libc::malloc(user_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_user_name` is valid for reads of `user_length` code units plus the null-terminator.
+        let user = unsafe { duplicate_wide_c_string(psz_user_name, user_length) };
         if user.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
         }
 
-        // SAFETY:
-        // - `psz_user_name` is guaranteed to be non-null due to the prior check.
-        // - `user` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_user_name, user, user_length) };
-
-        // SAFETY: Memory allocation is safe.
-        let domain = unsafe { libc::malloc(domain_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_domain_name` is valid for reads of `domain_length` code units plus the null-terminator.
+        let domain = unsafe { duplicate_wide_c_string(psz_domain_name, domain_length) };
         if domain.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
+            // SAFETY: `user` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(user.cast()) };
+
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
         }
 
-        // SAFETY:
-        // - `psz_domain_name` is guaranteed to be non-null due to the prior check.
-        // - `domain` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_domain_name, domain, domain_length) };
-
-        // SAFETY: Memory allocation is safe.
-        let password = unsafe { libc::malloc(password_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_packed_credentials_string` is valid for reads of `password_length` code units plus the null-terminator.
+        let password = unsafe { duplicate_wide_c_string(psz_packed_credentials_string, password_length) };
         if password.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
-        }
+            // SAFETY: `user` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(user.cast()) };
+            // SAFETY: `domain` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(domain.cast()) };
 
-        // SAFETY:
-        // - `psz_packed_credentials_string` is guaranteed to be non-null due to the prior check.
-        // - `password` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_packed_credentials_string, password, password_length) };
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
+        }
 
         let auth_identity = SecWinntAuthIdentityW {
             user,
@@ -1304,6 +1297,41 @@ pub unsafe extern "system" fn SspiEncodeStringsAsAuthIdentity(
         0
     }
 }
+
+/// Copies a wide C string of `len` code units into a new `malloc` allocation that ends with a null-terminator.
+///
+/// Returns a null pointer when the allocation fails.
+///
+/// # Safety
+///
+/// `src` must be valid for reads of `len` code units.
+unsafe fn duplicate_wide_c_string(src: *const SecWChar, len: usize) -> *mut SecWChar {
+    let Some(size) = len
+        .checked_add(1 /* null-terminator */)
+        .and_then(|units| units.checked_mul(size_of::<SecWChar>()))
+    else {
+        return ptr::null_mut();
+    };
+
+    // SAFETY: `malloc` has no preconditions.
+    let dst = unsafe { libc::malloc(size) }.cast::<SecWChar>();
+    if dst.is_null() {
+        return dst;
+    }
+
+    // SAFETY:
+    // - `src` is valid for reads of `len` code units, per the safety preconditions.
+    // - `dst` is non-null and valid for writes of `len + 1` code units due to the allocation size.
+    unsafe { copy_nonoverlapping(src, dst, len) };
+
+    // SAFETY: `dst` is valid for writes of `len + 1` code units due to the allocation size.
+    let terminator = unsafe { dst.add(len) };
+    // SAFETY: `terminator` points to the last code unit of the allocation.
+    unsafe { terminator.write(0) };
+
+    dst
+}
+
 /// Frees the memory allocated for the specified identity structure.
 ///
 /// [MSDN Reference](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspifreeauthidentity)
@@ -1332,8 +1360,20 @@ pub unsafe extern "system" fn SspiFreeAuthIdentity(auth_data: *mut c_void) -> Se
         // SAFETY: `auth_data` was allocated by us.
         unsafe { libc::free(auth_data.domain.cast::<c_void>().cast_mut()); }
 
+        let password = auth_data.password.cast_mut();
+        if !password.is_null() {
+            let password_length = try_execute!(usize::try_from(auth_data.password_length), ErrorKind::InvalidParameter);
+            for i in 0..password_length {
+                // SAFETY: `password` was allocated by us with room for `password_length` code units.
+                let code_unit = unsafe { password.add(i) };
+                // SAFETY: `code_unit` lies within the password allocation.
+                // A volatile write keeps the compiler from eliding the wipe of memory that is freed next.
+                unsafe { ptr::write_volatile(code_unit, 0) };
+            }
+        }
+
         // SAFETY: `auth_data` was allocated by us.
-        unsafe { libc::free(auth_data.password.cast::<c_void>().cast_mut()); }
+        unsafe { libc::free(password.cast::<c_void>()); }
 
         // SAFETY:
         // - `auth_data` is guaranteed to be non-null.
@@ -1397,6 +1437,32 @@ mod tests {
         let auth_data = ptr::from_mut(identity).cast();
         let status = unsafe { SspiFreeAuthIdentity(auth_data) };
 
+        assert_eq!(status, 0);
+    }
+
+    /// Also run it under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
+    #[test]
+    fn sspi_encode_strings_as_auth_identity_null_terminates_strings() {
+        let (username, password, domain) = get_user_credentials();
+        let mut identity = null_mut::<c_void>();
+
+        let status = unsafe {
+            SspiEncodeStringsAsAuthIdentity(username.as_ptr(), domain.as_ptr(), password.as_ptr(), &mut identity)
+        };
+        assert_eq!(status, 0);
+
+        let encoded = unsafe { identity.cast::<SecWinntAuthIdentityW>().as_ref() }.expect("identity is not null");
+        let code_unit_after = |ptr: *const u16, len: u32| {
+            let after = unsafe { ptr.add(len.try_into().unwrap()) };
+            unsafe { after.read() }
+        };
+
+        // oracle: spec — SEC_WINNT_AUTH_IDENTITY_W strings are LPWSTR, which callers may read up to a null-terminator.
+        assert_eq!(code_unit_after(encoded.user, encoded.user_length), 0);
+        assert_eq!(code_unit_after(encoded.domain, encoded.domain_length), 0);
+        assert_eq!(code_unit_after(encoded.password, encoded.password_length), 0);
+
+        let status = unsafe { SspiFreeAuthIdentity(identity) };
         assert_eq!(status, 0);
     }
 
