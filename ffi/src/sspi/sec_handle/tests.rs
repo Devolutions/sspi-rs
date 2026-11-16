@@ -1658,6 +1658,21 @@ fn query_context_attributes_null_buffer() {
 }
 
 #[test]
+fn query_context_attributes_null_context() {
+    let mut sizes = SecPkgContextSizes {
+        cb_max_token: 0,
+        cb_max_signature: 0,
+        cb_block_size: 0,
+        cb_security_trailer: 0,
+    };
+
+    let status = unsafe { QueryContextAttributesW(null_mut(), SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) };
+
+    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    assert_eq!(status, ErrorKind::InvalidHandle.to_u32().unwrap());
+}
+
+#[test]
 fn initialize_security_context_should_fail_with_invalid_parameter() {
     let pkg_name = "NTLM\0".encode_utf16().collect::<Vec<_>>();
     let mut pkg_info_ptr: PSecPkgInfoW = null_mut::<SecPkgInfoW>();
