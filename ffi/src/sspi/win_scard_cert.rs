@@ -377,13 +377,17 @@ pub fn finalize_smart_card_info(cert_serial_number: &[u8]) -> Result<SmartCardIn
         key_container_name.pop();
 
         let context = if let Ok(context) = acquire_key_container_context(&key_container_name) {
-            context
+            CryptContext(context)
         } else {
             continue;
         };
 
-        // SAFETY: `context` is obtained from the successful `acquire_key_container_context` function call.
-        if let Ok(certificate) = unsafe { get_key_container_certificate(context) }
+        // SAFETY: `context` holds a handle obtained from the successful `acquire_key_container_context` function call.
+        let certificate = unsafe { get_key_container_certificate(context.0) };
+        // The key container context is needed only to read its certificate.
+        drop(context);
+
+        if let Ok(certificate) = certificate
             && certificate.tbs_certificate.serial_number.0 == cert_serial_number
         {
             // SAFETY: `crypt_context` holds a handle obtained from the successful `CryptAcquireContextW` function call.
