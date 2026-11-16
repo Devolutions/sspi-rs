@@ -58,17 +58,19 @@ pub(crate) unsafe fn p_sec_buffers_to_security_buffers(raw_buffers: &[SecBuffer]
         .collect::<Result<Vec<SecurityBuffer>>>()
 }
 
-/// Copies buffers from `from_buffers` to `to_buffers`.
+/// Copies buffers from `from_buffers` to the `c_buffers` security buffers of `to_buffers`.
 ///
+/// If `to_buffers` has fewer buffers than `from_buffers`, the function fails with [`ErrorKind::BufferTooSmall`] and writes nothing.
 /// When `allocate` is `false`, a non-null `to_buffers[i].pv_buffer` is a caller-provided buffer of `to_buffers[i].cb_buffer` bytes.
 /// If any of them is too small for its data, the function fails with [`ErrorKind::BufferTooSmall`] and writes nothing.
 ///
 /// # Safety
 ///
-/// The `to_buffers` must be a valid pointer to an array of security buffers. It must be valid for writes of `from_buffers.len()` elements.
+/// The `to_buffers` must be a valid pointer to an array of `c_buffers` security buffers.
 /// Additionally, if `allocate` is `false`, each non-null `to_buffers[i].pv_buffer` must be a valid pointer for writes of `to_buffers[i].cb_buffer` bytes.
 pub(crate) unsafe fn copy_to_c_sec_buffer(
     to_buffers: PSecBuffer,
+    c_buffers: u32,
     from_buffers: &[SecurityBuffer],
     allocate: bool,
 ) -> Result<()> {
@@ -76,9 +78,20 @@ pub(crate) unsafe fn copy_to_c_sec_buffer(
         return Err(Error::new(ErrorKind::InvalidParameter, "to_buffers cannot be null"));
     }
 
+    let c_buffers = usize::try_from(c_buffers)?;
+    if !(from_buffers.len() <= c_buffers) {
+        return Err(Error::new(
+            ErrorKind::BufferTooSmall,
+            format!(
+                "{c_buffers} output buffers are too few for {} buffers",
+                from_buffers.len()
+            ),
+        ));
+    }
+
     // SAFETY:
     // - `to_buffers` is guaranteed to be non-null due to the prior check.
-    // - The memory region `to_buffers` points to is valid for writes of `from_buffers.len()` elements.
+    // - The memory region `to_buffers` points to is valid for writes of `c_buffers` elements, which are at least `from_buffers.len()`.
     let to_buffers = unsafe { from_raw_parts_mut(to_buffers, from_buffers.len()) };
 
     if !allocate {
