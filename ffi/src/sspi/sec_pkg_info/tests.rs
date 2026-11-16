@@ -27,6 +27,8 @@ const PACKAGE_INFOS: &[(&str, &str, u32)] = &[
     CREDSSP_PACKAGE_INFO,
 ];
 
+/// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
+/// which rejects references to the uninitialized allocation.
 #[test]
 fn enumerate_security_packages_a() {
     let mut packages_amount = 0;
@@ -60,6 +62,8 @@ fn enumerate_security_packages_a() {
     assert_eq!(status, 0);
 }
 
+/// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
+/// which rejects references to the uninitialized allocation.
 #[test]
 fn enumerate_security_packages_w() {
     let mut packages_amount = 0;
@@ -155,6 +159,8 @@ fn check_query_security_package_info_w(package_name: &str, comment: &str, max_to
     assert_eq!(status, 0);
 }
 
+/// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
+/// which rejects references to the uninitialized allocation.
 #[test]
 fn query_security_package_info_a() {
     for &(name, comment, max_token_len) in PACKAGE_INFOS {
@@ -162,6 +168,8 @@ fn query_security_package_info_a() {
     }
 }
 
+/// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
+/// which rejects references to the uninitialized allocation.
 #[test]
 fn query_security_package_info_w() {
     for &(name, comment, max_token_len) in PACKAGE_INFOS {
