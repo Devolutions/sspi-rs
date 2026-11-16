@@ -214,6 +214,18 @@ pub fn extract_extended_key_usage_from_certificate(certificate: &Certificate) ->
 }
 
 /// Extracts the user principal name from the smart card certificate by searching in the Subject Alternative Name.
+///
+/// [Smart Card Certificate Requirements and Enumeration](https://learn.microsoft.com/en-us/windows/security/identity-protection/smart-cards/smart-card-certificate-requirements-and-enumeration):
+///
+/// > Certificate mapping is based on the UPN that is contained in the subjectAltName (SAN) field of the certificate.
+///
+/// Windows also supports certificates without a SAN:
+///
+/// > SSL/TLS can map certificates that don't have SAN, and the mapping is done by using the AltSecID attributes on client accounts.
+/// > The X509 AltSecID, which is used by SSL/TLS client authentication is of the form `"X509: <Issuer Name> <Subject Name>"`.
+/// > The `<Issuer Name>` and `<Subject Name>` are taken from the client certificate, with '\r' and '\n' replaced with ','.
+///
+/// We cannot use the AltSecID attributes of client accounts, so a certificate without a UPN in its SAN is rejected.
 #[instrument(level = "trace", ret)]
 pub fn extract_upn_from_certificate(certificate: &Certificate) -> Result<String> {
     let subject_alt_name_ext = &certificate
@@ -238,29 +250,31 @@ pub fn extract_upn_from_certificate(certificate: &Certificate) -> Result<String>
         ));
     };
 
-    let GeneralName::OtherName(other_name) = alternate_name.0.first().expect("there is always at least one element")
-    else {
-        return Err(Error::new(
-            ErrorKind::IncompleteCredentials,
-            "Subject Alternate Name has unsupported value type",
-        ));
-    };
+    let upn = alternate_name
+        .0
+        .iter()
+        .find_map(|name| match name {
+            GeneralName::OtherName(other_name) if other_name.type_id.0 == oids::user_principal_name() => {
+                Some(other_name)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::IncompleteCredentials,
+                "Subject Alternative Name does not contain a UPN",
+            )
+        })?;
 
-    if other_name.type_id.0 != oids::user_principal_name() {
-        return Err(Error::new(
-            ErrorKind::IncompleteCredentials,
-            "Subject Alternate Name must be UPN",
-        ));
-    }
-
-    let data: Utf8StringAsn1 = picky_asn1_der::from_bytes(&other_name.value.0.0)?;
+    let data: Utf8StringAsn1 = picky_asn1_der::from_bytes(&upn.value.0.0)?;
     Ok(data.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use picky::x509::Cert;
-    use picky_asn1_x509::Certificate;
+    use picky_asn1::restricted_string::IA5String;
+    use picky_asn1_x509::{Certificate, Extension, ExtensionView, GeneralName, GeneralNames, oids};
 
     use super::{extract_upn_from_certificate, is_ec_certificate, validate_certificate};
 
@@ -321,5 +335,51 @@ mod tests {
         for (name, certificate) in &invalid_certificates {
             assert!(validate_certificate(certificate, "pw11@example.com").is_err(), "{name}");
         }
+    }
+
+    /// Replaces the Subject Alternative Name of the `pw11` certificate with `names`.
+    fn pw11_with_subject_alt_name(names: Vec<GeneralName>) -> Vec<u8> {
+        let mut certificate: Certificate = Cert::from_pem_str(include_str!("../../../test_assets/pw11.cer"))
+            .unwrap()
+            .into();
+        let extensions = &mut certificate.tbs_certificate.extensions.0.0;
+        extensions.retain(|extension| extension.extn_id().0 != oids::subject_alternative_name());
+        extensions.push(Extension::new_subject_alt_name(GeneralNames::from(names)));
+
+        picky_asn1_der::to_vec(&certificate).unwrap()
+    }
+
+    #[test]
+    fn empty_subject_alt_name_is_rejected() {
+        let certificate = pw11_with_subject_alt_name(Vec::new());
+
+        // oracle: spec — smart card logon needs the UPN from the SAN, and an empty SAN has none.
+        validate_certificate(&certificate, "pw11@example.com").expect_err("certificate has no UPN");
+    }
+
+    #[test]
+    fn upn_after_other_subject_alt_names_is_found() {
+        let upn = pw11_upn();
+        let certificate = pw11_with_subject_alt_name(vec![
+            GeneralName::DnsName(IA5String::from_string("pw11.example.com".to_owned()).unwrap().into()),
+            upn,
+        ]);
+
+        // oracle: spec — the UPN is an otherName entry of the SAN, which is a sequence with no ordering (RFC 5280 § 4.2.1.6).
+        validate_certificate(&certificate, "pw11@example.com").expect("certificate is valid");
+    }
+
+    fn pw11_upn() -> GeneralName {
+        let certificate: Certificate = Cert::from_pem_str(include_str!("../../../test_assets/pw11.cer"))
+            .unwrap()
+            .into();
+        certificate
+            .extensions()
+            .iter()
+            .find_map(|extension| match extension.extn_value() {
+                ExtensionView::SubjectAltName(names) => names.0.first().cloned(),
+                _ => None,
+            })
+            .unwrap()
     }
 }
