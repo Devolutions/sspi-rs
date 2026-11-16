@@ -5,14 +5,33 @@ pub mod functions;
 #[cfg(not(target_os = "macos"))]
 use core::ffi::{c_long, c_ulong};
 use core::ptr::NonNull;
-use std::env;
 use std::ffi::{CStr, CString};
+use std::{env, ptr};
 
 use ffi_types::{LpCStr, LpVoid};
 use libc::{RTLD_LAZY, RTLD_LOCAL, c_void, dlclose, dlopen, dlsym};
+use winscard::winscard::{CurrentState, ReaderState};
 use winscard::{Error, ErrorKind, WinScardResult};
 
 use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
+
+// The pcsc-lite structure layouts differ from the Windows ones and between pcsc-lite targets.
+//
+// pcsc-lite declares `SCARD_IO_REQUEST` and `SCARD_READERSTATE` in `PCSC/pcsclite.h`
+// (https://github.com/LudovicRousseau/PCSC/blob/master/src/PCSC/pcsclite.h.in):
+//
+// - Upstream pcsc-lite declares every `DWORD` field as `unsigned long`, which is 8 bytes on 64-bit Linux,
+//   while the Windows `DWORD` is always 4 bytes.
+// - Apple's `PCSC.framework` header declares these fields as `uint32_t` instead and wraps both structures
+//   in `#pragma pack(1)`, so they have no padding on macOS.
+// - `rgbAtr` holds `MAX_ATR_SIZE` (33) bytes, while the Windows `SCARD_READERSTATE` holds 36 bytes.
+//
+// pcsc-lite indexes the caller's `SCARD_READERSTATE` array with its own element size,
+// so any mismatch makes it read `szReader` at wrong offsets and write past each element.
+// The `size_of` assertions below pin the expected sizes, so a wrong declaration fails to compile.
+
+/// Maximum ATR size accepted by pcsc-lite (`MAX_ATR_SIZE`).
+pub const MAX_ATR_SIZE: usize = 33;
 
 /// [SCARD_IO_REQUEST Struct Reference](https://pcsclite.apdu.fr/api/structSCARD__IO__REQUEST.html)
 ///
@@ -21,9 +40,9 @@ use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
 #[cfg_attr(target_os = "macos", repr(C, packed))]
 pub struct ScardIoRequest {
     /// Protocol identifier.
-    pub dw_protocol: u32,
+    pub dw_protocol: Dword,
     /// Protocol Control Inf Length.
-    pub cb_pci_length: u32,
+    pub cb_pci_length: Dword,
 }
 
 /// [SCARD_READERSTATE Struct Reference](https://pcsclite.apdu.fr/api/structSCARD__READERSTATE.html)
@@ -32,13 +51,90 @@ pub struct ScardIoRequest {
 pub struct ScardReaderState {
     pub sz_reader: LpCStr,
     pub pv_user_data: LpVoid,
-    pub dw_current_state: u32,
-    pub dw_event_state: u32,
-    pub cb_atr: u32,
-    #[cfg(target_os = "macos")]
-    pub rgb_atr: [u8; 33],
-    #[cfg(not(target_os = "macos"))]
-    pub rgb_atr: [u8; 36],
+    pub dw_current_state: Dword,
+    pub dw_event_state: Dword,
+    pub cb_atr: Dword,
+    pub rgb_atr: [u8; MAX_ATR_SIZE],
+}
+
+// Packed: 4 (dwProtocol) + 4 (cbPciLength).
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<ScardIoRequest>() == 8);
+// Packed: 8 (szReader) + 8 (pvUserData) + 4 (dwCurrentState) + 4 (dwEventState) + 4 (cbAtr) + 33 (rgbAtr).
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+const _: () = assert!(size_of::<ScardReaderState>() == 61);
+// 8 (dwProtocol) + 8 (cbPciLength).
+#[cfg(all(not(target_os = "macos"), target_pointer_width = "64"))]
+const _: () = assert!(size_of::<ScardIoRequest>() == 16);
+// 8 (szReader) + 8 (pvUserData) + 8 (dwCurrentState) + 8 (dwEventState) + 8 (cbAtr) + 33 (rgbAtr)
+// + 7 (trailing padding to the 8-byte alignment).
+#[cfg(all(not(target_os = "macos"), target_pointer_width = "64"))]
+const _: () = assert!(size_of::<ScardReaderState>() == 80);
+// 4 (dwProtocol) + 4 (cbPciLength).
+#[cfg(all(not(target_os = "macos"), target_pointer_width = "32"))]
+const _: () = assert!(size_of::<ScardIoRequest>() == 8);
+// 4 (szReader) + 4 (pvUserData) + 4 (dwCurrentState) + 4 (dwEventState) + 4 (cbAtr) + 33 (rgbAtr)
+// + 3 (trailing padding to the 4-byte alignment).
+#[cfg(all(not(target_os = "macos"), target_pointer_width = "32"))]
+const _: () = assert!(size_of::<ScardReaderState>() == 56);
+
+impl ScardReaderState {
+    /// Builds the pcsc-lite reader state of `reader_state` for the reader named by `sz_reader`.
+    ///
+    /// ATR bytes beyond [MAX_ATR_SIZE] do not fit pcsc-lite's `rgbAtr` and are dropped.
+    pub fn new(sz_reader: LpCStr, reader_state: &ReaderState<'_>) -> Self {
+        let mut rgb_atr = [0; MAX_ATR_SIZE];
+        let atr_len = copy_atr(&reader_state.atr, reader_state.atr_len, &mut rgb_atr);
+
+        #[allow(
+            clippy::useless_conversion,
+            reason = "Dword is u32 on macOS but unsigned long on other targets"
+        )]
+        Self {
+            sz_reader,
+            pv_user_data: ptr::with_exposed_provenance_mut(reader_state.user_data),
+            dw_current_state: reader_state.current_state.bits().into(),
+            dw_event_state: reader_state.event_state.bits().into(),
+            cb_atr: Dword::try_from(atr_len).expect("MAX_ATR_SIZE fits in Dword"),
+            rgb_atr,
+        }
+    }
+
+    /// Writes the event state and ATR returned by pcsc-lite back to `reader_state`.
+    pub fn update(&self, reader_state: &mut ReaderState<'_>) -> WinScardResult<()> {
+        // Copy the fields out, because references to fields of a packed structure are not allowed.
+        let (dw_event_state, cb_atr, rgb_atr) = (self.dw_event_state, self.cb_atr, self.rgb_atr);
+
+        #[allow(
+            clippy::useless_conversion,
+            clippy::unnecessary_fallible_conversions,
+            reason = "Dword is u32 on macOS but unsigned long on other targets"
+        )]
+        let event_state = u32::try_from(dw_event_state)
+            .ok()
+            .and_then(CurrentState::from_bits)
+            .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
+
+        reader_state.event_state = event_state;
+        reader_state.atr = [0; 36];
+        reader_state.atr_len = copy_atr(&rgb_atr, cb_atr.try_into()?, &mut reader_state.atr);
+
+        Ok(())
+    }
+}
+
+/// Copies the first `src_len` bytes of `src` into `dst` and returns the number of copied bytes.
+///
+/// The copy is clamped to both buffer lengths, because the pcsc-lite and Windows ATR buffers differ in size
+/// and `src_len` comes from the other side of the API boundary.
+fn copy_atr(src: &[u8], src_len: usize, dst: &mut [u8]) -> usize {
+    let mut len = 0;
+    for (dst, src) in dst.iter_mut().zip(src).take(src_len) {
+        *dst = *src;
+        len += 1;
+    }
+
+    len
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -278,7 +374,46 @@ fn load_pcsc_lite_symbols(
 
 #[cfg(test)]
 mod tests {
-    use super::win_scard_ctl_code_to_pcsc_lite;
+    use std::ptr;
+
+    use winscard::winscard::{CurrentState, ReaderState};
+
+    use super::{MAX_ATR_SIZE, ScardReaderState, win_scard_ctl_code_to_pcsc_lite};
+
+    fn reader_state(atr_len: usize) -> ReaderState<'static> {
+        ReaderState {
+            reader_name: "reader".into(),
+            user_data: 0,
+            current_state: CurrentState::empty(),
+            event_state: CurrentState::empty(),
+            atr_len,
+            atr: core::array::from_fn(|i| u8::try_from(i).expect("index fits in u8")),
+        }
+    }
+
+    #[test]
+    fn reader_state_atr_is_clamped_to_pcsc_lite_max_atr_size() {
+        // oracle: pcsc-lite `rgbAtr` holds `MAX_ATR_SIZE` (33) bytes, while the Windows ATR buffer holds 36.
+        let state = ScardReaderState::new(ptr::null(), &reader_state(36));
+
+        let (cb_atr, rgb_atr) = (state.cb_atr, state.rgb_atr);
+        assert_eq!(MAX_ATR_SIZE, usize::try_from(cb_atr).unwrap());
+        assert_eq!(&reader_state(36).atr[..MAX_ATR_SIZE], &rgb_atr[..]);
+    }
+
+    #[test]
+    fn reader_state_update_clamps_pcsc_lite_atr_length() {
+        // oracle: `cbAtr` comes from pcsc-lite and must not make the copy exceed its 33-byte `rgbAtr`.
+        let mut state = ScardReaderState::new(ptr::null(), &reader_state(20));
+        state.cb_atr = 200;
+        let mut updated = reader_state(0);
+
+        state.update(&mut updated).unwrap();
+
+        assert_eq!(MAX_ATR_SIZE, updated.atr_len);
+        assert_eq!(&reader_state(36).atr[..20], &updated.atr[..20]);
+        assert_eq!([0; 3], updated.atr[MAX_ATR_SIZE..]);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
