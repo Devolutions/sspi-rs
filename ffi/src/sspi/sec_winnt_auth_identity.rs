@@ -1204,7 +1204,8 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
         // The `handle_smart_card_creds` function expects credentials in a form of raw wide strings without NULL-terminator bytes.
         // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
         // So, password data is a wide C string and we need to delete the NULL terminator.
-        let new_len = password.as_ref().len() - 2;
+        // UNTESTED: an empty password (zero length, no terminator) must not underflow, which would panic and abort.
+        let new_len = password.as_ref().len().saturating_sub(2);
         password.as_mut().truncate(new_len);
 
         return handle_smart_card_creds(username, password);
