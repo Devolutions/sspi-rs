@@ -1,3 +1,10 @@
+#[cfg(test)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "undocumented unsafe is acceptable in tests"
+)]
+mod tests;
+
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::slice::from_raw_parts;
@@ -56,84 +63,102 @@ impl CredentialsAttributes {
     }
 }
 
-/// Extracts [KdcProxySettings].
+/// Extracts [KdcProxySettings] from a [SecPkgCredentialsKdcProxySettingsW] buffer.
+///
+/// The proxy server and client TLS credential are UTF-16 strings located by byte offsets and byte lengths
+/// relative to the start of the buffer, and each must lie after the header and within the `cb_buffer` bytes.
 ///
 /// # Safety
 ///
-/// * The pointer value must be [SecPkgCredentialsKdcProxySettingsW].
-///   The fields `proxy_server_offset`, `proxy_server_length`, `client_tls_cred_offset` and `client_tls_cred_length` must contain valid values.
-/// * The proxy server and client TLS credentials (if any) values must be placed right after the [SecPkgCredentialsKdcProxySettingsW] value.
-pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>) -> Result<KdcProxySettings> {
-    let p_buffer = p_buffer.as_ptr();
+/// `p_buffer` must be valid for reads of `cb_buffer` bytes.
+pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>, cb_buffer: u32) -> Result<KdcProxySettings> {
+    let buffer_len = usize::try_from(cb_buffer)?;
+    if buffer_len < KDC_PROXY_SETTINGS_HEADER_SIZE {
+        return Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "KDC proxy settings buffer is smaller than its header",
+        ));
+    }
+
+    // SAFETY: `p_buffer` is non-null and valid for reads of `cb_buffer` bytes, per the safety preconditions.
+    let buffer = unsafe { from_raw_parts(p_buffer.as_ptr().cast::<u8>(), buffer_len) };
 
     // SAFETY:
-    // - `p_buffer` is guaranteed to be non-null due to the `NonNull` wrapper.
-    // - `p_buffer` points to a valid `SecPkgCredentialsKdcProxySettingsW` structure.
-    let kdc_proxy_settings = unsafe {
-        p_buffer
-            .cast::<SecPkgCredentialsKdcProxySettingsW>()
-            .as_ref()
-            .expect("p_buffer must not be null")
-    };
-
+    // - `buffer` holds at least `KDC_PROXY_SETTINGS_HEADER_SIZE` bytes due to the prior check.
+    // - `read_unaligned` places no alignment requirement on the caller's buffer.
+    // - Any bit pattern is a valid `SecPkgCredentialsKdcProxySettingsW` because all its fields are integers.
     let SecPkgCredentialsKdcProxySettingsW {
         proxy_server_offset,
         proxy_server_length,
         client_tls_cred_offset,
         client_tls_cred_length,
         ..
-    } = kdc_proxy_settings;
+    } = unsafe {
+        buffer
+            .as_ptr()
+            .cast::<SecPkgCredentialsKdcProxySettingsW>()
+            .read_unaligned()
+    };
 
-    // SAFETY:
-    // - `p_buffer` is guaranteed to be non-null due to the `NonNull` wrapper.
-    // - `proxy_server_offset` is valid.
-    // - The proxy server is placed in the memory at the offset `proxy_server_offset`.
-    let proxy_server_ptr = unsafe { p_buffer.add(usize::from(*proxy_server_offset)) }.cast::<u16>();
+    let proxy_server = read_utf16_string(buffer, proxy_server_offset, proxy_server_length)?;
 
-    if proxy_server_ptr.is_null() {
-        return Err(Error::new(
-            ErrorKind::InvalidParameter,
-            "proxy_server_ptr cannot be null",
-        ));
-    }
-
-    // SAFETY:
-    // - `proxy_server_ptr` is guaranteed to be non-null due to the prior check.
-    // - `proxy_server_length` is valid.
-    let proxy_server = String::from_utf16(unsafe {
-        from_raw_parts(
-            proxy_server_ptr,
-            usize::from(*proxy_server_length) / size_of::<SecWChar>(),
-        )
-    })?;
-
-    let client_tls_cred = if *client_tls_cred_offset != 0 && *client_tls_cred_length != 0 {
-        // SAFETY:
-        // - `p_buffer` is guaranteed to be non-null due to the `NonNull` wrapper.
-        // - `client_tls_cred_offset` is valid.
-        // - The client TLS if placed in the memory at the offset `client_tls_cred_offset`.
-        let client_tls_cred_ptr = unsafe { p_buffer.add(usize::from(*client_tls_cred_offset)) }.cast::<u16>();
-        if client_tls_cred_ptr.is_null() {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "client_tls_cred_ptr cannot be null",
-            ));
-        }
-
-        // SAFETY:
-        // - `client_tls_cred_ptr` is guaranteed to be non-null due to the prior check.
-        // - `client_tls_cred_length` is valid.
-        let client_tls_cred_data = unsafe { from_raw_parts(client_tls_cred_ptr, usize::from(*client_tls_cred_length)) };
-
-        let client_tls_cred = String::from_utf16(client_tls_cred_data)?;
-
-        Some(SecretString::from(client_tls_cred))
+    let client_tls_cred = if client_tls_cred_offset != 0 && client_tls_cred_length != 0 {
+        Some(SecretString::from(read_utf16_string(
+            buffer,
+            client_tls_cred_offset,
+            client_tls_cred_length,
+        )?))
     } else {
         None
     };
 
-    Ok(KdcProxySettings {
+    return Ok(KdcProxySettings {
         proxy_server,
         client_tls_cred,
-    })
+    });
+
+    /// Decodes the UTF-16 string that starts at byte `offset` of `buffer` and spans `length` bytes.
+    fn read_utf16_string(buffer: &[u8], offset: u16, length: u16) -> Result<String> {
+        let offset = usize::from(offset);
+        let length = usize::from(length);
+
+        if offset < KDC_PROXY_SETTINGS_HEADER_SIZE {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "KDC proxy settings string overlaps the header",
+            ));
+        }
+        if offset % size_of::<SecWChar>() != 0 || length % size_of::<SecWChar>() != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "KDC proxy settings string is not aligned to UTF-16 code units",
+            ));
+        }
+
+        let bytes = buffer.get(offset..offset + length).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidParameter,
+                "KDC proxy settings string exceeds the buffer",
+            )
+        })?;
+
+        // Decoding byte pairs places no `u16` alignment requirement on the caller's buffer.
+        // The remainder is empty because `length` is even.
+        let (code_units, _) = bytes.as_chunks::<{ size_of::<SecWChar>() }>();
+        let code_units = code_units
+            .iter()
+            .map(|&code_unit| u16::from_ne_bytes(code_unit))
+            .collect::<Vec<_>>();
+
+        Ok(String::from_utf16(&code_units)?)
+    }
 }
+
+/// Size of the `SEC_PKG_CREDENTIALS_KDC_PROXY_SETTINGS` header that precedes the strings.
+const KDC_PROXY_SETTINGS_HEADER_SIZE: usize = 4 /* Version */
+    + 4 /* Flags */
+    + 2 /* ProxyServerOffset */
+    + 2 /* ProxyServerLength */
+    + 2 /* ClientTlsCredOffset */
+    + 2 /* ClientTlsCredLength */;
+const _: () = assert!(size_of::<SecPkgCredentialsKdcProxySettingsW>() == KDC_PROXY_SETTINGS_HEADER_SIZE);
