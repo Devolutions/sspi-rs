@@ -122,6 +122,9 @@ fn status_w_with_too_small_atr_buffer_keeps_no_reader_allocation() {
 }
 
 /// Auto-allocated reader names stay allocated in the context for the caller to free.
+///
+/// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
+/// which rejects references to the uninitialized allocation.
 #[test]
 fn status_a_hands_auto_allocated_readers_to_caller() {
     let context = establish_test_context();
