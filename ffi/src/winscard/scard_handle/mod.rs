@@ -256,11 +256,12 @@ impl WinScardContextHandle {
             RequestedBufferType::Length => OutBuffer::DataLen(data.len()),
             RequestedBufferType::Allocate => {
                 let allocated = self.allocate_buffer(data.len())?;
-                // SAFETY: The `allocated` pointer has been returned from the [WinScardContextHandle]
-                // internal method, so it's safe to create a slice.
+                // The allocation is uninitialized, so it is filled through the raw pointer before a slice refers to it.
+                //
+                // SAFETY: `allocated` was just allocated with room for `data.len()` bytes, so it cannot overlap `data`.
+                unsafe { allocated.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+                // SAFETY: The `data.len()` bytes at `allocated` are allocated and initialized by the copy above.
                 let buf = unsafe { from_raw_parts_mut(allocated, data.len()) };
-
-                buf.copy_from_slice(data);
 
                 OutBuffer::Allocated(buf)
             }
