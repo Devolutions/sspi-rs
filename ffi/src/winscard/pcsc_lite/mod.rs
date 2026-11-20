@@ -109,10 +109,11 @@ impl ScardReaderState {
             clippy::unnecessary_fallible_conversions,
             reason = "Dword is u32 on macOS but unsigned long on other targets"
         )]
+        // The upper 16 bits hold the number of card insertion and removal events, which `CurrentState` does not declare,
+        // so unknown bits are kept for the caller instead of being rejected.
         let event_state = u32::try_from(dw_event_state)
-            .ok()
-            .and_then(CurrentState::from_bits)
-            .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
+            .map(CurrentState::from_bits_retain)
+            .map_err(|_| Error::new(ErrorKind::InternalError, "dwEventState does not fit in u32"))?;
 
         reader_state.event_state = event_state;
         reader_state.atr = [0; 36];
@@ -449,6 +450,19 @@ mod tests {
         assert_eq!(MAX_ATR_SIZE, updated.atr_len);
         assert_eq!(&reader_state(36).atr[..20], &updated.atr[..20]);
         assert_eq!([0; 3], updated.atr[MAX_ATR_SIZE..]);
+    }
+
+    #[test]
+    fn reader_state_update_keeps_event_count() {
+        let mut state = ScardReaderState::new(ptr::null(), &reader_state(0));
+        // Three card insertion and removal events, `SCARD_STATE_CHANGED` and `SCARD_STATE_PRESENT`.
+        state.dw_event_state = 0x0003_0022;
+        let mut updated = reader_state(0);
+
+        state.update(&mut updated).unwrap();
+
+        // oracle: pcsc-lite `SCardGetStatusChange` documentation: the upper 16 bits of `dwEventState` hold the event count.
+        assert_eq!(updated.event_state.bits(), 0x0003_0022);
     }
 
     #[test]

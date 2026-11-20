@@ -612,8 +612,9 @@ impl WinScardContext for SystemScardContext {
             state.update(reader_state)?;
             #[cfg(target_os = "windows")]
             {
-                reader_state.event_state = CurrentState::from_bits(state.dw_event_state)
-                    .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
+                // The upper 16 bits hold the number of card insertion and removal events, which `CurrentState` does not
+                // declare, so unknown bits are kept for the caller instead of being rejected.
+                reader_state.event_state = CurrentState::from_bits_retain(state.dw_event_state);
                 reader_state.atr_len = state.cb_atr.try_into()?;
                 reader_state.atr = state.rgb_atr;
             }
