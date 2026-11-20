@@ -1135,8 +1135,11 @@ pub unsafe extern "system" fn SCardGetStatusChangeA(
                     // - The memory region `c_reader.sz_reader` points to is valid for reads of bytes up to and including null-terminator.
                     reader_name: unsafe { CStr::from_ptr(c_reader.sz_reader.cast()) }.to_string_lossy(),
                     user_data: c_reader.pv_user_data.expose_provenance(),
-                    current_state: CurrentState::from_bits(c_reader.dw_current_state).unwrap_or_default(),
-                    event_state: CurrentState::from_bits(c_reader.dw_event_state).unwrap_or_default(),
+                    // UNTESTED: The upper 16 bits hold the card event count, which `CurrentState` does not declare.
+                    // Callers pass the previous `dwEventState` back as `dwCurrentState`, so dropping unknown bits would turn
+                    // a known state into `SCARD_STATE_UNAWARE` and make the call return immediately on every poll.
+                    current_state: CurrentState::from_bits_retain(c_reader.dw_current_state),
+                    event_state: CurrentState::from_bits_retain(c_reader.dw_event_state),
                     atr_len: c_reader.cb_atr.try_into()?,
                     atr: c_reader.rgb_atr,
                 })
@@ -1208,8 +1211,11 @@ pub unsafe extern "system" fn SCardGetStatusChangeW(
                             .map_err(Error::from)?,
                     ),
                     user_data: c_reader.pv_user_data.expose_provenance(),
-                    current_state: CurrentState::from_bits(c_reader.dw_current_state).unwrap_or_default(),
-                    event_state: CurrentState::from_bits(c_reader.dw_event_state).unwrap_or_default(),
+                    // UNTESTED: The upper 16 bits hold the card event count, which `CurrentState` does not declare.
+                    // Callers pass the previous `dwEventState` back as `dwCurrentState`, so dropping unknown bits would turn
+                    // a known state into `SCARD_STATE_UNAWARE` and make the call return immediately on every poll.
+                    current_state: CurrentState::from_bits_retain(c_reader.dw_current_state),
+                    event_state: CurrentState::from_bits_retain(c_reader.dw_event_state),
                     atr_len: c_reader.cb_atr.try_into()?,
                     atr: c_reader.rgb_atr,
                 })
