@@ -502,7 +502,8 @@ pub unsafe extern "system" fn SCardStatusW(
 /// - `handle` must be a valid raw scard context handle.
 /// - `pio_send_pci` must be a pointer to a valid `ScardIoRequest` structure.
 /// - `pb_send_buffer` must be valid for reads for `cb_send_length` many bytes, and it must be properly-aligned.
-/// - `pio_recv_pci` must be a pointer to a valid `ScardIoRequest` structure.
+/// - `pio_recv_pci` can be null. Else, it must point to a valid `ScardIoRequest` structure, and the structure together
+///   with the PCI bytes that follow it must be valid for writes of its `cbPciLength` bytes.
 /// - `pb_recv_buffer` must be valid for reads for `*pcb_recv_length` many bytes, and it must be properly-aligned.
 /// - `pcb_recv_length` must be valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardTransmit"))]
@@ -556,8 +557,9 @@ pub unsafe extern "system" fn SCardTransmit(
         && let Some(receive_pci) = out_data.receive_pci.as_ref()
     {
         try_execute!(
-            // SAFETY: `pio_recv_pci` is a pointer to a valid `ScardIoRequest` structure.
-            unsafe { copy_io_request_to_scard_io_request(receive_pci, pio_recv_pci,) }
+            // SAFETY: `pio_recv_pci` is non-null due to the prior check, and the caller guarantees that it points to a
+            // valid `ScardIoRequest` structure followed by PCI bytes, together valid for writes of its `cbPciLength` bytes.
+            unsafe { copy_io_request_to_scard_io_request(receive_pci, pio_recv_pci) }
         );
     }
 

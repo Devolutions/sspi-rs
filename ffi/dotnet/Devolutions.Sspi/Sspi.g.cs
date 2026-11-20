@@ -1158,7 +1158,8 @@ namespace Devolutions.Sspi
         ///  - `handle` must be a valid raw scard context handle.
         ///  - `pio_send_pci` must be a pointer to a valid `ScardIoRequest` structure.
         ///  - `pb_send_buffer` must be valid for reads for `cb_send_length` many bytes, and it must be properly-aligned.
-        ///  - `pio_recv_pci` must be a pointer to a valid `ScardIoRequest` structure.
+        ///  - `pio_recv_pci` can be null. Else, it must point to a valid `ScardIoRequest` structure, and the structure together
+        ///    with the PCI bytes that follow it must be valid for writes of its `cbPciLength` bytes.
         ///  - `pb_recv_buffer` must be valid for reads for `*pcb_recv_length` many bytes, and it must be properly-aligned.
         ///  - `pcb_recv_length` must be valid for both reads and writes.
         /// </summary>
