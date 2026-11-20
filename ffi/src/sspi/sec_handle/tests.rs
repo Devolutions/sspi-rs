@@ -108,8 +108,8 @@ fn into_sec_handle_field(ptr: *mut impl Sized) -> c_ulonglong {
 
 /// Creates a security context handle with the NTLM security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 fn ntlm_sec_handle() -> SecHandle {
     SecHandle {
         dw_lower: SecurityPackageId::Ntlm.into(),
@@ -119,8 +119,8 @@ fn ntlm_sec_handle() -> SecHandle {
 
 /// Creates a security context handle with the established Kerberos security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 fn kerberos_sec_handle() -> SecHandle {
     // We use the Kerberos fake_client because some context attributes can be queried only
     // on an established security context.
@@ -134,8 +134,8 @@ fn kerberos_sec_handle() -> SecHandle {
 
 /// Creates a security context handle with the CredSSP security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 #[cfg(feature = "tsssp")]
 fn credssp_sec_handle() -> SecHandle {
     use sspi::credssp::sspi_cred_ssp::SspiCredSsp;

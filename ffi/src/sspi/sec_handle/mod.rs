@@ -854,7 +854,8 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
             ),
         };
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY: `p_input` is either null or a pointer to a valid `SecBufferDesc` structure convertible to a reference.
@@ -1015,7 +1016,8 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
             ),
         };
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY: `p_input` is either null or a pointer to a valid `SecBufferDesc` structure convertible to a reference.
@@ -1107,7 +1109,8 @@ unsafe fn query_context_attributes_common(
             }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         match ul_attribute.try_into().unwrap() {
