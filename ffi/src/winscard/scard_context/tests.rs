@@ -1,7 +1,7 @@
 use std::ptr::null;
 
 use super::*;
-use crate::winscard::test_utils::establish_test_context;
+use crate::winscard::test_utils::{CARD_NAME, establish_test_context};
 
 /// Returns the length of the ATR that [atr_from_ptr] reads from the start of `buf`.
 fn atr_len(buf: &[u8]) -> WinScardResult<usize> {
@@ -91,6 +91,82 @@ fn list_cards_reads_only_the_atr_bytes() {
 
     assert_eq!(0, status_a);
     assert_eq!(0, status_w);
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+/// `SCARD_PROVIDER_CSP`, whose test name has no terminator, and `SCARD_PROVIDER_CARD_MODULE`, whose test name has one.
+const PROVIDERS: [(u32, &str); 2] = [(2, "Test CSP"), (0x8000_0001, "test.dll")];
+
+#[test]
+fn card_type_provider_name_a_is_null_terminated() {
+    let context = establish_test_context();
+    let card_name = CString::new(CARD_NAME).unwrap();
+
+    for (provider_id, expected) in PROVIDERS {
+        let mut provider = [0xFF_u8; 32];
+        let mut provider_len = 32;
+
+        // SAFETY: `context` is a valid context handle, `card_name` is a C string, and `provider` holds `provider_len` bytes.
+        let status = unsafe {
+            SCardGetCardTypeProviderNameA(
+                context,
+                card_name.as_ptr().cast(),
+                provider_id,
+                provider.as_mut_ptr(),
+                &mut provider_len,
+            )
+        };
+
+        // oracle: SCardGetCardTypeProviderName documentation: `pcchProvider` receives the number of characters
+        // including the terminating null character.
+        assert_eq!(0, status, "provider {provider_id:#x}");
+        let expected = [expected.as_bytes(), b"\0"].concat();
+        assert_eq!(
+            expected.len(),
+            usize::try_from(provider_len).unwrap(),
+            "provider {provider_id:#x}"
+        );
+        assert_eq!(&expected[..], &provider[..expected.len()], "provider {provider_id:#x}");
+    }
+
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+#[test]
+fn card_type_provider_name_w_is_null_terminated() {
+    let context = establish_test_context();
+    let card_name = CARD_NAME.encode_utf16().chain([0]).collect::<Vec<_>>();
+
+    for (provider_id, expected) in PROVIDERS {
+        let mut provider = [0xFFFF_u16; 32];
+        let mut provider_len = 32;
+
+        // SAFETY: `context` is a valid context handle, `card_name` is a wide C string,
+        // and `provider` holds `provider_len` characters.
+        let status = unsafe {
+            SCardGetCardTypeProviderNameW(
+                context,
+                card_name.as_ptr(),
+                provider_id,
+                provider.as_mut_ptr(),
+                &mut provider_len,
+            )
+        };
+
+        // oracle: SCardGetCardTypeProviderName documentation: `pcchProvider` receives the number of characters
+        // including the terminating null character.
+        assert_eq!(0, status, "provider {provider_id:#x}");
+        let expected = expected.encode_utf16().chain([0]).collect::<Vec<_>>();
+        assert_eq!(
+            expected.len(),
+            usize::try_from(provider_len).unwrap(),
+            "provider {provider_id:#x}"
+        );
+        assert_eq!(&expected[..], &provider[..expected.len()], "provider {provider_id:#x}");
+    }
+
     // SAFETY: `context` is a valid context handle.
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
 }

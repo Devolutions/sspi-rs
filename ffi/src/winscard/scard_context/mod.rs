@@ -2,7 +2,7 @@
 mod tests;
 
 use std::borrow::Cow;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::{LazyLock, Mutex};
@@ -630,14 +630,20 @@ pub unsafe extern "system" fn SCardGetCardTypeProviderNameA(
 
     let context = context_handle.scard_context();
     let provider_name =
-        try_execute!(context.get_card_type_provider_name(card_name, try_execute!(dw_provide_id.try_into())))
-            .to_string();
+        try_execute!(context.get_card_type_provider_name(card_name, try_execute!(dw_provide_id.try_into())));
+    // Some providers return the name with its terminator and some without, so the terminator is added here.
+    let provider_name = try_execute!(
+        CString::new(provider_name.trim_end_matches('\0')).map_err(|_| Error::new(
+            ErrorKind::InternalError,
+            "card type provider name contains a null character"
+        ))
+    );
 
     let buffer_type = try_execute!(
         // SAFETY: `szProvider` is valid for both reads and writes for `*pcch_provider` many elements.
         unsafe { build_buf_request_type(szProvider, pcch_provider) }
     );
-    let out_buf = try_execute!(context_handle.write_to_out_buf(provider_name.as_bytes(), buffer_type));
+    let out_buf = try_execute!(context_handle.write_to_out_buf(provider_name.as_bytes_with_nul(), buffer_type));
 
     try_execute!(
         // SAFETY:

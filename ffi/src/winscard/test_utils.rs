@@ -24,6 +24,10 @@ pub(super) const READER_NAME: &str = "Reader 0";
 pub(super) const CARD_NAME: &str = "Test Card";
 /// ATR of the test smart card.
 pub(super) const ATR: [u8; 3] = [0x3B, 0x00, 0x00];
+/// Cryptographic service provider of [CARD_NAME], returned without a terminator.
+pub(super) const CSP_NAME: &str = "Test CSP";
+/// Card module of [CARD_NAME], returned with a terminator.
+pub(super) const CARD_MODULE_NAME: &str = "test.dll\0";
 
 /// Establishes a smart card context the way `SCardEstablishContext` does, but backed by [TestContext].
 ///
@@ -109,8 +113,13 @@ impl WinScardContext for TestContext {
         unsupported()
     }
 
-    fn get_card_type_provider_name(&self, _card_name: &str, _provider_id: ProviderId) -> WinScardResult<Cow<'_, str>> {
-        unsupported()
+    fn get_card_type_provider_name(&self, _card_name: &str, provider_id: ProviderId) -> WinScardResult<Cow<'_, str>> {
+        match provider_id {
+            ProviderId::Csp => Ok(CSP_NAME.into()),
+            // Some providers include the terminator in the name.
+            ProviderId::CardModule => Ok(CARD_MODULE_NAME.into()),
+            ProviderId::Primary | ProviderId::Ksp => unsupported(),
+        }
     }
 }
 
