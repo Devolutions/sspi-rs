@@ -488,11 +488,20 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 #[cfg(feature = "scard")]
 const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
 
-/// Converts a UTF-8 password to UTF-16LE. The intermediate UTF-16 string is zeroized on drop.
+/// Converts a UTF-8 password to UTF-16LE without leaving unzeroized copies behind.
 fn password_to_utf16le(password: &Secret<Vec<u8>>) -> Result<Secret<Vec<u8>>> {
-    let utf16 = Secret::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(password.as_ref())?));
+    // Validation borrows the secret, so it makes no copy.
+    let password = std::str::from_utf8(password.as_ref()).map_err(Error::from)?;
 
-    Ok(utf16.as_ref().0.to_bytes_le().into())
+    // UNTESTED: The output is allocated once with its final size and kept in `Secret`,
+    // so extending it never reallocates and frees an unzeroed copy of a prefix of the secret.
+    // Keep the capacity exact and every intermediate buffer in `Secret` when changing the encoding.
+    let mut utf16: Secret<Vec<u8>> = Vec::with_capacity(password.encode_utf16().count() * size_of::<u16>()).into();
+    for code_unit in password.encode_utf16() {
+        utf16.as_mut().extend_from_slice(&code_unit.to_le_bytes());
+    }
+
+    Ok(utf16)
 }
 
 /// Collects smart card credentials only if the smart card type is selected explicitly.
