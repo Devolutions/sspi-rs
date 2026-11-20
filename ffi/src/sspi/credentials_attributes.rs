@@ -144,12 +144,15 @@ pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>, cb_buffer: u
         // Decoding byte pairs places no `u16` alignment requirement on the caller's buffer.
         // The remainder is empty because `length` is even.
         let (code_units, _) = bytes.as_chunks::<{ size_of::<SecWChar>() }>();
-        let code_units = code_units
+        // UNTESTED: The copy is zeroed on drop, because it can hold a secret such as `ClientTlsCred`.
+        // Keep every intermediate copy of the decoded string in `Secret` when changing the decoding.
+        let code_units: Secret<Vec<u16>> = code_units
             .iter()
             .map(|&code_unit| u16::from_ne_bytes(code_unit))
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
 
-        Ok(String::from_utf16(&code_units)?)
+        Ok(String::from_utf16(code_units.as_ref())?)
     }
 }
 
