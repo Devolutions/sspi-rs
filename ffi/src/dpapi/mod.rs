@@ -493,15 +493,20 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
 /// Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
 ///
+/// Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
+/// so a caller can free the outputs after a failure, which sets them to NULL.
+///
 /// # Safety
 ///
-/// The `data` parameter must be a non-null, valid pointer to the memory allocated by the [DpapiProtectSecret] or
+/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
 /// [DpapiUnprotectSecret] functions.
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
     catch_panic! {
-        check_null!(buf);
+        if buf.is_null() {
+            return ERROR_SUCCESS;
+        }
 
         // SAFETY: `buf` is allocated by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions.
         unsafe {
@@ -707,6 +712,12 @@ mod tests {
         assert_eq!(status, NTE_INVALID_PARAMETER);
         assert!(secret.is_null());
         assert_eq!(secret_len, 0);
+    }
+
+    #[test]
+    fn free_accepts_null() {
+        // oracle: LocalFree documentation: "If the hMem parameter is NULL, LocalFree ignores the parameter".
+        assert_eq!(unsafe { DpapiFree(null()) }, ERROR_SUCCESS);
     }
 
     #[test]
