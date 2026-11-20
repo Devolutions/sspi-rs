@@ -612,9 +612,12 @@ namespace Devolutions.Sspi
         /// <summary>
         ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
         ///
+        ///  Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
+        ///  so a caller can free the outputs after a failure, which sets them to NULL.
+        ///
         ///  # Safety
         ///
-        ///  The `data` parameter must be a non-null, valid pointer to the memory allocated by the [DpapiProtectSecret] or
+        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
         ///  [DpapiUnprotectSecret] functions.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiFree", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
