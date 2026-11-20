@@ -534,6 +534,8 @@ namespace Devolutions.Sspi
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
         ///
+        ///  On failure, `*blob` is set to NULL and `*blob_len` to 0 whenever both pointers are non-null.
+        ///
         ///  MSDN:
         ///  * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
         /// </summary>
@@ -568,6 +570,8 @@ namespace Devolutions.Sspi
         ///  * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
+        ///
+        ///  On failure, `*secret` is set to NULL and `*secret_len` to 0 whenever both pointers are non-null.
         ///
         ///  MSDN:
         ///  * [NCryptUnprotectSecret function (ncryptprotect.h)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptunprotectsecret).

@@ -92,6 +92,8 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
 ///
+/// On failure, `*blob` is set to NULL and `*blob_len` to 0 whenever both pointers are non-null.
+///
 /// MSDN:
 /// * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
 #[instrument(skip_all)]
@@ -111,11 +113,6 @@ pub unsafe extern "system" fn DpapiProtectSecret(
     blob_len: *mut Dword,
 ) -> u32 {
     catch_panic! {
-        check_null!(secret);
-        check_null!(sid);
-        check_null!(server);
-        check_null!(username);
-        check_null!(password);
         check_null!(blob);
         check_null!(blob_len);
 
@@ -128,6 +125,12 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         unsafe {
             *blob_len = 0;
         }
+
+        check_null!(secret);
+        check_null!(sid);
+        check_null!(server);
+        check_null!(username);
+        check_null!(password);
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -308,6 +311,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
 ///
+/// On failure, `*secret` is set to NULL and `*secret_len` to 0 whenever both pointers are non-null.
+///
 /// MSDN:
 /// * [NCryptUnprotectSecret function (ncryptprotect.h)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptunprotectsecret).
 ///
@@ -329,10 +334,6 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     secret_len: *mut Dword,
 ) -> u32 {
     catch_panic! {
-        check_null!(blob);
-        check_null!(server);
-        check_null!(username);
-        check_null!(password);
         check_null!(secret);
         check_null!(secret_len);
 
@@ -345,6 +346,11 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         unsafe {
             *secret_len = 0;
         }
+
+        check_null!(blob);
+        check_null!(server);
+        check_null!(username);
+        check_null!(password);
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -645,6 +651,62 @@ mod tests {
         assert_ne!(status, ERROR_SUCCESS);
         assert!(blob.is_null());
         assert_eq!(blob_len, 0);
+    }
+
+    #[test]
+    fn protect_secret_clears_outputs_when_an_input_is_null() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                null(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        // oracle: NCryptProtectSecret documentation, NTE_INVALID_PARAMETER: "One or more parameters are not valid."
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
+    }
+
+    #[test]
+    fn unprotect_secret_clears_outputs_when_an_input_is_null() {
+        let mut secret: LpByte = NonNull::dangling().as_ptr();
+        let mut secret_len = Dword::MAX;
+
+        let status = unsafe {
+            DpapiUnprotectSecret(
+                null(),
+                0,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+
+        // oracle: NCryptUnprotectSecret documentation, NTE_INVALID_PARAMETER: "One or more parameters are not valid."
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+        assert!(secret.is_null());
+        assert_eq!(secret_len, 0);
     }
 
     #[test]
