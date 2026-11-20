@@ -134,7 +134,8 @@ pub unsafe extern "system" fn AcceptSecurityContext(
             ),
         };
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -241,7 +242,8 @@ pub unsafe extern "system" fn CompleteAuthToken(ph_context: PCtxtHandle, p_token
             unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -296,7 +298,8 @@ pub unsafe extern "system" fn DeleteSecurityContext(ph_context: PCtxtHandle) -> 
             unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let _context: Box<SspiHandle> = unsafe {
             Box::from_raw(sspi_context_ptr.as_ptr())
         };
@@ -440,7 +443,8 @@ pub unsafe extern "system" fn EncryptMessage(
             unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -519,7 +523,8 @@ pub unsafe extern "system" fn DecryptMessage(
             unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
