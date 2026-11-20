@@ -148,3 +148,52 @@ fn kdc_proxy_settings_lengths_are_in_bytes() {
     );
     assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
 }
+
+/// Decodes a KDC proxy settings buffer whose only string is the proxy server.
+fn set_proxy_server(proxy_server: &[u8]) -> (u32, SecHandle) {
+    let proxy_server_length = u16::try_from(proxy_server.len()).unwrap();
+    let mut buffer = kdc_proxy_settings([HEADER_SIZE, proxy_server_length, 0, 0], proxy_server);
+    let cb_buffer = u32::try_from(buffer.len()).unwrap();
+    let mut cred_handle = acquire_ntlm_credentials_handle();
+
+    let status = set_kdc_proxy_settings(&mut cred_handle, &mut buffer, cb_buffer);
+
+    (status, cred_handle)
+}
+
+#[test]
+#[expect(
+    clippy::non_ascii_literal,
+    reason = "the string must contain characters that take two, three and four bytes in UTF-8"
+)]
+fn kdc_proxy_settings_string_with_non_ascii_characters_is_decoded() {
+    let proxy_server = "prøxy-€-😀";
+    let (status, mut cred_handle) = set_proxy_server(&utf16_bytes(proxy_server));
+
+    assert_eq!(status, 0);
+    let credentials = credentials_by_handle(cred_handle.dw_lower)
+        .unwrap()
+        .expect("credentials are registered");
+    let settings = credentials
+        .attributes
+        .kdc_proxy_settings
+        .expect("KDC proxy settings are set");
+    // oracle: the input string, encoded to UTF-16 by the standard library.
+    assert_eq!(settings.proxy_server, proxy_server);
+    assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
+}
+
+#[test]
+fn kdc_proxy_settings_unpaired_surrogate_is_rejected() {
+    // A high surrogate followed by a regular character is not valid UTF-16.
+    let proxy_server = [0xD800_u16, u16::from(b'a')]
+        .into_iter()
+        .flat_map(u16::to_ne_bytes)
+        .collect::<Vec<_>>();
+
+    let (status, mut cred_handle) = set_proxy_server(&proxy_server);
+
+    // oracle: spec — the strings are UTF-16 (RFC 2781 §2.2: a high surrogate must be followed by a low surrogate).
+    assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
+    assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
+}
