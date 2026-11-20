@@ -12,7 +12,7 @@ use std::slice::from_raw_parts;
 use ffi_types::sspi::SecWChar;
 pub use ffi_types::sspi::{SecPkgCredentialsKdcProxySettingsW, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW};
 use libc::c_void;
-use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use secrecy::SecretString;
 use sspi::{Error, ErrorKind, Result};
 
 use super::utils::hostname;
@@ -145,15 +145,25 @@ pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>, cb_buffer: u
         // Decoding byte pairs places no `u16` alignment requirement on the caller's buffer.
         // The remainder is empty because `length` is even.
         let (code_units, _) = bytes.as_chunks::<{ size_of::<SecWChar>() }>();
-        // UNTESTED: The copy is zeroed on drop, because it can hold a secret such as `ClientTlsCred`.
-        // Keep every intermediate copy of the decoded string in a secret type when changing the decoding.
-        let code_units: SecretSlice<u16> = code_units
-            .iter()
-            .map(|&code_unit| u16::from_ne_bytes(code_unit))
-            .collect::<Vec<_>>()
-            .into();
+        let chars = || char::decode_utf16(code_units.iter().map(|&code_unit| u16::from_ne_bytes(code_unit)));
 
-        Ok(String::from_utf16(code_units.expose_secret())?)
+        // The first pass validates the string and computes its exact UTF-8 length.
+        let utf8_len = chars()
+            .try_fold(0_usize, |len, c| c.map(|c| len + c.len_utf8()))
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidParameter,
+                    "KDC proxy settings string is not valid UTF-16",
+                )
+            })?;
+
+        // UNTESTED: The string can hold a secret such as `ClientTlsCred`, so it is decoded without leaving copies behind.
+        // It is allocated once with its final size, so pushing never reallocates and frees a copy of a prefix.
+        // Keep any intermediate buffer in a secret type and never let the string outgrow its capacity when changing the decoding.
+        let mut decoded = String::with_capacity(utf8_len);
+        decoded.extend(chars().map_while(core::result::Result::ok));
+
+        Ok(decoded)
     }
 }
 
