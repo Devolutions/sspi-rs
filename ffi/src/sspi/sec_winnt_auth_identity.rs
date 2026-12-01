@@ -1387,9 +1387,9 @@ mod tests {
 
     use libc::c_void;
     use num_traits::ToPrimitive;
-    use sspi::ErrorKind;
+    use sspi::{ErrorKind, Secret};
 
-    use super::{SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity};
+    use super::{SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity, password_to_utf16le};
 
     fn get_user_credentials() -> ([u16; 5], [u16; 5], [u16; 7]) {
         // (user, pass, domain)
@@ -1455,6 +1455,22 @@ mod tests {
 
         let status = unsafe { SspiFreeAuthIdentity(identity) };
         assert_eq!(status, 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::non_ascii_literal,
+        reason = "the password must contain characters that take more than one byte in UTF-8"
+    )]
+    fn password_is_reencoded_as_utf16_le() {
+        let password = "Grüße";
+        let utf8 = Secret::new(password.as_bytes().to_vec());
+
+        let utf16 = password_to_utf16le(&utf8).unwrap();
+
+        // oracle: the standard library UTF-16 encoder.
+        let expected = password.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert_eq!(utf16.as_ref(), &expected);
     }
 
     #[test]
