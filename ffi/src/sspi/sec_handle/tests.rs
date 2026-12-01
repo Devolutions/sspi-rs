@@ -2005,7 +2005,12 @@ fn failed_first_accept_security_context_returns_no_context() {
     free_credentials_handle(&mut cred_handle);
 }
 
+/// The output buffer array stays in bounds, so the assertions catch a write past `cBuffers` without Miri.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "the NTLM CHALLENGE message reads the system clock, which Miri isolation does not allow"
+)]
 fn accept_security_context_writes_no_output_buffer_beyond_c_buffers() {
     let mut client_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
     let mut server_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
