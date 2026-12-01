@@ -860,7 +860,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
             .with_target_name(service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
-        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
+        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_client(&crate::network_client::HostNetworkClient);
 
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
@@ -1006,7 +1006,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
             .with_target_name(&service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
-        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
+        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_client(&crate::network_client::HostNetworkClient);
 
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
@@ -1793,7 +1793,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
             }
         };
 
-        let result_status = try_execute!(sspi_context.change_password(change_password)).resolve_with_default_network_client();
+        let result_status = try_execute!(sspi_context.change_password(change_password)).resolve_with_client(&crate::network_client::HostNetworkClient);
 
         // SAFETY:
         // - `p_output.p_buffers` is a valid pointer to an array of security buffers.

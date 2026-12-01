@@ -159,7 +159,7 @@ pub unsafe extern "system" fn AcceptSecurityContext(
             .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
-        let result_status = try_execute!(sspi_context.accept_security_context_impl(builder)).resolve_with_default_network_client();
+        let result_status = try_execute!(sspi_context.accept_security_context_impl(builder)).resolve_with_client(&crate::network_client::HostNetworkClient);
 
         // SAFETY:
         // - `p_output` is guaranteed to be non-null due to the prior check.

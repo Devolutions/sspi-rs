@@ -32,6 +32,17 @@ namespace Devolutions.Sspi
         public static extern void RustSspiSetupLogger();
 
         /// <summary>
+        ///  Registers (or, when `callback` is null, clears) the process-wide HTTP(S) transport.
+        ///
+        ///  When set, all `http://` and `https://` requests, such as Kerberos KDC proxy calls, go through it
+        ///  instead of the built-in client, so the host application controls TLS and certificate trust.
+        ///  `user_data` is passed back to the callback unchanged and must stay valid while it is registered.
+        ///  TCP and UDP requests are unaffected.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "RustSspiSetHttpCallback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern void RustSspiSetHttpCallback(delegate* unmanaged[Cdecl]<void*, byte*, byte*, nuint, delegate* unmanaged[Cdecl]<void*, byte*, nuint, void>, void*, int> callback, void* user_data);
+
+        /// <summary>
         ///  The `FreeCredentialsHandle` function notifies the security system that the credentials are no longer needed.
         ///
         ///  [MSDN Reference](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-freecredentialshandle)
