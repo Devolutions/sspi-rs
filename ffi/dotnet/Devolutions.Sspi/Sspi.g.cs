@@ -38,6 +38,15 @@ namespace Devolutions.Sspi
         ///  The host application then controls TLS, certificate trust and any trust prompt.
         ///  TCP and UDP requests, and DPAPI functions, are unaffected.
         ///
+        ///  The callback signature is `int callback(void* user_data, const char* url, const uint8_t* body, size_t body_len, write_response, void* response_ctx)`.
+        ///  `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
+        ///  The callback passes the response body to `write_response(response_ctx, data, len)` and returns 0 on success.
+        ///  Writes must be serialized and must all return before the callback returns, because `response_ctx` is invalid afterwards.
+        ///  It returns non-zero on a transport failure and on an HTTP 4xx or 5xx status.
+        ///  It runs on the thread that called the SSPI function and may block, for example to ask the user to trust a certificate.
+        ///  The SSPI context lock is held meanwhile, so it must not call, or wait for another thread that calls, an SSPI function on the same context.
+        ///  Several SSPI calls can run at once, so it can be invoked concurrently from different threads.
+        ///
         ///  # Safety
         ///
         ///  - `callback` must follow the [`HttpCallback`] contract.
