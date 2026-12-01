@@ -1,5 +1,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sspi::generator::NetworkRequest;
 use sspi::network_client::reqwest_network_client::ReqwestNetworkClient;
@@ -9,13 +11,16 @@ use sspi::{Error, ErrorKind, Result};
 /// Appends `len` bytes at `data` to the response buffer identified by `response_ctx`.
 ///
 /// May be called any number of times during one [`HttpCallback`] invocation.
+/// Calls must be serialized and must all return before the callback returns.
 pub type WriteResponse = unsafe extern "system" fn(response_ctx: *mut c_void, data: *const u8, len: usize);
 
 /// Sends one HTTP(S) request on behalf of sspi-rs.
 ///
 /// `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
-/// The callback must hand the response body to `write_response` and return 0, or return non-zero on failure.
+/// The callback hands the response body to `write_response` and returns 0 on success.
+/// It must return non-zero on a transport failure and on an HTTP 4xx or 5xx status, which sspi-rs cannot decode as a reply.
 /// It runs on the thread that called the SSPI function and may block, for example to ask the user to trust a certificate.
+/// Several SSPI calls can run at once, so it can be invoked concurrently from different threads.
 pub type HttpCallback = unsafe extern "system" fn(
     user_data: *mut c_void,
     url: *const c_char,
@@ -38,12 +43,17 @@ static HTTP_CALLBACK: Mutex<Option<Registration>> = Mutex::new(None);
 
 /// Registers (or, when `callback` is null, clears) the process-wide HTTP(S) transport.
 ///
-/// When set, all `http://` and `https://` requests, such as Kerberos KDC proxy calls, go through it
-/// instead of the built-in client, so the host application controls TLS and certificate trust.
-/// `user_data` is passed back to the callback unchanged and must stay valid while it is registered.
-/// TCP and UDP requests are unaffected.
+/// When set, `http://` and `https://` requests made by SSPI functions, such as Kerberos KDC proxy calls, go through it.
+/// The host application then controls TLS, certificate trust and any trust prompt.
+/// TCP and UDP requests, and DPAPI functions, are unaffected.
+///
+/// # Safety
+///
+/// - `callback` must follow the [`HttpCallback`] contract.
+/// - `callback` and `user_data` must stay valid, and `callback` must be thread-safe, until every SSPI call that started before unregistering has returned.
+///   Clearing the registration does not wait for in-flight calls.
 #[unsafe(no_mangle)]
-pub extern "system" fn RustSspiSetHttpCallback(callback: Option<HttpCallback>, user_data: *mut c_void) {
+pub unsafe extern "system" fn RustSspiSetHttpCallback(callback: Option<HttpCallback>, user_data: *mut c_void) {
     let registration = callback.map(|callback| Registration { callback, user_data });
 
     *HTTP_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = registration;
@@ -106,23 +116,24 @@ impl NetworkClient for HostNetworkClient {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use super::*;
 
     unsafe extern "system" fn echo_upper(
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
         url: *const c_char,
         body: *const u8,
         body_len: usize,
         write: WriteResponse,
         response_ctx: *mut c_void,
     ) -> i32 {
+        // SAFETY: `user_data` is the `AtomicUsize` registered by the test.
+        let calls = unsafe { &*user_data.cast::<AtomicUsize>() };
+        calls.fetch_add(1, Ordering::SeqCst);
+
         // SAFETY: arguments are valid per the `HttpCallback` contract.
-        let (url, body) = unsafe {
-            (
-                std::ffi::CStr::from_ptr(url),
-                std::slice::from_raw_parts(body, body_len),
-            )
-        };
+        let (url, body) = unsafe { (CStr::from_ptr(url), std::slice::from_raw_parts(body, body_len)) };
         if url.to_bytes() == b"https://fail.test/" {
             return 7;
         }
@@ -145,16 +156,24 @@ mod tests {
         }
     }
 
+    // oracle: hand-written from the `HttpCallback` contract: the URL and body reach the callback, chunks are concatenated in order,
+    // the registered `user_data` is passed back, and a non-zero status is reported as `NoAuthenticatingAuthority` with that status.
     #[test]
     fn registered_callback_serves_https_and_reports_failure() {
-        RustSspiSetHttpCallback(Some(echo_upper), std::ptr::null_mut());
+        let calls = AtomicUsize::new(0);
+        // SAFETY: `echo_upper` follows the callback contract and `calls` outlives the registration.
+        unsafe { RustSspiSetHttpCallback(Some(echo_upper), (&raw const calls).cast_mut().cast()) };
 
         let ok = HostNetworkClient.send(&request("https://kdc.test/proxy"));
         let failed = HostNetworkClient.send(&request("https://fail.test/"));
 
-        RustSspiSetHttpCallback(None, std::ptr::null_mut());
+        // SAFETY: clearing the registration has no preconditions.
+        unsafe { RustSspiSetHttpCallback(None, std::ptr::null_mut()) };
 
         assert_eq!(ok.unwrap(), b"https://kdc.test/proxyABC");
-        assert!(failed.is_err());
+        let failed = failed.unwrap_err();
+        assert_eq!(failed.error_type, ErrorKind::NoAuthenticatingAuthority);
+        assert!(failed.description.contains("status 7"), "{failed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -34,10 +34,15 @@ namespace Devolutions.Sspi
         /// <summary>
         ///  Registers (or, when `callback` is null, clears) the process-wide HTTP(S) transport.
         ///
-        ///  When set, all `http://` and `https://` requests, such as Kerberos KDC proxy calls, go through it
-        ///  instead of the built-in client, so the host application controls TLS and certificate trust.
-        ///  `user_data` is passed back to the callback unchanged and must stay valid while it is registered.
-        ///  TCP and UDP requests are unaffected.
+        ///  When set, `http://` and `https://` requests made by SSPI functions, such as Kerberos KDC proxy calls, go through it.
+        ///  The host application then controls TLS, certificate trust and any trust prompt.
+        ///  TCP and UDP requests, and DPAPI functions, are unaffected.
+        ///
+        ///  # Safety
+        ///
+        ///  - `callback` must follow the [`HttpCallback`] contract.
+        ///  - `callback` and `user_data` must stay valid, and `callback` must be thread-safe, until every SSPI call that started before unregistering has returned.
+        ///    Clearing the registration does not wait for in-flight calls.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "RustSspiSetHttpCallback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern void RustSspiSetHttpCallback(delegate* unmanaged[Cdecl]<void*, byte*, byte*, nuint, delegate* unmanaged[Cdecl]<void*, byte*, nuint, void>, void*, int> callback, void* user_data);

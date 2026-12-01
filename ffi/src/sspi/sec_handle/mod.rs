@@ -71,6 +71,7 @@ use super::sec_buffer::{
 use super::sec_pkg_info::{RawSecPkgInfoA, RawSecPkgInfoW, SecNegoInfoA, SecNegoInfoW, SecPkgInfoA, SecPkgInfoW};
 use super::sec_winnt_auth_identity::{auth_data_to_identity_buffers, enforce_kdc_ca_cert_from_env};
 use super::utils::{hostname, log_sec_handle};
+use crate::network_client::HostNetworkClient;
 use crate::utils::into_raw_ptr;
 
 // Sets the name of a credential
@@ -165,7 +166,9 @@ impl SspiImpl for SspiHandle {
         'b: 'g,
     {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.initialize_security_context_sync(builder).into())
+        Ok(context
+            .initialize_security_context_with_client(builder, &HostNetworkClient)
+            .into())
     }
 
     fn accept_security_context_impl(
@@ -173,7 +176,9 @@ impl SspiImpl for SspiHandle {
         builder: sspi::builders::FilledAcceptSecurityContext<'_, Self::CredentialsHandle>,
     ) -> Result<sspi::generator::GeneratorAcceptSecurityContext<'_>> {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.accept_security_context_sync(builder).into())
+        Ok(context
+            .accept_security_context_with_client(builder, &HostNetworkClient)
+            .into())
     }
 }
 
@@ -235,7 +240,9 @@ impl Sspi for SspiHandle {
         change_password: sspi::builders::ChangePassword<'a>,
     ) -> Result<sspi::generator::GeneratorChangePassword<'a>> {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.change_password_sync(change_password).into())
+        Ok(context
+            .change_password_with_client(change_password, &HostNetworkClient)
+            .into())
     }
 
     fn make_signature(
@@ -860,7 +867,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
             .with_target_name(service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
-        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_client(&crate::network_client::HostNetworkClient);
+        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
@@ -1006,7 +1013,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
             .with_target_name(&service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
-        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_client(&crate::network_client::HostNetworkClient);
+        let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
         let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
@@ -1793,7 +1800,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
             }
         };
 
-        let result_status = try_execute!(sspi_context.change_password(change_password)).resolve_with_client(&crate::network_client::HostNetworkClient);
+        let result_status = try_execute!(sspi_context.change_password(change_password)).resolve_with_default_network_client();
 
         // SAFETY:
         // - `p_output.p_buffers` is a valid pointer to an array of security buffers.
