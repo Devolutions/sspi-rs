@@ -15,6 +15,7 @@ pub type WriteResponse = unsafe extern "system" fn(response_ctx: *mut c_void, da
 /// Sends one HTTP(S) request on behalf of sspi-rs.
 ///
 /// `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
+/// Both are borrowed and valid only until the callback returns, so copy them before deferring any work.
 /// The callback hands the response body to `write_response` and returns 0 on success.
 /// It must return non-zero on a transport failure and on an HTTP 4xx or 5xx status, which sspi-rs cannot decode as a reply.
 /// It runs on the thread that called the SSPI function and may block, for example to ask the user to trust a certificate.
@@ -48,6 +49,7 @@ static HTTP_CALLBACK: Mutex<Option<Registration>> = Mutex::new(None);
 ///
 /// The callback signature is `int callback(void* user_data, const char* url, const uint8_t* body, size_t body_len, write_response, void* response_ctx)`.
 /// `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
+/// Both are borrowed and valid only until the callback returns, so copy them before deferring any work.
 /// The callback passes the response body to `write_response(response_ctx, data, len)` and returns 0 on success.
 /// Writes must be serialized and must all return before the callback returns, because `response_ctx` is invalid afterwards.
 /// It returns non-zero on a transport failure and on an HTTP 4xx or 5xx status.
@@ -165,8 +167,7 @@ mod tests {
         }
     }
 
-    // oracle: hand-written from the `HttpCallback` contract: the URL and body reach the callback, chunks are concatenated in order,
-    // the registered `user_data` is passed back, and a non-zero status is reported as `NoAuthenticatingAuthority` with that status.
+    // oracle: hand-written from the `HttpCallback` contract: the URL and body reach the callback, chunks are concatenated in order, the registered `user_data` is passed back, and a non-zero status is reported as `NoAuthenticatingAuthority` with that status.
     #[test]
     fn registered_callback_serves_https_and_reports_failure() {
         let calls = AtomicUsize::new(0);

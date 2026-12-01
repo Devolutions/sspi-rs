@@ -167,8 +167,8 @@ impl SspiImpl for SspiHandle {
     {
         let mut context = self.sspi_context.lock()?;
         // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
-        // Only `HostNetworkClient` itself is tested. After changing this, run a Kerberos exchange against an HTTPS KDC proxy
-        // with a callback registered and check that the callback is invoked.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
         Ok(context
             .initialize_security_context_with_client(builder, &HostNetworkClient)
             .into())
@@ -180,8 +180,8 @@ impl SspiImpl for SspiHandle {
     ) -> Result<sspi::generator::GeneratorAcceptSecurityContext<'_>> {
         let mut context = self.sspi_context.lock()?;
         // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
-        // Only `HostNetworkClient` itself is tested. After changing this, run a Kerberos exchange against an HTTPS KDC proxy
-        // with a callback registered and check that the callback is invoked.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
         Ok(context
             .accept_security_context_with_client(builder, &HostNetworkClient)
             .into())
@@ -247,8 +247,8 @@ impl Sspi for SspiHandle {
     ) -> Result<sspi::generator::GeneratorChangePassword<'a>> {
         let mut context = self.sspi_context.lock()?;
         // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
-        // Only `HostNetworkClient` itself is tested. After changing this, run a Kerberos exchange against an HTTPS KDC proxy
-        // with a callback registered and check that the callback is invoked.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
         Ok(context
             .change_password_with_client(change_password, &HostNetworkClient)
             .into())
@@ -1810,8 +1810,8 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
         };
 
         // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
-        // Only `HostNetworkClient` itself is tested. After changing this, run a password change against an HTTPS KDC proxy
-        // with a callback registered and check that the callback is invoked.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a password change against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
         let result_status = sspi_context.change_password_with_client(change_password, &HostNetworkClient);
 
         // SAFETY:

@@ -40,6 +40,7 @@ namespace Devolutions.Sspi
         ///
         ///  The callback signature is `int callback(void* user_data, const char* url, const uint8_t* body, size_t body_len, write_response, void* response_ctx)`.
         ///  `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
+        ///  Both are borrowed and valid only until the callback returns, so copy them before deferring any work.
         ///  The callback passes the response body to `write_response(response_ctx, data, len)` and returns 0 on success.
         ///  Writes must be serialized and must all return before the callback returns, because `response_ctx` is invalid afterwards.
         ///  It returns non-zero on a transport failure and on an HTTP 4xx or 5xx status.
