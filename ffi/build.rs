@@ -151,8 +151,8 @@ fn main() {
         {
             csbindgen_builder = csbindgen_builder
                 .input_extern_file("src/winscard/mod.rs")
-                .input_extern_file("src/winscard/scard_context.rs")
-                .input_extern_file("src/winscard/scard.rs")
+                .input_extern_file("src/winscard/scard_context/mod.rs")
+                .input_extern_file("src/winscard/scard/mod.rs")
                 .input_extern_file("../crates/ffi-types/src/winscard/functions.rs")
                 .input_extern_file("../crates/ffi-types/src/winscard/mod.rs")
                 .input_extern_file("../crates/ffi-types/src/common.rs");
