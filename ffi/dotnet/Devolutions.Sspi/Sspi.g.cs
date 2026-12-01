@@ -518,7 +518,7 @@ namespace Devolutions.Sspi
         ///
         ///  * `secret` must be a non-null, properly-aligned pointer to the secret buffer, valid for reads of `secret_len` bytes.
         ///  * `sid` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the SID.
-        ///  * `root_key` must be a valid, properly-aligned pointer to the root key UUID. This parameter is optional and can be NULL.
+        ///  * `root_key` must be a valid pointer to the root key UUID, which does not need to be aligned. This parameter is optional and can be NULL.
         ///  * `server` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the target server hostname.
         ///  * `username` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the username.
         ///  * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
@@ -527,9 +527,14 @@ namespace Devolutions.Sspi
         ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
         ///    This parameter can be NULL.
         ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
+        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
+        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
         ///  * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
+        ///
+        ///  On failure, `*blob` is set to NULL and `*blob_len` to 0 whenever both pointers are non-null.
         ///
         ///  MSDN:
         ///  * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
@@ -559,9 +564,14 @@ namespace Devolutions.Sspi
         ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
         ///    This parameter can be NULL.
         ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
+        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
+        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
         ///  * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
+        ///
+        ///  On failure, `*secret` is set to NULL and `*secret_len` to 0 whenever both pointers are non-null.
         ///
         ///  MSDN:
         ///  * [NCryptUnprotectSecret function (ncryptprotect.h)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptunprotectsecret).
@@ -576,9 +586,12 @@ namespace Devolutions.Sspi
         /// <summary>
         ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
         ///
+        ///  Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
+        ///  so a caller can free the outputs after a failure, which sets them to NULL.
+        ///
         ///  # Safety
         ///
-        ///  The `data` parameter must be a non-null, valid pointer to the memory allocated by the [DpapiProtectSecret] or
+        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
         ///  [DpapiUnprotectSecret] functions.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiFree", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
