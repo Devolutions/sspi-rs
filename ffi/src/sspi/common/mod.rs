@@ -9,19 +9,21 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use ffi_types::sspi::{PTimeStamp, SecurityStatus};
 use libc::c_void;
-use num_traits::cast::{FromPrimitive, ToPrimitive};
+use num_traits::cast::ToPrimitive;
 use sspi::{
-    BufferType, DataRepresentation, DecryptionFlags, EncryptionFlags, Error, ErrorKind, SecurityBuffer,
-    SecurityBufferRef, SecurityBufferType, ServerRequestFlags, Sspi, SspiImpl,
+    BufferType, DecryptionFlags, EncryptionFlags, Error, ErrorKind, SecurityBuffer, SecurityBufferRef,
+    SecurityBufferType, ServerRequestFlags, Sspi, SspiImpl,
 };
 #[cfg(windows)]
 use symbol_rename_macro::rename_symbol;
 
-use super::credentials_attributes::CredentialsAttributes;
 use super::sec_buffer::{
     PSecBuffer, PSecBufferDesc, SecBuffer, copy_to_c_sec_buffer, p_sec_buffers_to_security_buffers,
 };
-use super::sec_handle::{CredentialsHandle, PCredHandle, PCtxtHandle, p_ctxt_handle_to_sspi_context};
+use super::sec_handle::{
+    CredentialsHandle, PCredHandle, PCtxtHandle, create_sspi_context, data_representation,
+    p_ctxt_handle_to_sspi_context,
+};
 use super::utils::log_sec_handle;
 use crate::sspi::sec_handle::{SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
 
@@ -83,7 +85,7 @@ pub unsafe extern "system" fn FreeCredentialsHandle(ph_credential: PCredHandle) 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn AcceptSecurityContext(
     ph_credential: PCredHandle,
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_input: PSecBufferDesc,
     f_context_req: u32,
     target_data_rep: u32,
@@ -111,18 +113,29 @@ pub unsafe extern "system" fn AcceptSecurityContext(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
-        let mut sspi_context_ptr = try_execute!(
-            // SAFETY:
-            // - `ph_context` is either null or convertible to a reference.
-            // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                Some(security_package_name.as_str()),
-                &attributes,
-            )}
-        );
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ServerRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // A null or zeroed `phContext` starts a new security context, which is handed over to the caller only on success.
+        // SAFETY: `ph_context` is either null or convertible to a reference.
+        let new_sspi_context = if unsafe { ph_context.as_ref() }.is_none_or(|context| context.dw_upper == 0) {
+            Some(try_execute!(create_sspi_context(&security_package_name, &attributes)))
+        } else {
+            None
+        };
+        let mut sspi_context_ptr = match &new_sspi_context {
+            Some(new_sspi_context) => new_sspi_context.as_ptr(),
+            None => try_execute!(
+                // SAFETY:
+                // - `ph_context` is convertible to a reference.
+                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
+            ),
+        };
+
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -155,8 +168,8 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         let mut auth_data = Some(auth_data);
         let builder = sspi_context.accept_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ServerRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.accept_security_context_impl(builder)).resolve_with_default_network_client();
@@ -165,22 +178,16 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         // - `p_output` is guaranteed to be non-null due to the prior check.
         // - `p_output` points to a valid `SecBufferDesc` structure.
         let p_buffers = unsafe { (*p_output).p_buffers };
+        // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
+        let c_buffers = unsafe { (*p_output).c_buffers };
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
-            unsafe { copy_to_c_sec_buffer(p_buffers, &output_tokens, false) }
+            unsafe { copy_to_c_sec_buffer(p_buffers, c_buffers, &output_tokens, false) }
         );
-
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let ph_new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-
-        let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
-        ph_new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-
-        ph_new_context.dw_lower = try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into();
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe {
@@ -188,6 +195,18 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         }
 
         let result = try_execute!(result_status);
+
+        let dw_lower = try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into();
+        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+
+        // SAFETY: `ph_new_context` is convertible to a reference.
+        let ph_new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
+        ph_new_context.dw_lower = dw_lower;
+        ph_new_context.dw_upper = dw_upper;
+        if let Some(new_sspi_context) = new_sspi_context {
+            new_sspi_context.release();
+        }
+
         result.status.to_u32().unwrap()
     }
 }
@@ -205,10 +224,7 @@ pub unsafe extern "system" fn AcceptSecurityContext(
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_CompleteAuthToken"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn CompleteAuthToken(
-    mut ph_context: PCtxtHandle,
-    p_token: PSecBufferDesc,
-) -> SecurityStatus {
+pub unsafe extern "system" fn CompleteAuthToken(ph_context: PCtxtHandle, p_token: PSecBufferDesc) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_context);
         check_null!(p_token);
@@ -223,14 +239,11 @@ pub unsafe extern "system" fn CompleteAuthToken(
             // SAFETY:
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -271,7 +284,7 @@ pub unsafe extern "system" fn CompleteAuthToken(
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_DeleteSecurityContext"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DeleteSecurityContext(mut ph_context: PCtxtHandle) -> SecurityStatus {
+pub unsafe extern "system" fn DeleteSecurityContext(ph_context: PCtxtHandle) -> SecurityStatus {
     catch_panic!(
         check_null!(ph_context);
 
@@ -282,14 +295,11 @@ pub unsafe extern "system" fn DeleteSecurityContext(mut ph_context: PCtxtHandle)
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let _context: Box<SspiHandle> = unsafe {
             Box::from_raw(sspi_context_ptr.as_ptr())
         };
@@ -406,7 +416,7 @@ pub extern "system" fn QuerySecurityContextToken(_ph_context: PCtxtHandle, _toke
 #[cfg_attr(windows, rename_symbol(to = "Rust_EncryptMessage"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn EncryptMessage(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     f_qop: u32,
     p_message: PSecBufferDesc,
     _message_seq_no: u32,
@@ -414,6 +424,11 @@ pub unsafe extern "system" fn EncryptMessage(
     catch_panic! {
         check_null!(ph_context);
         check_null!(p_message);
+
+        let flags = try_execute!(EncryptionFlags::from_bits(f_qop).ok_or_else(|| Error::new(
+            ErrorKind::OperationNotSupported,
+            format!("unsupported quality of protection: {f_qop:#x}"),
+        )));
 
         // SAFETY:
         // - `p_message` is guaranteed to be non-null due to the prior check.
@@ -425,14 +440,11 @@ pub unsafe extern "system" fn EncryptMessage(
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -455,15 +467,12 @@ pub unsafe extern "system" fn EncryptMessage(
             unsafe { p_sec_buffers_to_decrypt_buffers(raw_buffers) }
         );
 
-        let result_status = sspi_context.encrypt_message(
-            EncryptionFlags::from_bits(f_qop.try_into().unwrap()).unwrap(),
-            &mut message,
-        );
+        let result_status = sspi_context.encrypt_message(flags, &mut message);
 
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
             // - There is enough space in the buffers, since we are writing encrypted data back to the same buffers it was read.
@@ -492,7 +501,7 @@ pub unsafe extern "system" fn EncryptMessage(
 #[cfg_attr(windows, rename_symbol(to = "Rust_DecryptMessage"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DecryptMessage(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_message: PSecBufferDesc,
     _message_seq_no: u32,
     pf_qop: *mut u32,
@@ -511,14 +520,11 @@ pub unsafe extern "system" fn DecryptMessage(
             // SAFETY:
             // - `ph_context` is convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                None,
-                &CredentialsAttributes::default()
-            )}
+            unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY:
@@ -548,7 +554,7 @@ pub unsafe extern "system" fn DecryptMessage(
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
             // - There is enough space in the buffers, since we are writing decrypted data back to the same buffers it was read.

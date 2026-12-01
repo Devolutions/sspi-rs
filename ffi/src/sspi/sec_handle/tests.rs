@@ -19,10 +19,10 @@ use crate::sspi::common::{AcceptSecurityContext, DeleteSecurityContext, FreeCont
 use crate::sspi::credentials_attributes::CredentialsAttributes;
 use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
 use crate::sspi::sec_handle::{
-    AcquireCredentialsHandleA, AcquireCredentialsHandleW, CredentialsHandle, CredentialsRegistry,
-    InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS, QueryContextAttributesA,
-    QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW, SspiHandle,
-    credentials_by_handle,
+    AcquireCredentialsHandleA, AcquireCredentialsHandleW, ChangeAccountPasswordW, CredentialsHandle,
+    CredentialsRegistry, InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS,
+    QueryContextAttributesA, QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW,
+    SspiHandle, credentials_by_handle,
 };
 use crate::sspi::sec_pkg_info::{
     EnumerateSecurityPackagesA, EnumerateSecurityPackagesW, PSecPkgInfoA, PSecPkgInfoW, QuerySecurityPackageInfoA,
@@ -108,8 +108,8 @@ fn into_sec_handle_field(ptr: *mut impl Sized) -> c_ulonglong {
 
 /// Creates a security context handle with the NTLM security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 fn ntlm_sec_handle() -> SecHandle {
     SecHandle {
         dw_lower: SecurityPackageId::Ntlm.into(),
@@ -119,8 +119,8 @@ fn ntlm_sec_handle() -> SecHandle {
 
 /// Creates a security context handle with the established Kerberos security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 fn kerberos_sec_handle() -> SecHandle {
     // We use the Kerberos fake_client because some context attributes can be queried only
     // on an established security context.
@@ -134,8 +134,8 @@ fn kerberos_sec_handle() -> SecHandle {
 
 /// Creates a security context handle with the CredSSP security context inside.
 ///
-/// Simulates the handle created by the `p_ctxt_handle_to_sspi_context` function. The returned
-/// handle must be released using the `DeleteSecurityContext` function.
+/// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
+/// The returned handle must be released using the `DeleteSecurityContext` function.
 #[cfg(feature = "tsssp")]
 fn credssp_sec_handle() -> SecHandle {
     use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
@@ -197,7 +197,7 @@ fn initialize_negotiate_security_context_with_package_list(user: &str, pkg_list:
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             (&raw mut credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -359,7 +359,7 @@ fn initialize_security_context_w() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut client_cred_handle,
             null_mut(),
@@ -374,7 +374,7 @@ fn initialize_security_context_w() {
             SECPKG_CRED_INBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut server_cred_handle,
             null_mut(),
@@ -415,6 +415,8 @@ fn initialize_security_context_w() {
     for iteration in 1..=MAX_AUTH_STEPS {
         // Client side.
         let mut client_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*client_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let client_status = unsafe {
             InitializeSecurityContextW(
@@ -449,6 +451,8 @@ fn initialize_security_context_w() {
 
         // Server side.
         let mut server_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*server_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let server_status = unsafe {
             AcceptSecurityContext(
@@ -572,7 +576,7 @@ fn initialize_security_context_a() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut client_cred_handle,
             null_mut(),
@@ -587,7 +591,7 @@ fn initialize_security_context_a() {
             SECPKG_CRED_INBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut server_cred_handle,
             null_mut(),
@@ -628,6 +632,8 @@ fn initialize_security_context_a() {
     for iteration in 1..=MAX_AUTH_STEPS {
         // Client side.
         let mut client_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*client_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let client_status = unsafe {
             InitializeSecurityContextA(
@@ -662,6 +668,8 @@ fn initialize_security_context_a() {
 
         // Server side.
         let mut server_new_sec_context = empty_handle();
+        // The previous call shrank `cbBuffer` to the token length, so restore the full capacity.
+        unsafe { (*server_out_buffer_desc.p_buffers).cb_buffer = cb_max_token };
 
         let server_status = unsafe {
             AcceptSecurityContext(
@@ -766,7 +774,7 @@ fn acquire_credentials_handle_w_null_credentials() {
                 SECPKG_CRED_OUTBOUND,
                 null::<c_void>(),
                 ptr::from_ref(&credentials).cast(),
-                dummy,
+                Some(dummy),
                 null::<c_void>(),
                 &mut cred_handle,
                 null_mut(),
@@ -809,7 +817,43 @@ fn acquire_credentials_handle_w_empty_credentials() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
+            null::<c_void>(),
+            &mut cred_handle,
+            null_mut(),
+        )
+    };
+    assert_eq!(status, 0);
+
+    assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
+}
+
+/// Also run it under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
+#[test]
+fn acquire_credentials_handle_w_without_get_key_fn() {
+    let pkg_name = "NTLM\0".encode_utf16().collect::<Vec<_>>();
+    let user = "user".encode_utf16().collect::<Vec<_>>();
+    let password = "password".encode_utf16().collect::<Vec<_>>();
+    let credentials = SecWinntAuthIdentityW {
+        user: user.as_ptr(),
+        user_length: user.len().try_into().unwrap(),
+        domain: null(),
+        domain_length: 0,
+        password: password.as_ptr(),
+        password_length: password.len().try_into().unwrap(),
+        flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+    };
+    let mut cred_handle = empty_handle();
+
+    // oracle: spec — `pGetKeyFn` is reserved and callers pass NULL (MS-DOCS AcquireCredentialsHandleW).
+    let status = unsafe {
+        AcquireCredentialsHandleW(
+            null_mut(),
+            pkg_name.as_ptr(),
+            SECPKG_CRED_OUTBOUND,
+            null::<c_void>(),
+            ptr::from_ref(&credentials).cast(),
+            None,
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -872,7 +916,7 @@ fn acquire_credentials_handle_a_null_credentials() {
                 SECPKG_CRED_OUTBOUND,
                 null::<c_void>(),
                 ptr::from_ref(&credentials).cast(),
-                dummy,
+                Some(dummy),
                 null::<c_void>(),
                 &mut cred_handle,
                 null_mut(),
@@ -915,7 +959,7 @@ fn acquire_credentials_handle_a_empty_credentials() {
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -1042,7 +1086,7 @@ fn acquire_ntlm_credentials_handle_with_password(user: &str, domain: &str, passw
             SECPKG_CRED_OUTBOUND,
             null::<c_void>(),
             ptr::from_ref(&credentials).cast(),
-            dummy,
+            Some(dummy),
             null::<c_void>(),
             &mut cred_handle,
             null_mut(),
@@ -1650,6 +1694,21 @@ fn query_context_attributes_null_buffer() {
 }
 
 #[test]
+fn query_context_attributes_null_context() {
+    let mut sizes = SecPkgContextSizes {
+        cb_max_token: 0,
+        cb_max_signature: 0,
+        cb_block_size: 0,
+        cb_security_trailer: 0,
+    };
+
+    let status = unsafe { QueryContextAttributesW(null_mut(), SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) };
+
+    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    assert_eq!(status, ErrorKind::InvalidHandle.to_u32().unwrap());
+}
+
+#[test]
 fn initialize_security_context_should_fail_with_invalid_parameter() {
     let pkg_name = "NTLM\0".encode_utf16().collect::<Vec<_>>();
     let mut pkg_info_ptr: PSecPkgInfoW = null_mut::<SecPkgInfoW>();
@@ -1704,4 +1763,317 @@ fn initialize_security_context_should_fail_with_invalid_parameter() {
             .to_u32()
             .expect("ErrorKind is castable to u32")
     );
+}
+
+/// Calls `InitializeSecurityContextW` for the first time, so a new NTLM security context is created.
+fn first_ntlm_initialize_security_context(
+    cred_handle: &mut SecHandle,
+    f_context_req: u32,
+    target_data_rep: u32,
+    p_input: *mut SecBufferDesc,
+    output: &mut SecBufferDesc,
+    new_context: &mut SecHandle,
+) -> u32 {
+    let target = "TERMSRV/example.com\0".encode_utf16().collect::<Vec<_>>();
+    let mut attrs = 0;
+
+    unsafe {
+        InitializeSecurityContextW(
+            cred_handle,
+            null_mut(),
+            target.as_ptr(),
+            f_context_req,
+            0,
+            target_data_rep,
+            p_input,
+            0,
+            new_context,
+            output,
+            &mut attrs,
+            null_mut(),
+        )
+    }
+}
+
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the security context created by the failed call is freed.
+#[test]
+fn initialize_security_context_rejects_too_small_output_buffer() {
+    // The NTLM NEGOTIATE message is longer than 4 bytes, so it cannot fit into the output buffer.
+    const OUTPUT_LEN: usize = 4;
+
+    let mut cred_handle = acquire_ntlm_credentials_handle("small_output_user", "domain");
+    // The bytes after the first `OUTPUT_LEN` ones detect writes past the end of the output buffer.
+    let mut output = [0_u8; 256];
+    let mut buffer = SecBuffer {
+        cb_buffer: OUTPUT_LEN.try_into().expect("OUTPUT_LEN is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+    let mut new_context = empty_handle();
+
+    let status = first_ntlm_initialize_security_context(
+        &mut cred_handle,
+        0,
+        SECURITY_NATIVE_DREP,
+        null_mut(),
+        &mut buffer_desc,
+        &mut new_context,
+    );
+
+    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
+    assert_eq!(output, [0; 256]);
+    // oracle: InitializeSecurityContext documentation: a failed call returns no security context to delete.
+    assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
+    free_credentials_handle(&mut cred_handle);
+}
+
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the strings are read within their bounds.
+#[test]
+fn change_account_password_w_reaches_security_package() {
+    let mut package = "NTLM\0".encode_utf16().collect::<Vec<_>>();
+    let mut domain = "domain\0".encode_utf16().collect::<Vec<_>>();
+    let mut account = "user\0".encode_utf16().collect::<Vec<_>>();
+    let mut old_password = "old_password\0".encode_utf16().collect::<Vec<_>>();
+    let mut new_password = "new_password\0".encode_utf16().collect::<Vec<_>>();
+    let mut output = [0_u8; 1024];
+    let mut buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+
+    let status = unsafe {
+        ChangeAccountPasswordW(
+            package.as_mut_ptr(),
+            domain.as_mut_ptr(),
+            account.as_mut_ptr(),
+            old_password.as_mut_ptr(),
+            new_password.as_mut_ptr(),
+            false,
+            0,
+            &mut buffer_desc,
+        )
+    };
+
+    // oracle: the NTLM package of this crate does not implement password changes.
+    assert_eq!(status, ErrorKind::UnsupportedFunction.to_u32().unwrap());
+}
+
+/// Makes the first NTLM `InitializeSecurityContextW` call with a large enough output buffer and returns its status.
+///
+/// Releases the created security context and the credentials handle.
+fn first_ntlm_initialize_security_context_status(
+    f_context_req: u32,
+    target_data_rep: u32,
+    p_input: *mut SecBufferDesc,
+) -> u32 {
+    let mut cred_handle = acquire_ntlm_credentials_handle("parameter_user", "domain");
+    let mut output = [0_u8; 1024];
+    let mut buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut buffer_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+    let mut new_context = empty_handle();
+
+    let status = first_ntlm_initialize_security_context(
+        &mut cred_handle,
+        f_context_req,
+        target_data_rep,
+        p_input,
+        &mut buffer_desc,
+        &mut new_context,
+    );
+
+    if status == ContinueNeeded.to_u32().unwrap() {
+        assert_eq!(unsafe { DeleteSecurityContext(&mut new_context) }, 0);
+    }
+    free_credentials_handle(&mut cred_handle);
+
+    status
+}
+
+#[test]
+fn initialize_security_context_accepts_unknown_request_flags() {
+    // A bit no `ISC_REQ_*` flag of this crate defines.
+    const UNKNOWN_FLAG: u32 = 0x0800_0000;
+
+    let status = first_ntlm_initialize_security_context_status(UNKNOWN_FLAG, SECURITY_NATIVE_DREP, null_mut());
+
+    // oracle: Windows SSPI ignores `fContextReq` bits the package does not use, and NTLM always continues after NEGOTIATE.
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+}
+
+#[test]
+fn initialize_security_context_rejects_unknown_target_data_representation() {
+    // Neither SECURITY_NATIVE_DREP (0x10) nor SECURITY_NETWORK_DREP (0).
+    const UNKNOWN_DREP: u32 = 5;
+
+    let status = first_ntlm_initialize_security_context_status(0, UNKNOWN_DREP, null_mut());
+
+    // oracle: SSPI status codes, SEC_E_INVALID_PARAMETER: "One or more of the parameters passed to the function was invalid."
+    assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
+}
+
+#[test]
+fn initialize_security_context_rejects_unknown_input_buffer_type() {
+    // A value no `SECBUFFER_*` type of `sspi.h` defines.
+    const UNKNOWN_BUFFER_TYPE: u32 = 0x7FFF;
+
+    let mut data = [0_u8; 4];
+    let mut buffer = SecBuffer {
+        cb_buffer: data.len().try_into().expect("data length is a valid u32"),
+        buffer_type: UNKNOWN_BUFFER_TYPE,
+        pv_buffer: data.as_mut_ptr().cast(),
+    };
+    let mut input = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut buffer,
+    };
+
+    let status = first_ntlm_initialize_security_context_status(0, SECURITY_NATIVE_DREP, &mut input);
+
+    // oracle: SSPI status codes, SEC_E_INVALID_TOKEN: "The token supplied to the function is invalid."
+    assert_eq!(status, ErrorKind::InvalidToken.to_u32().unwrap());
+}
+
+/// Run it under [Miri](https://github.com/rust-lang/miri) to check that the security context created by the failed call is freed.
+#[test]
+fn failed_first_accept_security_context_returns_no_context() {
+    let mut cred_handle = acquire_ntlm_credentials_handle("failed_asc_user", "domain");
+    // Not an NTLM message: the NTLM signature is missing.
+    let mut token = [0xFF_u8; 64];
+    let mut input_buffer = SecBuffer {
+        cb_buffer: token.len().try_into().expect("token length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: token.as_mut_ptr().cast(),
+    };
+    let mut input = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut input_buffer,
+    };
+    let mut output = [0_u8; 1024];
+    let mut output_buffer = SecBuffer {
+        cb_buffer: output.len().try_into().expect("output length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: output.as_mut_ptr().cast(),
+    };
+    let mut output_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut output_buffer,
+    };
+    let mut new_context = empty_handle();
+    let mut attrs = 0;
+
+    let status = unsafe {
+        AcceptSecurityContext(
+            &mut cred_handle,
+            null_mut(),
+            &mut input,
+            0,
+            SECURITY_NATIVE_DREP,
+            &mut new_context,
+            &mut output_desc,
+            &mut attrs,
+            null_mut(),
+        )
+    };
+
+    assert!(!is_handshake_status(status), "unexpected status: {status:#x?}");
+    // oracle: AcceptSecurityContext documentation: a failed call returns no security context to delete.
+    assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
+    free_credentials_handle(&mut cred_handle);
+}
+
+/// The output buffer array stays in bounds, so the assertions catch a write past `cBuffers` without Miri.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "the NTLM CHALLENGE message reads the system clock, which Miri isolation does not allow"
+)]
+fn accept_security_context_writes_no_output_buffer_beyond_c_buffers() {
+    let mut client_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
+    let mut server_cred_handle = acquire_ntlm_credentials_handle("no_output_buffers_user", "domain");
+
+    let mut negotiate = [0_u8; 1024];
+    let mut negotiate_buffer = SecBuffer {
+        cb_buffer: negotiate.len().try_into().expect("negotiate length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: negotiate.as_mut_ptr().cast(),
+    };
+    let mut negotiate_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut negotiate_buffer,
+    };
+    let mut client_context = empty_handle();
+    let status = first_ntlm_initialize_security_context(
+        &mut client_cred_handle,
+        0,
+        SECURITY_NATIVE_DREP,
+        null_mut(),
+        &mut negotiate_desc,
+        &mut client_context,
+    );
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+
+    let mut challenge = [0_u8; 1024];
+    let challenge_buffer = SecBuffer {
+        cb_buffer: challenge.len().try_into().expect("challenge length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: challenge.as_mut_ptr().cast(),
+    };
+    // The array has a buffer, but the descriptor gives the server none to write the CHALLENGE message to.
+    let mut challenge_buffers = [challenge_buffer];
+    let mut challenge_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 0,
+        p_buffers: challenge_buffers.as_mut_ptr(),
+    };
+    let mut server_context = empty_handle();
+    let mut attrs = 0;
+
+    let status = unsafe {
+        AcceptSecurityContext(
+            &mut server_cred_handle,
+            null_mut(),
+            &mut negotiate_desc,
+            0,
+            SECURITY_NATIVE_DREP,
+            &mut server_context,
+            &mut challenge_desc,
+            &mut attrs,
+            null_mut(),
+        )
+    };
+
+    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
+    assert_eq!(
+        (challenge_buffers[0].cb_buffer, challenge_buffers[0].pv_buffer),
+        (1024, challenge.as_mut_ptr().cast())
+    );
+    assert_eq!(challenge, [0; 1024]);
+    assert_eq!(unsafe { DeleteSecurityContext(&mut client_context) }, 0);
+    free_credentials_handle(&mut client_cred_handle);
+    free_credentials_handle(&mut server_cred_handle);
 }

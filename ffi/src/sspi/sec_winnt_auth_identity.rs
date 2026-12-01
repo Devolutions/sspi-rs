@@ -1,4 +1,4 @@
-use std::ptr::copy_nonoverlapping;
+use std::ptr::{self, copy_nonoverlapping};
 use std::slice::from_raw_parts;
 
 #[cfg(feature = "tsssp")]
@@ -80,6 +80,41 @@ pub unsafe fn get_auth_data_identity_version_and_flags(p_auth_data: *const c_voi
     }
 }
 
+/// Owns the packed credentials buffer returned by `CredUIPromptForWindowsCredentialsW`.
+///
+/// The buffer holds the user's password, so it is wiped before it is freed with `CoTaskMemFree`, as the function
+/// documentation requires.
+///
+/// UNTESTED: the buffer must be wiped and freed on every path, including unpacking errors.
+/// Otherwise, the plaintext password leaks and stays in process memory.
+/// When changing the prompt code, keep the buffer in this guard until unpacking is done.
+#[cfg(feature = "tsssp")]
+struct PromptedCredentials {
+    buffer: *mut c_void,
+    len: u32,
+}
+
+#[cfg(feature = "tsssp")]
+impl Drop for PromptedCredentials {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoTaskMemFree;
+
+        let buffer = self.buffer.cast::<u8>();
+        // `u32` always fits in `usize` on Windows targets.
+        let len = usize::try_from(self.len).unwrap_or_default();
+        for i in 0..len {
+            // SAFETY: `CredUIPromptForWindowsCredentialsW` returned `buffer` with room for `len` bytes.
+            let byte = unsafe { buffer.add(i) };
+            // SAFETY: `byte` lies within the buffer.
+            // A volatile write keeps the compiler from eliding the wipe of memory that is freed next.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+
+        // SAFETY: `CredUIPromptForWindowsCredentialsW` allocates the buffer with `CoTaskMemAlloc`.
+        unsafe { CoTaskMemFree(Some(self.buffer.cast_const())) };
+    }
+}
+
 /// The only one purpose of this function is to handle CredSSP credentials passed into the AcquireCredentialsHandle function.
 ///
 /// # Safety
@@ -154,10 +189,15 @@ unsafe fn credssp_auth_data_to_identity_buffers(p_auth_data: *const c_void) -> R
                 ));
             }
 
+            let out_buffer = PromptedCredentials {
+                buffer: out_buffer,
+                len: out_buffer_size,
+            };
+
             // SAFETY:
             // `out_buffer` and `out_buffer_size` are initialized and valid because the result of
             // `CredUIPromptForWindowsCredentialsW` function is guaranteed to be successful due to the prior check.
-            unsafe { unpack_sec_winnt_auth_identity_ex2_w_sized(out_buffer, out_buffer_size) }
+            unsafe { unpack_sec_winnt_auth_identity_ex2_w_sized(out_buffer.buffer, out_buffer.len) }
         } else {
             // When we try to pass the plain password in the `ClearTextPassword` .rdp file property,
             // the CredSSP credentials will have the type `CredsspSubmitBufferBothOld` and
@@ -448,11 +488,20 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 #[cfg(feature = "scard")]
 const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
 
-/// Converts a UTF-8 password to UTF-16LE. The intermediate UTF-16 string is zeroized on drop.
+/// Converts a UTF-8 password to UTF-16LE without leaving unzeroized copies behind.
 fn password_to_utf16le(password: &Secret<Vec<u8>>) -> Result<Secret<Vec<u8>>> {
-    let utf16 = Secret::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(password.as_ref())?));
+    // Validation borrows the secret, so it makes no copy.
+    let password = std::str::from_utf8(password.as_ref()).map_err(Error::from)?;
 
-    Ok(utf16.as_ref().0.to_bytes_le().into())
+    // UNTESTED: The output is allocated once with its final size and kept in `Secret`,
+    // so extending it never reallocates and frees an unzeroed copy of a prefix of the secret.
+    // Keep the capacity exact and every intermediate buffer in `Secret` when changing the encoding.
+    let mut utf16: Secret<Vec<u8>> = Vec::with_capacity(password.encode_utf16().count() * size_of::<u16>()).into();
+    for code_unit in password.encode_utf16() {
+        utf16.as_mut().extend_from_slice(&code_unit.to_le_bytes());
+    }
+
+    Ok(utf16)
 }
 
 /// Collects smart card credentials only if the smart card type is selected explicitly.
@@ -951,7 +1000,7 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> 
 
     use sspi::credssp::NStatusCode;
     use windows::Win32::Security::Credentials::{
-        CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredUnmarshalCredentialW,
+        CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredFree, CredUnmarshalCredentialW,
     };
     use windows::core::PCWSTR;
 
@@ -981,6 +1030,21 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> 
         });
     }
 
+    /// Owns the credential allocated by `CredUnmarshalCredentialW` and releases it with `CredFree`.
+    ///
+    /// UNTESTED: the credential must be freed on every path, including the wrong credential type.
+    /// Otherwise, every marshaled certificate logon leaks it.
+    struct UnmarshaledCredential(*mut c_void);
+
+    impl Drop for UnmarshaledCredential {
+        fn drop(&mut self) {
+            // SAFETY: The pointer was allocated by a successful `CredUnmarshalCredentialW` call and is freed only here.
+            unsafe { CredFree(self.0.cast_const()) };
+        }
+    }
+
+    let credential = UnmarshaledCredential(credential);
+
     if cred_type != CertCredential {
         return Err(Error::new(
             ErrorKind::NoCredentials,
@@ -988,15 +1052,14 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> 
         ));
     }
 
-    let cert_credential = credential.cast::<CERT_CREDENTIAL_INFO>();
+    // SAFETY:
+    // - The `CredUnmarshalCredentialW` function result is guaranteed to be success due to prior check.
+    // - `cred_type` is guaranteed to be `CertCredential` due to prior check.
+    // Therefore, `credential` holds a valid pointer to the `CERT_CREDENTIAL_INFO` structure.
+    let cert_thumbprint = unsafe { (*credential.0.cast::<CERT_CREDENTIAL_INFO>()).rgbHashOfCert };
+    drop(credential);
 
-    let (raw_certificate, certificate) = extract_certificate_by_thumbprint(
-        // SAFETY:
-        // - The `CredUnmarshalCredentialW` function result is guaranteed to be success due to prior check.
-        // - `cred_type` is guaranteed to be `CertCredential` due to prior check.
-        // Therefore, `cert_credential` is a valid pointer to the `CERT_CREDENTIAL_INFO` structure.
-        unsafe { (*cert_credential).rgbHashOfCert }.as_ref(),
-    )?;
+    let (raw_certificate, certificate) = extract_certificate_by_thumbprint(cert_thumbprint.as_ref())?;
 
     let username = crate::sspi::scard_cert::extract_upn_from_certificate(&certificate)?;
     let username = Utf16String::from_str(&username).to_bytes_le();
@@ -1150,7 +1213,8 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
         // The `handle_smart_card_creds` function expects credentials in a form of raw wide strings without NULL-terminator bytes.
         // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
         // So, password data is a wide C string and we need to delete the NULL terminator.
-        let new_len = password.as_ref().len() - 2;
+        // UNTESTED: an empty password (zero length, no terminator) must not underflow, which would panic and abort.
+        let new_len = password.as_ref().len().saturating_sub(2);
         password.as_mut().truncate(new_len);
 
         return handle_smart_card_creds(username, password);
@@ -1245,38 +1309,31 @@ pub unsafe extern "system" fn SspiEncodeStringsAsAuthIdentity(
             return ErrorKind::InvalidParameter.to_u32().unwrap();
         }
 
-        // SAFETY: Memory allocation is safe.
-        let user = unsafe { libc::malloc(user_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_user_name` is valid for reads of `user_length` code units plus the null-terminator.
+        let user = unsafe { duplicate_wide_c_string(psz_user_name, user_length) };
         if user.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
         }
 
-        // SAFETY:
-        // - `psz_user_name` is guaranteed to be non-null due to the prior check.
-        // - `user` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_user_name, user, user_length) };
-
-        // SAFETY: Memory allocation is safe.
-        let domain = unsafe { libc::malloc(domain_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_domain_name` is valid for reads of `domain_length` code units plus the null-terminator.
+        let domain = unsafe { duplicate_wide_c_string(psz_domain_name, domain_length) };
         if domain.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
+            // SAFETY: `user` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(user.cast()) };
+
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
         }
 
-        // SAFETY:
-        // - `psz_domain_name` is guaranteed to be non-null due to the prior check.
-        // - `domain` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_domain_name, domain, domain_length) };
-
-        // SAFETY: Memory allocation is safe.
-        let password = unsafe { libc::malloc(password_length * 2).cast::<SecWChar>() };
+        // SAFETY: `psz_packed_credentials_string` is valid for reads of `password_length` code units plus the null-terminator.
+        let password = unsafe { duplicate_wide_c_string(psz_packed_credentials_string, password_length) };
         if password.is_null() {
-            return ErrorKind::InternalError.to_u32().unwrap();
-        }
+            // SAFETY: `user` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(user.cast()) };
+            // SAFETY: `domain` was allocated with `malloc` and is not referenced anywhere else.
+            unsafe { libc::free(domain.cast()) };
 
-        // SAFETY:
-        // - `psz_packed_credentials_string` is guaranteed to be non-null due to the prior check.
-        // - `password` is guaranteed to be non-null due to the prior check.
-        unsafe { copy_nonoverlapping(psz_packed_credentials_string, password, password_length) };
+            return ErrorKind::InsufficientMemory.to_u32().unwrap();
+        }
 
         let auth_identity = SecWinntAuthIdentityW {
             user,
@@ -1295,6 +1352,41 @@ pub unsafe extern "system" fn SspiEncodeStringsAsAuthIdentity(
         0
     }
 }
+
+/// Copies a wide C string of `len` code units into a new `malloc` allocation that ends with a null-terminator.
+///
+/// Returns a null pointer when the allocation fails.
+///
+/// # Safety
+///
+/// `src` must be valid for reads of `len` code units.
+unsafe fn duplicate_wide_c_string(src: *const SecWChar, len: usize) -> *mut SecWChar {
+    let Some(size) = len
+        .checked_add(1 /* null-terminator */)
+        .and_then(|units| units.checked_mul(size_of::<SecWChar>()))
+    else {
+        return ptr::null_mut();
+    };
+
+    // SAFETY: `malloc` has no preconditions.
+    let dst = unsafe { libc::malloc(size) }.cast::<SecWChar>();
+    if dst.is_null() {
+        return dst;
+    }
+
+    // SAFETY:
+    // - `src` is valid for reads of `len` code units, per the safety preconditions.
+    // - `dst` is non-null and valid for writes of `len + 1` code units due to the allocation size.
+    unsafe { copy_nonoverlapping(src, dst, len) };
+
+    // SAFETY: `dst` is valid for writes of `len + 1` code units due to the allocation size.
+    let terminator = unsafe { dst.add(len) };
+    // SAFETY: `terminator` points to the last code unit of the allocation.
+    unsafe { terminator.write(0) };
+
+    dst
+}
+
 /// Frees the memory allocated for the specified identity structure.
 ///
 /// [MSDN Reference](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspifreeauthidentity)
@@ -1323,8 +1415,20 @@ pub unsafe extern "system" fn SspiFreeAuthIdentity(auth_data: *mut c_void) -> Se
         // SAFETY: `auth_data` was allocated by us.
         unsafe { libc::free(auth_data.domain.cast::<c_void>().cast_mut()); }
 
+        let password = auth_data.password.cast_mut();
+        if !password.is_null() {
+            let password_length = try_execute!(usize::try_from(auth_data.password_length), ErrorKind::InvalidParameter);
+            for i in 0..password_length {
+                // SAFETY: `password` was allocated by us with room for `password_length` code units.
+                let code_unit = unsafe { password.add(i) };
+                // SAFETY: `code_unit` lies within the password allocation.
+                // A volatile write keeps the compiler from eliding the wipe of memory that is freed next.
+                unsafe { ptr::write_volatile(code_unit, 0) };
+            }
+        }
+
         // SAFETY: `auth_data` was allocated by us.
-        unsafe { libc::free(auth_data.password.cast::<c_void>().cast_mut()); }
+        unsafe { libc::free(password.cast::<c_void>()); }
 
         // SAFETY:
         // - `auth_data` is guaranteed to be non-null.
@@ -1347,9 +1451,9 @@ mod tests {
 
     use libc::c_void;
     use num_traits::ToPrimitive;
-    use sspi::ErrorKind;
+    use sspi::{ErrorKind, Secret};
 
-    use super::{SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity};
+    use super::{SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity, password_to_utf16le};
 
     fn get_user_credentials() -> ([u16; 5], [u16; 5], [u16; 7]) {
         // (user, pass, domain)
@@ -1389,6 +1493,48 @@ mod tests {
         let status = unsafe { SspiFreeAuthIdentity(auth_data) };
 
         assert_eq!(status, 0);
+    }
+
+    /// Also run it under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
+    #[test]
+    fn sspi_encode_strings_as_auth_identity_null_terminates_strings() {
+        let (username, password, domain) = get_user_credentials();
+        let mut identity = null_mut::<c_void>();
+
+        let status = unsafe {
+            SspiEncodeStringsAsAuthIdentity(username.as_ptr(), domain.as_ptr(), password.as_ptr(), &mut identity)
+        };
+        assert_eq!(status, 0);
+
+        let encoded = unsafe { identity.cast::<SecWinntAuthIdentityW>().as_ref() }.expect("identity is not null");
+        let code_unit_after = |ptr: *const u16, len: u32| {
+            let after = unsafe { ptr.add(len.try_into().unwrap()) };
+            unsafe { after.read() }
+        };
+
+        // oracle: spec — SEC_WINNT_AUTH_IDENTITY_W strings are LPWSTR, which callers may read up to a null-terminator.
+        assert_eq!(code_unit_after(encoded.user, encoded.user_length), 0);
+        assert_eq!(code_unit_after(encoded.domain, encoded.domain_length), 0);
+        assert_eq!(code_unit_after(encoded.password, encoded.password_length), 0);
+
+        let status = unsafe { SspiFreeAuthIdentity(identity) };
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::non_ascii_literal,
+        reason = "the password must contain characters that take more than one byte in UTF-8"
+    )]
+    fn password_is_reencoded_as_utf16_le() {
+        let password = "Grüße";
+        let utf8 = Secret::new(password.as_bytes().to_vec());
+
+        let utf16 = password_to_utf16le(&utf8).unwrap();
+
+        // oracle: the standard library UTF-16 encoder.
+        let expected = password.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert_eq!(utf16.as_ref(), &expected);
     }
 
     #[test]

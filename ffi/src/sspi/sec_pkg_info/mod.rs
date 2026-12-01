@@ -8,6 +8,7 @@ mod tests;
 use std::ffi::CStr;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
+use std::slice;
 
 use ffi_types::sspi::SecurityStatus;
 pub use ffi_types::sspi::{
@@ -15,146 +16,167 @@ pub use ffi_types::sspi::{
     QuerySecurityPackageInfoFnA, QuerySecurityPackageInfoFnW, SecChar, SecPkgInfoA, SecPkgInfoW, SecWChar,
 };
 use sspi::{
-    Error, KERBEROS_VERSION, PackageInfo, U16CString, Utf16String, Utf16StringExt, enumerate_security_packages,
+    Error, ErrorKind, KERBEROS_VERSION, PackageInfo, Result, U16CString, Utf16String, Utf16StringExt,
+    enumerate_security_packages,
 };
 #[cfg(windows)]
 use symbol_rename_macro::rename_symbol;
 
 pub struct RawSecPkgInfoW(pub *mut SecPkgInfoW);
 
-#[allow(clippy::useless_conversion)]
-impl From<PackageInfo> for RawSecPkgInfoW {
-    fn from(pkg_info: PackageInfo) -> Self {
-        let pkg_name = Utf16String::from_str(&pkg_info.name).into_vec_with_nul();
-        let name_bytes_len = pkg_name.len() * 2;
+impl TryFrom<PackageInfo> for RawSecPkgInfoW {
+    type Error = Error;
 
-        let pkg_comment = Utf16String::from_str(&pkg_info.comment).into_vec_with_nul();
-        let comment_bytes_len = pkg_comment.len() * 2;
-
-        let pkg_info_w_size = size_of::<SecPkgInfoW>();
-        let size = pkg_info_w_size + name_bytes_len + comment_bytes_len;
-
-        let raw_pkg_info;
-        let pkg_info_w;
-        // SAFETY: Memory allocation is safe.
-        unsafe {
-            raw_pkg_info = libc::malloc(size);
-        }
-        // FIXME(safety): it is illegal to construct a reference to uninitialized data
-        // Useful references:
-        // - https://doc.rust-lang.org/nomicon/unchecked-uninit.html
-        // - https://doc.rust-lang.org/core/mem/union.MaybeUninit.html#initializing-a-struct-field-by-field
-        // NOTE: this is not the only place that needs to be fixed. An audit is required.
-        let raw_pkg_info_w = raw_pkg_info.cast::<SecPkgInfoW>();
-        // SAFETY: `raw_pkg_info_w` points to allocated memory that is valid for writing.
-        unsafe {
-            pkg_info_w = raw_pkg_info_w.as_mut().unwrap();
-        }
-
-        pkg_info_w.f_capabilities = pkg_info.capabilities.bits();
-        pkg_info_w.w_version = u16::from(KERBEROS_VERSION);
-        pkg_info_w.w_rpc_id = pkg_info.rpc_id;
-        pkg_info_w.cb_max_token = pkg_info.max_token_len.try_into().unwrap();
-
-        let name_ptr;
-        // SAFETY: Our allocated buffer is big enough to contain package name and comment.
-        unsafe {
-            name_ptr = raw_pkg_info.add(pkg_info_w_size);
-        }
-        // SAFETY:
-        // * pkg_name ptr is valid for read because it is Rust-allocated vector.
-        // * name_ptr is valid for write because we took into account its length during memory allocation.
-        unsafe {
-            copy_nonoverlapping(pkg_name.as_ptr().cast(), name_ptr, name_bytes_len);
-        }
-        pkg_info_w.name = name_ptr.cast();
-
-        let comment_ptr;
-        // SAFETY: Our allocated buffer is big enough to contain package name and comment.
-        unsafe {
-            comment_ptr = name_ptr.add(name_bytes_len);
-        }
-        // SAFETY:
-        // * pkg_comment ptr is valid for read because it is Rust-allocated vector.
-        // * pkg_comment is valid for write because we took into account its length during memory allocation.
-        unsafe {
-            copy_nonoverlapping(pkg_comment.as_ptr().cast(), comment_ptr, comment_bytes_len);
-        }
-        pkg_info_w.comment = comment_ptr.cast();
-
-        Self(raw_pkg_info.cast::<SecPkgInfoW>())
+    fn try_from(pkg_info: PackageInfo) -> Result<Self> {
+        allocate_sec_pkg_infos_w(slice::from_ref(&pkg_info)).map(Self)
     }
 }
 
 pub struct RawSecPkgInfoA(pub *mut SecPkgInfoA);
 
-#[allow(clippy::useless_conversion)]
-impl From<PackageInfo> for RawSecPkgInfoA {
-    fn from(pkg_info: PackageInfo) -> Self {
-        let mut pkg_name = pkg_info.name.to_string().as_bytes().to_vec();
-        // We need to add the null-terminator during the conversion from Rust to C string.
-        pkg_name.push(0);
-        let name_bytes_len = pkg_name.len();
+impl TryFrom<PackageInfo> for RawSecPkgInfoA {
+    type Error = Error;
 
-        let mut pkg_comment = pkg_info.comment.as_bytes().to_vec();
-        // We need to add the null-terminator during the conversion from Rust to C string.
-        pkg_comment.push(0);
-        let comment_bytes_len = pkg_comment.len();
+    fn try_from(pkg_info: PackageInfo) -> Result<Self> {
+        allocate_sec_pkg_infos_a(slice::from_ref(&pkg_info)).map(Self)
+    }
+}
 
-        let pkg_info_a_size = size_of::<SecPkgInfoA>();
+/// Allocates one `malloc` block holding a [`SecPkgInfoW`] array for `packages`, followed by their names and comments.
+///
+/// The caller releases the block with a single `free`.
+fn allocate_sec_pkg_infos_w(packages: &[PackageInfo]) -> Result<*mut SecPkgInfoW> {
+    let strings = packages
+        .iter()
+        .map(|package| {
+            (
+                Utf16String::from_str(&package.name).into_vec_with_nul(),
+                Utf16String::from_str(&package.comment).into_vec_with_nul(),
+            )
+        })
+        .collect::<Vec<_>>();
 
-        let size = pkg_info_a_size + name_bytes_len + comment_bytes_len;
+    let infos_size = size_of::<SecPkgInfoW>() * packages.len();
+    let strings_size = strings
+        .iter()
+        .map(|(name, comment)| (name.len() + comment.len()) * size_of::<SecWChar>())
+        .sum::<usize>();
 
-        let raw_pkg_info;
-        let pkg_info_a;
+    // SAFETY: `malloc` has no preconditions.
+    let raw_packages = unsafe { libc::malloc(infos_size + strings_size) };
+    if raw_packages.is_null() {
+        return Err(Error::new(
+            ErrorKind::InsufficientMemory,
+            "cannot allocate security package information",
+        ));
+    }
 
-        // SAFETY: Memory allocation is safe.
-        unsafe {
-            raw_pkg_info = libc::malloc(size);
-        }
-        // FIXME(safety): it is illegal to construct a reference to uninitialized data
-        // Useful references:
-        // - https://doc.rust-lang.org/nomicon/unchecked-uninit.html
-        // - https://doc.rust-lang.org/core/mem/union.MaybeUninit.html#initializing-a-struct-field-by-field
-        // NOTE: this is not the only place that needs to be fixed. An audit is required.
-        let raw_pkg_info_a = raw_pkg_info.cast::<SecPkgInfoA>();
-        // SAFETY: `raw_pkg_info_a` points to allocated memory that is valid for writing.
-        unsafe {
-            pkg_info_a = raw_pkg_info_a.as_mut().unwrap();
-        }
+    let mut info_ptr = raw_packages.cast::<SecPkgInfoW>();
+    // SAFETY: The allocation holds `infos_size` bytes of structures followed by the strings.
+    let mut data_ptr = unsafe { raw_packages.add(infos_size) }.cast::<SecWChar>();
 
-        pkg_info_a.f_capabilities = pkg_info.capabilities.bits();
-        pkg_info_a.w_version = u16::from(KERBEROS_VERSION);
-        pkg_info_a.w_rpc_id = pkg_info.rpc_id;
-        pkg_info_a.cb_max_token = pkg_info.max_token_len;
+    for (package, (name, comment)) in packages.iter().zip(&strings) {
+        let name_ptr = data_ptr;
+        // SAFETY: The allocation reserves `name.len()` code units at `name_ptr`.
+        unsafe { copy_nonoverlapping(name.as_ptr(), name_ptr, name.len()) };
 
-        let name_ptr;
-        // SAFETY: Our allocated buffer is big enough to contain package name and comment.
-        unsafe {
-            name_ptr = raw_pkg_info.add(pkg_info_a_size);
-        }
+        // SAFETY: The comment follows the name within the allocation.
+        let comment_ptr = unsafe { name_ptr.add(name.len()) };
+        // SAFETY: The allocation reserves `comment.len()` code units at `comment_ptr`.
+        unsafe { copy_nonoverlapping(comment.as_ptr(), comment_ptr, comment.len()) };
+
+        // SAFETY: The next package strings, if any, follow the comment within the allocation.
+        data_ptr = unsafe { comment_ptr.add(comment.len()) };
+
         // SAFETY:
-        // * pkg_name ptr is valid for read because it is Rust-allocated vector.
-        // * name_ptr is valid for write because we took into account its length during memory allocation.
+        // - `info_ptr` points to space reserved for one `SecPkgInfoW` and is aligned because `malloc` returns
+        //   memory aligned for any fundamental type.
+        // - `write` initializes the structure without reading or referencing the uninitialized memory.
         unsafe {
-            copy_nonoverlapping(pkg_name.as_ptr().cast(), name_ptr, name_bytes_len);
-        }
-        pkg_info_a.name = name_ptr.cast();
+            info_ptr.write(SecPkgInfoW {
+                f_capabilities: package.capabilities.bits(),
+                w_version: u16::from(KERBEROS_VERSION),
+                w_rpc_id: package.rpc_id,
+                cb_max_token: package.max_token_len,
+                name: name_ptr,
+                comment: comment_ptr,
+            })
+        };
 
-        let comment_ptr;
-        // SAFETY: Our allocated buffer is big enough to contain package name and comment.
-        unsafe {
-            comment_ptr = name_ptr.add(name_bytes_len);
-        }
+        // SAFETY: The next structure, if any, follows this one within the allocation.
+        info_ptr = unsafe { info_ptr.add(1) };
+    }
+
+    Ok(raw_packages.cast())
+}
+
+/// Allocates one `malloc` block holding a [`SecPkgInfoA`] array for `packages`, followed by their names and comments.
+///
+/// The caller releases the block with a single `free`.
+fn allocate_sec_pkg_infos_a(packages: &[PackageInfo]) -> Result<*mut SecPkgInfoA> {
+    let infos_size = size_of::<SecPkgInfoA>() * packages.len();
+    let strings_size = packages
+        .iter()
+        .map(|package| package.name.as_ref().len() + 1 /* null-terminator */ + package.comment.len() + 1 /* null-terminator */)
+        .sum::<usize>();
+
+    // SAFETY: `malloc` has no preconditions.
+    let raw_packages = unsafe { libc::malloc(infos_size + strings_size) };
+    if raw_packages.is_null() {
+        return Err(Error::new(
+            ErrorKind::InsufficientMemory,
+            "cannot allocate security package information",
+        ));
+    }
+
+    let mut info_ptr = raw_packages.cast::<SecPkgInfoA>();
+    // SAFETY: The allocation holds `infos_size` bytes of structures followed by the strings.
+    let mut data_ptr = unsafe { raw_packages.add(infos_size) }.cast::<u8>();
+
+    for package in packages {
+        let name_ptr = data_ptr;
+        // SAFETY: The allocation reserves the name and its null-terminator at `name_ptr`.
+        data_ptr = unsafe { write_c_string(name_ptr, package.name.as_ref()) };
+
+        let comment_ptr = data_ptr;
+        // SAFETY: The allocation reserves the comment and its null-terminator at `comment_ptr`.
+        data_ptr = unsafe { write_c_string(comment_ptr, &package.comment) };
+
         // SAFETY:
-        // * pkg_comment ptr is valid for read because it is Rust-allocated vector.
-        // * pkg_comment is valid for write because we took into account its length during memory allocation.
+        // - `info_ptr` points to space reserved for one `SecPkgInfoA` and is aligned because `malloc` returns
+        //   memory aligned for any fundamental type.
+        // - `write` initializes the structure without reading or referencing the uninitialized memory.
         unsafe {
-            copy_nonoverlapping(pkg_comment.as_ptr().cast(), comment_ptr, comment_bytes_len);
-        }
-        pkg_info_a.comment = comment_ptr.cast();
+            info_ptr.write(SecPkgInfoA {
+                f_capabilities: package.capabilities.bits(),
+                w_version: u16::from(KERBEROS_VERSION),
+                w_rpc_id: package.rpc_id,
+                cb_max_token: package.max_token_len,
+                name: name_ptr.cast(),
+                comment: comment_ptr.cast(),
+            })
+        };
 
-        Self(raw_pkg_info.cast::<SecPkgInfoA>())
+        // SAFETY: The next structure, if any, follows this one within the allocation.
+        info_ptr = unsafe { info_ptr.add(1) };
+    }
+
+    return Ok(raw_packages.cast());
+
+    /// Writes `value` and a null-terminator at `dst` and returns the pointer past the terminator.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for writes of `value.len() + 1` bytes.
+    unsafe fn write_c_string(dst: *mut u8, value: &str) -> *mut u8 {
+        // SAFETY: `dst` is valid for writes of `value.len()` bytes, per the safety preconditions.
+        unsafe { copy_nonoverlapping(value.as_ptr(), dst, value.len()) };
+        // SAFETY: `dst` is valid for writes of `value.len() + 1` bytes, per the safety preconditions.
+        let terminator = unsafe { dst.add(value.len()) };
+        // SAFETY: `terminator` is the last byte `dst` is valid for writes of.
+        unsafe { terminator.write(0) };
+        // SAFETY: The result points one past the written bytes.
+        unsafe { terminator.add(1) }
     }
 }
 
@@ -167,8 +189,8 @@ pub use ffi_types::sspi::{SecNegoInfoA, SecNegoInfoW};
 ///
 /// # Safety
 ///
-/// - `pc_packages` must be a pointer that is valid for reads.
-/// - `pp_package_info` must be a pointer that is valid both for reads and writes.
+/// - `pc_packages` must be a pointer that is valid for writes.
+/// - `pp_package_info` must be a pointer that is valid for writes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_EnumerateSecurityPackagesA"))]
 #[unsafe(no_mangle)]
@@ -181,79 +203,17 @@ pub unsafe extern "system" fn EnumerateSecurityPackagesA(
         check_null!(pp_package_info);
 
         let packages = try_execute!(enumerate_security_packages());
-
         let package_count: u32 = try_execute!(packages.len().try_into(), ErrorKind::InvalidParameter);
+        let raw_packages = try_execute!(allocate_sec_pkg_infos_a(&packages));
+
+        // UNTESTED: the outputs are written only after the allocation succeeds, so a failed call leaves
+        // `*pc_packages` and `*pp_package_info` as the caller set them; no test can make `malloc` fail.
+        // Keep every fallible step above these writes.
+
         // SAFETY: `pc_packages` is guaranteed to be non-null due to the prior check.
         unsafe { *pc_packages = package_count; }
-
-        let mut size = size_of::<SecPkgInfoA>() * packages.len();
-
-        for package in &packages {
-            size += package.name.as_ref().len() + 1 /* null byte */ + package.comment.len() + 1 /* null byte */;
-        }
-
-        // SAFETY: Memory allocation is safe.
-        let raw_packages = unsafe { libc::malloc(size) };
-
-        if raw_packages.is_null() {
-            return ErrorKind::InsufficientMemory.to_u32().unwrap();
-        }
-
-        let mut package_ptr = raw_packages.cast::<SecPkgInfoA>();
-
-        // SAFETY: It is safe to cast a pointer because we allocated enough memory to place package name and comment alongside SecPkgInfoA.
-        let mut data_ptr = unsafe { raw_packages.add(size_of::<SecPkgInfoA>() * packages.len()).cast::<SecChar>() };
-        for pkg_info in packages {
-            // FIXME(safety): it is illegal to construct a reference to uninitialized data
-            // Useful references:
-            // - https://doc.rust-lang.org/nomicon/unchecked-uninit.html
-            // - https://doc.rust-lang.org/core/mem/union.MaybeUninit.html#initializing-a-struct-field-by-field
-            // NOTE: this is not the only place that needs to be fixed. An audit is required.
-            // SAFETY: `package_ptr` is a local pointer and it's convertible to a reference.
-            let pkg_info_a = unsafe { package_ptr.as_mut().unwrap() };
-
-            pkg_info_a.f_capabilities = pkg_info.capabilities.bits();
-            pkg_info_a.w_version = u16::from(KERBEROS_VERSION);
-            pkg_info_a.w_rpc_id = pkg_info.rpc_id;
-            pkg_info_a.cb_max_token = pkg_info.max_token_len;
-
-            let mut name = pkg_info.name.as_ref().as_bytes().to_vec();
-            // We need to add the null-terminator during the conversion from Rust to C string.
-            name.push(0);
-            // SAFETY:
-            // - `name` is valid C string.
-            // - `data_ptr` is a local pointer to allocated memory.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            unsafe { copy_nonoverlapping(name.as_ptr(), data_ptr.cast(), name.len()); }
-            pkg_info_a.name = data_ptr.cast();
-            // SAFETY:
-            // - Our allocated buffer is big enough to contain package name and comment.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            data_ptr = unsafe { data_ptr.add(name.len()) };
-
-            let mut comment = pkg_info.comment.as_bytes().to_vec();
-            // We need to add the null-terminator during the conversion from Rust to C string.
-            comment.push(0);
-
-            // SAFETY:
-            // - `name` is valid C string.
-            // - `data_ptr` is a local pointer to allocated memory.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            unsafe { copy_nonoverlapping(comment.as_ptr(), data_ptr.cast(), comment.len()); }
-            pkg_info_a.comment = data_ptr.cast();
-            // SAFETY:
-            // - Our allocated buffer is big enough to contain package name and comment.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            data_ptr = unsafe { data_ptr.add(comment.len()) };
-
-            // SAFETY:
-            // - Next structure (if any) is placed right after this structure.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            package_ptr = unsafe { package_ptr.add(1) };
-        }
-
-        // SAFETY: `pp_package_into` is guaranteed to be non-null due to the prior check.
-        unsafe { *pp_package_info = raw_packages.cast(); }
+        // SAFETY: `pp_package_info` is guaranteed to be non-null due to the prior check.
+        unsafe { *pp_package_info = raw_packages; }
 
         0
     }
@@ -266,8 +226,8 @@ pub unsafe extern "system" fn EnumerateSecurityPackagesA(
 ///
 /// # Safety
 ///
-/// - `pc_packages` must be a pointer that is valid for reads.
-/// - `pp_package_info` must be a pointer that is valid both for reads and writes.
+/// - `pc_packages` must be a pointer that is valid for writes.
+/// - `pp_package_info` must be a pointer that is valid for writes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_EnumerateSecurityPackagesW"))]
 #[unsafe(no_mangle)]
@@ -280,79 +240,17 @@ pub unsafe extern "system" fn EnumerateSecurityPackagesW(
         check_null!(pp_package_info);
 
         let packages = try_execute!(enumerate_security_packages());
-
         let package_count: u32 = try_execute!(packages.len().try_into(), ErrorKind::InvalidParameter);
+        let raw_packages = try_execute!(allocate_sec_pkg_infos_w(&packages));
+
+        // UNTESTED: the outputs are written only after the allocation succeeds, so a failed call leaves
+        // `*pc_packages` and `*pp_package_info` as the caller set them; no test can make `malloc` fail.
+        // Keep every fallible step above these writes.
+
         // SAFETY: `pc_packages` is guaranteed to be non-null due to the prior check.
         unsafe { *pc_packages = package_count; }
-
-        let mut size = size_of::<SecPkgInfoW>() * packages.len();
-        let mut names = Vec::with_capacity(packages.len());
-        let mut comments = Vec::with_capacity(packages.len());
-
-        for package in &packages {
-            let name = Utf16String::from_str(&package.name).into_vec_with_nul();
-            let comment = Utf16String::from_str(&package.comment).into_vec_with_nul();
-
-            size += (name.len() + comment.len()) * 2;
-
-            names.push(name);
-            comments.push(comment);
-        }
-
-        // SAFETY: Memory allocation is safe.
-        let raw_packages = unsafe { libc::malloc(size) };
-
-        if raw_packages.is_null() {
-            return ErrorKind::InsufficientMemory.to_u32().unwrap();
-        }
-
-        let mut package_ptr = raw_packages.cast::<SecPkgInfoW>();
-        // SAFETY: It is safe to cast a pointer because we allocated enough memory to place package name and comment alongside SecPkgInfoA.
-        let mut data_ptr = unsafe { raw_packages.add(size_of::<SecPkgInfoW>() * packages.len()).cast::<SecWChar>() };
-        for (pkg_info, (name, comment)) in packages.iter().zip(names.iter().zip(comments.iter())) {
-            // FIXME(safety): it is illegal to construct a reference to uninitialized data
-            // Useful references:
-            // - https://doc.rust-lang.org/nomicon/unchecked-uninit.html
-            // - https://doc.rust-lang.org/core/mem/union.MaybeUninit.html#initializing-a-struct-field-by-field
-            // NOTE: this is not the only place that needs to be fixed. An audit is required.
-            // SAFETY: `package_ptr` is a local pointer and we've checked that it is not null above.
-            let pkg_info_w = unsafe { package_ptr.as_mut().unwrap() };
-
-            pkg_info_w.f_capabilities = pkg_info.capabilities.bits();
-            pkg_info_w.w_version = u16::from(KERBEROS_VERSION);
-            pkg_info_w.w_rpc_id = pkg_info.rpc_id;
-            pkg_info_w.cb_max_token = pkg_info.max_token_len;
-
-            // SAFETY:
-            // - `name` is a valid C string.
-            // - `data_ptr` is a local pointer to allocated memory.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            unsafe { copy_nonoverlapping(name.as_ptr(), data_ptr.cast(), name.len()); }
-            pkg_info_w.name = data_ptr.cast();
-            // SAFETY:
-            // - Our allocated buffer is big enough to contain package name and comment.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            data_ptr = unsafe { data_ptr.add(name.len()) };
-
-            // SAFETY:
-            // - `comment` is a valid C string.
-            // - `data_ptr` is a local pointer to allocated memory.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            unsafe { copy_nonoverlapping(comment.as_ptr(), data_ptr.cast(), comment.len()); }
-            pkg_info_w.comment = data_ptr.cast();
-            // SAFETY:
-            // - Our allocated buffer is big enough to contain package name and comment.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            data_ptr = unsafe { data_ptr.add(comment.len()) };
-
-            // SAFETY:
-            // - Next structure (if any) is placed right after this structure.
-            // - We precalculated and allocated enough memory to accommodate all security packages + their names and comments.
-            package_ptr = unsafe { package_ptr.add(1) };
-        }
-
-        // SAFETY: `pp_package_into` is guaranteed to be non-null due to the prior check.
-        unsafe { *pp_package_info = raw_packages.cast(); }
+        // SAFETY: `pp_package_info` is guaranteed to be non-null due to the prior check.
+        unsafe { *pp_package_info = raw_packages; }
 
         0
     }
@@ -390,11 +288,11 @@ pub unsafe extern "system" fn QuerySecurityPackageInfoA(
         let pkg_info = try_execute!(enumerate_security_packages())
             .into_iter()
             .find(|pkg| pkg.name.as_ref() == pkg_name);
-        let pkg_info: RawSecPkgInfoA = try_execute!(pkg_info.ok_or_else(|| Error::new(
+        let pkg_info = try_execute!(pkg_info.ok_or_else(|| Error::new(
             ErrorKind::SecurityPackageNotFound,
             format!("security package '{pkg_name}' not found"),
-        )))
-        .into();
+        )));
+        let pkg_info = try_execute!(RawSecPkgInfoA::try_from(pkg_info));
         // SAFETY: `pp_package_info` is guaranteed to be non-null due to the prior check.
         unsafe { *pp_package_info = pkg_info.0; }
 
@@ -438,11 +336,11 @@ pub unsafe extern "system" fn QuerySecurityPackageInfoW(
         let pkg_info = try_execute!(enumerate_security_packages())
             .into_iter()
             .find(|pkg| pkg.name.to_string() == pkg_name);
-        let pkg_info: RawSecPkgInfoW = try_execute!(pkg_info.ok_or_else(|| Error::new(
+        let pkg_info = try_execute!(pkg_info.ok_or_else(|| Error::new(
             ErrorKind::SecurityPackageNotFound,
             format!("security package '{pkg_name}' not found"),
-        )))
-        .into();
+        )));
+        let pkg_info = try_execute!(RawSecPkgInfoW::try_from(pkg_info));
         // SAFETY: `pp_package_info` is guaranteed to be non-null due to the prior check.
         unsafe { *pp_package_info = pkg_info.0; }
 
