@@ -830,7 +830,6 @@ mod tests {
 
     #[test]
     fn two_reader_status_changes_preserve_native_atrs() {
-        // oracle: regression case 00127964
         // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
         let mut api = initialize_pcsc_lite_api().expect("PCSC framework loads");
         api.SCardGetStatusChange = get_status_change;

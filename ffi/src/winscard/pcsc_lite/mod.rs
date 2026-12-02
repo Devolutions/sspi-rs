@@ -305,7 +305,12 @@ mod tests {
     #[test]
     fn reader_state_array_stride_matches_pcsc_framework() {
         // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
-        let expected = 2 * size_of::<*const ()>() + 3 * size_of::<u32>() + 33;
+        let expected = 8 /* szReader */
+            + 8 /* pvUserData */
+            + 4 /* dwCurrentState */
+            + 4 /* dwEventState */
+            + 4 /* cbAtr */
+            + 33 /* rgbAtr */;
         assert_eq!(size_of::<super::ScardReaderState>(), expected);
     }
 
