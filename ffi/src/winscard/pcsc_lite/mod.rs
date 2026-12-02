@@ -35,6 +35,9 @@ pub struct ScardReaderState {
     pub dw_current_state: u32,
     pub dw_event_state: u32,
     pub cb_atr: u32,
+    #[cfg(target_os = "macos")]
+    pub rgb_atr: [u8; 33],
+    #[cfg(not(target_os = "macos"))]
     pub rgb_atr: [u8; 36],
 }
 
@@ -276,6 +279,19 @@ fn load_pcsc_lite_symbols(
 #[cfg(test)]
 mod tests {
     use super::win_scard_ctl_code_to_pcsc_lite;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reader_state_array_stride_matches_pcsc_framework() {
+        // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
+        let expected = 8 /* szReader */
+            + 8 /* pvUserData */
+            + 4 /* dwCurrentState */
+            + 4 /* dwEventState */
+            + 4 /* cbAtr */
+            + 33 /* rgbAtr */;
+        assert_eq!(size_of::<super::ScardReaderState>(), expected);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
