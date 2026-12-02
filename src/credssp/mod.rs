@@ -21,6 +21,7 @@ use crate::generator::{
     YieldPointLocal,
 };
 use crate::kerberos::{self, Kerberos};
+use crate::network_client::NetworkClient;
 use crate::ntlm::{self, Ntlm, NtlmConfig, SIGNATURE_SIZE};
 use crate::pku2u::{self, Pku2u, Pku2uConfig};
 use crate::security_buffer::BufferSummaryExt as _;
@@ -997,10 +998,21 @@ impl<'a> SspiContext {
         &mut self,
         builder: &mut FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<InitializeSecurityContextResult> {
+        self.initialize_security_context_with_client(
+            builder,
+            &crate::network_client::reqwest_network_client::ReqwestNetworkClient,
+        )
+    }
+
+    pub fn initialize_security_context_with_client(
+        &mut self,
+        builder: &mut FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
+        network_client: &dyn NetworkClient,
+    ) -> crate::Result<InitializeSecurityContextResult> {
         Generator::new(move |mut yield_point| async move {
             self.initialize_security_context_impl(&mut yield_point, builder).await
         })
-        .resolve_with_default_network_client()
+        .resolve_with_client(network_client)
     }
 
     #[cfg(feature = "network_client")]
@@ -1008,16 +1020,38 @@ impl<'a> SspiContext {
         &mut self,
         builder: FilledAcceptSecurityContext<'_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<AcceptSecurityContextResult> {
+        self.accept_security_context_with_client(
+            builder,
+            &crate::network_client::reqwest_network_client::ReqwestNetworkClient,
+        )
+    }
+
+    pub fn accept_security_context_with_client(
+        &mut self,
+        builder: FilledAcceptSecurityContext<'_, <Self as SspiImpl>::CredentialsHandle>,
+        network_client: &dyn NetworkClient,
+    ) -> crate::Result<AcceptSecurityContextResult> {
         Generator::new(move |mut yield_point| async move {
             self.accept_security_context_impl(&mut yield_point, builder).await
         })
-        .resolve_with_default_network_client()
+        .resolve_with_client(network_client)
     }
 
     #[cfg(feature = "network_client")]
     pub fn change_password_sync(&mut self, builder: ChangePassword<'_>) -> crate::Result<()> {
+        self.change_password_with_client(
+            builder,
+            &crate::network_client::reqwest_network_client::ReqwestNetworkClient,
+        )
+    }
+
+    pub fn change_password_with_client(
+        &mut self,
+        builder: ChangePassword<'_>,
+        network_client: &dyn NetworkClient,
+    ) -> crate::Result<()> {
         Generator::new(move |mut yield_point| async move { self.change_password_impl(&mut yield_point, builder).await })
-            .resolve_with_default_network_client()
+            .resolve_with_client(network_client)
     }
 
     pub(crate) async fn accept_security_context_impl(

@@ -71,6 +71,7 @@ use super::sec_buffer::{
 use super::sec_pkg_info::{RawSecPkgInfoA, RawSecPkgInfoW, SecNegoInfoA, SecNegoInfoW, SecPkgInfoA, SecPkgInfoW};
 use super::sec_winnt_auth_identity::{auth_data_to_identity_buffers, enforce_kdc_ca_cert_from_env};
 use super::utils::{hostname, log_sec_handle};
+use crate::network_client::HostNetworkClient;
 use crate::utils::into_raw_ptr;
 
 // Sets the name of a credential
@@ -165,7 +166,12 @@ impl SspiImpl for SspiHandle {
         'b: 'g,
     {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.initialize_security_context_sync(builder).into())
+        // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
+        Ok(context
+            .initialize_security_context_with_client(builder, &HostNetworkClient)
+            .into())
     }
 
     fn accept_security_context_impl(
@@ -173,7 +179,12 @@ impl SspiImpl for SspiHandle {
         builder: sspi::builders::FilledAcceptSecurityContext<'_, Self::CredentialsHandle>,
     ) -> Result<sspi::generator::GeneratorAcceptSecurityContext<'_>> {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.accept_security_context_sync(builder).into())
+        // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
+        Ok(context
+            .accept_security_context_with_client(builder, &HostNetworkClient)
+            .into())
     }
 }
 
@@ -235,7 +246,12 @@ impl Sspi for SspiHandle {
         change_password: sspi::builders::ChangePassword<'a>,
     ) -> Result<sspi::generator::GeneratorChangePassword<'a>> {
         let mut context = self.sspi_context.lock()?;
-        Ok(context.change_password_sync(change_password).into())
+        // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a Kerberos exchange against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
+        Ok(context
+            .change_password_with_client(change_password, &HostNetworkClient)
+            .into())
     }
 
     fn make_signature(
@@ -1793,7 +1809,10 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
             }
         };
 
-        let result_status = try_execute!(sspi_context.change_password(change_password)).resolve_with_default_network_client();
+        // UNTESTED: this must resolve requests through `HostNetworkClient`, or the host HTTP callback is silently bypassed.
+        // Only `HostNetworkClient` itself is tested.
+        // After changing this, run a password change against an HTTPS KDC proxy with a callback registered and check that the callback is invoked.
+        let result_status = sspi_context.change_password_with_client(change_password, &HostNetworkClient);
 
         // SAFETY:
         // - `p_output.p_buffers` is a valid pointer to an array of security buffers.

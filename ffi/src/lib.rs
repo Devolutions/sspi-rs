@@ -14,6 +14,7 @@ extern crate tracing;
 #[deny(unsafe_op_in_unsafe_fn)]
 pub mod dpapi;
 pub mod logging;
+pub mod network_client;
 pub mod sspi;
 mod utils;
 #[cfg(feature = "scard")]

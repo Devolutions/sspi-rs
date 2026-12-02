@@ -132,6 +132,7 @@ fn main() {
     if !is_running_tests {
         let mut csbindgen_builder = csbindgen::Builder::default()
             .input_extern_file("src/logging.rs")
+            .input_extern_file("src/network_client.rs")
             .input_extern_file("src/sspi/common/mod.rs")
             .input_extern_file("src/sspi/sec_handle/mod.rs")
             .input_extern_file("src/sspi/sec_pkg_info/mod.rs")
