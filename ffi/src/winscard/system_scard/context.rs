@@ -552,14 +552,21 @@ impl WinScardContext for SystemScardContext {
             .collect::<Result<Vec<CString>, NulError>>()?;
 
         for (reader_state, c_reader) in reader_states.iter_mut().zip(c_readers.iter()) {
-            states.push(ScardReaderState {
+            let mut state = ScardReaderState {
                 sz_reader: c_reader.as_ptr().cast(),
                 pv_user_data: ptr::with_exposed_provenance_mut(reader_state.user_data),
                 dw_current_state: reader_state.current_state.bits(),
                 dw_event_state: reader_state.event_state.bits(),
                 cb_atr: reader_state.atr_len.try_into()?,
-                rgb_atr: reader_state.atr,
-            });
+                #[cfg(target_os = "macos")]
+                rgb_atr: [0; 33],
+                #[cfg(not(target_os = "macos"))]
+                rgb_atr: [0; 36],
+            };
+            for (dst, src) in state.rgb_atr.iter_mut().zip(reader_state.atr) {
+                *dst = src;
+            }
+            states.push(state);
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -607,7 +614,10 @@ impl WinScardContext for SystemScardContext {
             reader_state.event_state = CurrentState::from_bits(state.dw_event_state)
                 .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
             reader_state.atr_len = state.cb_atr.try_into()?;
-            reader_state.atr = state.rgb_atr;
+            reader_state.atr.fill(0);
+            for (dst, src) in reader_state.atr.iter_mut().zip(state.rgb_atr) {
+                *dst = src;
+            }
         }
 
         Ok(())
@@ -759,5 +769,98 @@ impl WinScardContext for SystemScardContext {
 
             Ok(Cow::Owned(name))
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::ffi::{CStr, c_char, c_void};
+
+    use winscard::winscard::{CurrentState, ReaderState, WinScardContext};
+
+    use super::SystemScardContext;
+    use crate::winscard::pcsc_lite::{ScardReaderState, initialize_pcsc_lite_api};
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct NativeReaderState {
+        reader: *const c_char,
+        user_data: *mut c_void,
+        current_state: u32,
+        event_state: u32,
+        atr_len: u32,
+        atr: [u8; 33],
+    }
+
+    unsafe extern "system" fn release_context(_: i32) -> u32 {
+        0
+    }
+
+    unsafe extern "system" fn get_status_change(_: i32, _: u32, states: *mut ScardReaderState, count: u32) -> u32 {
+        if count != 2 || size_of::<ScardReaderState>() != size_of::<NativeReaderState>() {
+            return 0x8010_0004;
+        }
+
+        let states = states.cast::<NativeReaderState>();
+        let second_ptr = states.wrapping_add(1);
+        // SAFETY: The caller provides two states with the layout checked above.
+        let mut first = unsafe { states.read_unaligned() };
+        // SAFETY: The caller provides two states with the layout checked above.
+        let mut second = unsafe { second_ptr.read_unaligned() };
+        // SAFETY: The reader name originates from a live CString in get_status_change.
+        let first_name = unsafe { CStr::from_ptr(first.reader) };
+        // SAFETY: The reader name originates from a live CString in get_status_change.
+        let second_name = unsafe { CStr::from_ptr(second.reader) };
+        if first_name != c"SafeNet Token JC" || second_name != c"\\\\?PnP?\\Notification" || first.atr != [0x11; 33] {
+            return 0x8010_0004;
+        }
+
+        first.event_state = 0x22;
+        first.atr_len = 33;
+        first.atr = [0x42; 33];
+        second.event_state = 0x02;
+        second.atr_len = 0;
+        second.atr = [0; 33];
+        // SAFETY: The caller provides two writable states with the layout checked above.
+        unsafe { states.write_unaligned(first) };
+        // SAFETY: The caller provides two writable states with the layout checked above.
+        unsafe { second_ptr.write_unaligned(second) };
+        0
+    }
+
+    #[test]
+    fn two_reader_status_changes_preserve_native_atrs() {
+        // oracle: regression case 00127964
+        // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
+        let mut api = initialize_pcsc_lite_api().expect("PCSC framework loads");
+        api.SCardGetStatusChange = get_status_change;
+        api.SCardReleaseContext = release_context;
+        let mut context = SystemScardContext { h_context: 1, api };
+        let mut states = [
+            ReaderState {
+                reader_name: "SafeNet Token JC".into(),
+                user_data: 0,
+                current_state: CurrentState::SCARD_STATE_PRESENT | CurrentState::SCARD_STATE_INUSE,
+                event_state: CurrentState::SCARD_STATE_UNAWARE,
+                atr_len: 33,
+                atr: [0x11; 36],
+            },
+            ReaderState {
+                reader_name: "\\\\?PnP?\\Notification".into(),
+                user_data: 0,
+                current_state: CurrentState::SCARD_STATE_UNAWARE,
+                event_state: CurrentState::SCARD_STATE_UNAWARE,
+                atr_len: 0,
+                atr: [0; 36],
+            },
+        ];
+
+        context.get_status_change(u32::MAX, &mut states).unwrap();
+        assert_eq!(states[0].event_state.bits(), 0x22);
+        assert_eq!(states[0].atr_len, 33);
+        assert_eq!(&states[0].atr[..33], &[0x42; 33]);
+        assert_eq!(&states[0].atr[33..], &[0; 3]);
+        assert_eq!(states[1].event_state.bits(), 0x02);
+        assert_eq!(states[1].atr_len, 0);
     }
 }
