@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ffi::CString;
 use std::fmt;
-use std::ptr::{self, null, null_mut};
+use std::ptr::{null, null_mut};
 #[cfg(target_os = "windows")]
 use std::slice::from_raw_parts;
 
@@ -371,7 +371,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         &mut c_card_id,
                         freshness_counter,
-                        c_cache_key.into_raw().cast(),
+                        c_cache_key.as_ptr().cast_mut().cast(),
                         ptr::from_mut(&mut data).cast(),
                         &mut data_len,
                     )
@@ -443,7 +443,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         &mut c_card_id,
                         freshness_counter,
-                        c_cache_key.into_raw().cast(),
+                        c_cache_key.as_ptr().cast_mut().cast(),
                         value.as_ptr(),
                         value.len().try_into()?,
                     )
@@ -540,6 +540,7 @@ impl WinScardContext for SystemScardContext {
 
         #[cfg(target_os = "windows")]
         use ffi_types::winscard::ScardReaderStateA as ScardReaderState;
+        #[cfg(target_os = "windows")]
         use winscard::winscard::CurrentState;
 
         #[cfg(not(target_os = "windows"))]
@@ -552,9 +553,12 @@ impl WinScardContext for SystemScardContext {
             .collect::<Result<Vec<CString>, NulError>>()?;
 
         for (reader_state, c_reader) in reader_states.iter_mut().zip(c_readers.iter()) {
+            #[cfg(not(target_os = "windows"))]
+            states.push(ScardReaderState::new(c_reader.as_ptr().cast(), reader_state));
+            #[cfg(target_os = "windows")]
             states.push(ScardReaderState {
                 sz_reader: c_reader.as_ptr().cast(),
-                pv_user_data: ptr::with_exposed_provenance_mut(reader_state.user_data),
+                pv_user_data: std::ptr::with_exposed_provenance_mut(reader_state.user_data),
                 dw_current_state: reader_state.current_state.bits(),
                 dw_event_state: reader_state.event_state.bits(),
                 cb_atr: reader_state.atr_len.try_into()?,
@@ -568,7 +572,7 @@ impl WinScardContext for SystemScardContext {
                 // SAFETY:
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
                 // - `states.as_mut_ptr()` is a properly-aligned, both readable and writable pointer
-                //   to a locally allocated `Vec` that contains `ScardReaderStateA` structures.
+                //   to a locally allocated `Vec` that contains pcsc-lite `SCARD_READERSTATE` structures.
                 // - `states.len()` is a valid length of a `states` array.
                 unsafe {
                     (self.api.SCardGetStatusChange)(
@@ -604,10 +608,16 @@ impl WinScardContext for SystemScardContext {
 
         // We do not need to change all fields. Only event state and atr values can be changed.
         for (state, reader_state) in states.iter().zip(reader_states.iter_mut()) {
-            reader_state.event_state = CurrentState::from_bits(state.dw_event_state)
-                .ok_or_else(|| Error::new(ErrorKind::InternalError, "invalid dwEventState"))?;
-            reader_state.atr_len = state.cb_atr.try_into()?;
-            reader_state.atr = state.rgb_atr;
+            #[cfg(not(target_os = "windows"))]
+            state.update(reader_state)?;
+            #[cfg(target_os = "windows")]
+            {
+                // The upper 16 bits hold the number of card insertion and removal events, which `CurrentState` does not
+                // declare, so unknown bits are kept for the caller instead of being rejected.
+                reader_state.event_state = CurrentState::from_bits_retain(state.dw_event_state);
+                reader_state.atr_len = state.cb_atr.try_into()?;
+                reader_state.atr = state.rgb_atr;
+            }
         }
 
         Ok(())
@@ -740,22 +750,26 @@ impl WinScardContext for SystemScardContext {
                 return Err(Error::new(ErrorKind::InternalError, "u32 to usize conversion error"));
             };
 
-            let name = if let Ok(name) = String::from_utf8(
-                // SAFETY: `data` pointer is a local pointer that was initialized by `SCardGetCardTypeProviderNameA` function.
-                unsafe { from_raw_parts(data, data_len) }.to_vec(),
-            ) {
-                name
-            } else {
-                try_execute!(
-                    // SAFETY:
-                    // - `h_context` is set by a previous call to `SCardEstablishContext`.
-                    // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
-                    unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
-                    "SCardFreeMemory failed"
-                )?;
+            // SAFETY: `data` pointer is a local pointer that was initialized by `SCardGetCardTypeProviderNameA` function.
+            let mut name = unsafe { from_raw_parts(data, data_len) }.to_vec();
 
-                return Err(Error::new(ErrorKind::InternalError, "u32 to usize conversion error"));
-            };
+            // UNTESTED: `data` must be freed on every path after a successful call, including success.
+            // Otherwise, every provider name query leaks the buffer allocated by `SCARD_AUTOALLOCATE`.
+            try_execute!(
+                // SAFETY:
+                // - `h_context` is set by a previous call to `SCardEstablishContext`.
+                // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
+                unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
+                "SCardFreeMemory failed"
+            )?;
+
+            // The returned length includes the null terminator.
+            if let Some(nul_position) = name.iter().position(|byte| *byte == 0) {
+                name.truncate(nul_position);
+            }
+
+            let name = String::from_utf8(name)
+                .map_err(|_| Error::new(ErrorKind::InternalError, "card type provider name is not valid UTF-8"))?;
 
             Ok(Cow::Owned(name))
         }
