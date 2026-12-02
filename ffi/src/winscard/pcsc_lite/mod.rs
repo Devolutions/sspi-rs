@@ -4,11 +4,12 @@ pub mod functions;
 
 #[cfg(not(target_os = "macos"))]
 use core::ffi::{c_long, c_ulong};
+use core::ptr::NonNull;
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use ffi_types::{LpCStr, LpVoid};
-use libc::{RTLD_LAZY, RTLD_LOCAL, dlopen, dlsym};
+use libc::{RTLD_LAZY, RTLD_LOCAL, c_void, dlclose, dlopen, dlsym};
 use winscard::{Error, ErrorKind, WinScardResult};
 
 use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
@@ -162,141 +163,141 @@ cfg_select! {
 
 pub fn initialize_pcsc_lite_api() -> WinScardResult<PcscLiteApiFunctionTable> {
     let user_selected_lib = env::var(PCSC_LITE_LIB_PATH_ENV).ok();
-    let candidates: &[&str] = if let Some(lib_path) = user_selected_lib.as_deref() {
+    load_pcsc_lite_api(user_selected_lib.as_deref())
+}
+
+fn load_pcsc_lite_api(user_selected_lib: Option<&str>) -> WinScardResult<PcscLiteApiFunctionTable> {
+    let candidates: &[&str] = if let Some(lib_path) = user_selected_lib {
         &[lib_path]
     } else {
         &STD_LIB_CANDIDATES
     };
 
-    let mut handle = core::ptr::null_mut();
-    let mut pcsc_lite_path = "";
     for &candidate in candidates {
         let c_path = CString::new(candidate)?;
         // SAFETY: FFI call with no outstanding preconditions.
-        handle = unsafe { dlopen(c_path.as_ptr(), RTLD_LOCAL | RTLD_LAZY) };
-        if !handle.is_null() {
-            pcsc_lite_path = candidate;
-            break;
-        }
-        debug!(pcsc_lite_path = candidate, "Failed to load pcsc-lite library candidate");
-    }
-    if handle.is_null() {
-        return Err(Error::new(
-            ErrorKind::InternalError,
-            format!("cannot load pcsc-lite library, tried: {}", candidates.join(", ")),
-        ));
-    }
-    debug!(pcsc_lite_path, "Loaded pcsc-lite library");
+        let Some(handle) = NonNull::new(unsafe { dlopen(c_path.as_ptr(), RTLD_LOCAL | RTLD_LAZY) }) else {
+            debug!(pcsc_lite_path = candidate, "Failed to load pcsc-lite library candidate");
+            continue;
+        };
+        debug!(pcsc_lite_path = candidate, "Loaded pcsc-lite library");
 
-    macro_rules! load_sym {
-        ($sym_name:literal) => {{
-            let sym_name = CString::new($sym_name).expect("CString creation should not fail");
-
-            // SAFETY:
-            // - We've checked the `handle` above.
-            // - `sym_name` is correct and hardcoded in the code.
-            let sym_ptr = unsafe { dlsym(handle, sym_name.as_ptr()) };
-            debug!(?sym_ptr, $sym_name);
-
-            sym_ptr
-        }};
-    }
-
-    macro_rules! transmute_fn {
-        ($fn_ptr:expr) => {{
-            // SAFETY:
-            // - `*mut c_void` and target transmute type are both C pointers. They have the same layout.
-            //   Thus, we can safely transmute the C pointer to the C function pointer.
-            // - The target transmute type is our defined PCSC-lite C function which is correct.
-            //   We are responsible for the function signature correctness.
-            unsafe {
-                // Not great to silent, but mostly fine in this context.
-                #[expect(clippy::missing_transmute_annotations)]
-                std::mem::transmute::<*mut libc::c_void, _>($fn_ptr)
+        let api = load_pcsc_lite_symbols(handle, candidate, user_selected_lib.is_some());
+        // Keep the library loaded if the table will retain pointers into it.
+        if api.is_err() {
+            // SAFETY: The handle came from dlopen and no pointers into the library escaped.
+            if unsafe { dlclose(handle.as_ptr()) } != 0 {
+                warn!(pcsc_lite_path = candidate, "Failed to close pcsc-lite library");
             }
-        }};
+        }
+        return api;
     }
+
+    Err(Error::new(
+        ErrorKind::InternalError,
+        format!("cannot load pcsc-lite library, tried: {}", candidates.join(", ")),
+    ))
+}
+
+fn load_pcsc_lite_symbols(
+    handle: NonNull<c_void>,
+    pcsc_lite_path: &str,
+    user_selected_lib: bool,
+) -> WinScardResult<PcscLiteApiFunctionTable> {
+    let lookup_symbol = |symbol: &CStr| {
+        // SAFETY: The caller holds the open library handle and the symbol is a NUL-terminated string.
+        let pointer = unsafe { dlsym(handle.as_ptr(), symbol.as_ptr()) };
+        trace!(?symbol, ?pointer, "Looked up pcsc-lite symbol");
+        NonNull::new(pointer)
+    };
+    let require_symbol = |symbol: &CStr, fallback: Option<&CStr>| {
+        lookup_symbol(symbol)
+            .or_else(|| fallback.and_then(lookup_symbol))
+            .ok_or_else(|| {
+                let symbol = symbol.to_string_lossy();
+                Error::new(
+                    ErrorKind::InternalError,
+                    format!("pcsc-lite library does not export {symbol}: {pcsc_lite_path}"),
+                )
+            })
+    };
 
     macro_rules! load_fn {
-        ($func_name:literal) => {{
-            let fn_ptr = load_sym!($func_name);
-            transmute_fn!(fn_ptr)
+        ($symbol:expr, $fallback:expr) => {{
+            let pointer = require_symbol($symbol, $fallback)?;
+            #[expect(
+                clippy::missing_transmute_annotations,
+                reason = "the table field supplies the function type"
+            )]
+            // SAFETY: The lookup returned a non-null pointer, and the PC/SC signature matches the field type.
+            unsafe {
+                std::mem::transmute::<*mut c_void, _>(pointer.as_ptr())
+            }
         }};
+        ($symbol:literal) => {
+            load_fn!($symbol, None)
+        };
     }
 
-    macro_rules! load_io_request {
-        ($req_name:literal) => {{
-            let req_name = CString::new($req_name).expect("CString creation should not fail");
-
-            // SAFETY:
-            // - We've checked the `handle` above.
-            // - `req_name` is correct and hardcoded in the code.
-            let io_request_ptr = unsafe { dlsym(handle, req_name.as_ptr()) };
-            debug!(?io_request_ptr, $req_name);
-
-            // SAFETY:
-            // - `*mut c_void` and `*const ScardIoRequest` are both C pointers. They have the same layout.
-            //   Thus, we can safely transmute one C pointer to another C pointer.
-            // - The `*const ScardIoRequest` type is our defined PCSC-lite C structure and it is correct.
-            //   We are responsible for the structure correctness.
-            unsafe { std::mem::transmute::<*mut libc::c_void, *const ScardIoRequest>(io_request_ptr) }
-        }};
-    }
-
-    // `PCSC.framework` exports both the legacy pcsc-lite 1.1.2 `SCardControl` (5 parameters) and
-    // `SCardControl132` (7 parameters); its header redirects the former to the latter. A real pcsc-lite
-    // build exports only `SCardControl`, with 7 parameters. Since both libraries can be loaded here, and
-    // the two `SCardControl` variants are indistinguishable by symbol name, only accept the legacy name
-    // from a library the user pointed us at explicitly.
-    #[cfg(target_os = "macos")]
-    let scard_control = {
-        let mut fn_ptr = load_sym!("SCardControl132");
-
-        if fn_ptr.is_null() && user_selected_lib.is_some() {
-            fn_ptr = load_sym!("SCardControl");
-        }
-
-        if fn_ptr.is_null() {
-            return Err(Error::new(
-                ErrorKind::InternalError,
-                format!("pcsc-lite library does not export SCardControl132: {}", pcsc_lite_path),
-            ));
-        }
-
-        transmute_fn!(fn_ptr)
+    // macOS PCSC.framework exports a five-argument SCardControl and a seven-argument SCardControl132.
+    // UNTESTED: Fall back to the seven-argument pcsc-lite SCardControl only for an explicit library on macOS.
+    // If this changes, check both library variants to avoid calling the five-argument function with the wrong ABI.
+    let (control_symbol, control_fallback) = if cfg!(target_os = "macos") {
+        (c"SCardControl132", user_selected_lib.then_some(c"SCardControl"))
+    } else {
+        (c"SCardControl", None)
     };
-    #[cfg(not(target_os = "macos"))]
-    let scard_control = load_fn!("SCardControl");
 
     Ok(PcscLiteApiFunctionTable {
-        SCardEstablishContext: load_fn!("SCardEstablishContext"),
-        SCardReleaseContext: load_fn!("SCardReleaseContext"),
-        SCardConnect: load_fn!("SCardConnect"),
-        SCardReconnect: load_fn!("SCardReconnect"),
-        SCardDisconnect: load_fn!("SCardDisconnect"),
-        SCardBeginTransaction: load_fn!("SCardBeginTransaction"),
-        SCardEndTransaction: load_fn!("SCardEndTransaction"),
-        SCardStatus: load_fn!("SCardStatus"),
-        SCardGetStatusChange: load_fn!("SCardGetStatusChange"),
-        SCardControl: scard_control,
-        SCardGetAttrib: load_fn!("SCardGetAttrib"),
-        SCardSetAttrib: load_fn!("SCardSetAttrib"),
-        SCardTransmit: load_fn!("SCardTransmit"),
-        SCardListReaders: load_fn!("SCardListReaders"),
-        SCardFreeMemory: load_fn!("SCardFreeMemory"),
-        SCardListReaderGroups: load_fn!("SCardListReaderGroups"),
-        SCardCancel: load_fn!("SCardCancel"),
-        SCardIsValidContext: load_fn!("SCardIsValidContext"),
+        SCardEstablishContext: load_fn!(c"SCardEstablishContext"),
+        SCardReleaseContext: load_fn!(c"SCardReleaseContext"),
+        SCardConnect: load_fn!(c"SCardConnect"),
+        SCardReconnect: load_fn!(c"SCardReconnect"),
+        SCardDisconnect: load_fn!(c"SCardDisconnect"),
+        SCardBeginTransaction: load_fn!(c"SCardBeginTransaction"),
+        SCardEndTransaction: load_fn!(c"SCardEndTransaction"),
+        SCardStatus: load_fn!(c"SCardStatus"),
+        SCardGetStatusChange: load_fn!(c"SCardGetStatusChange"),
+        SCardControl: load_fn!(control_symbol, control_fallback),
+        SCardGetAttrib: load_fn!(c"SCardGetAttrib"),
+        SCardSetAttrib: load_fn!(c"SCardSetAttrib"),
+        SCardTransmit: load_fn!(c"SCardTransmit"),
+        SCardListReaders: load_fn!(c"SCardListReaders"),
+        SCardListReaderGroups: load_fn!(c"SCardListReaderGroups"),
+        SCardCancel: load_fn!(c"SCardCancel"),
+        SCardIsValidContext: load_fn!(c"SCardIsValidContext"),
 
-        g_rgSCardT0Pci: load_io_request!("g_rgSCardT0Pci"),
-        g_rgSCardT1Pci: load_io_request!("g_rgSCardT1Pci"),
-        g_rgSCardRawPci: load_io_request!("g_rgSCardRawPci"),
+        g_rgSCardT0Pci: require_symbol(c"g_rgSCardT0Pci", None)?.as_ptr().cast(),
+        g_rgSCardT1Pci: require_symbol(c"g_rgSCardT1Pci", None)?.as_ptr().cast(),
+        g_rgSCardRawPci: require_symbol(c"g_rgSCardRawPci", None)?.as_ptr().cast(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::win_scard_ctl_code_to_pcsc_lite;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_pcsc_loads_without_scard_free_memory() {
+        // oracle: reference macOS PCSC.framework exports
+        if let Err(error) = super::load_pcsc_lite_api(None) {
+            panic!("failed to load the system PC/SC framework: {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_library_missing_required_symbol_returns_error() {
+        let path = "/usr/lib/libSystem.B.dylib";
+        // oracle: reference macOS libSystem exports and the explicit PC/SC library override
+        let Err(error) = super::load_pcsc_lite_api(Some(path)) else {
+            panic!("expected an error for a library without PC/SC exports");
+        };
+        assert_eq!(error.error_kind, winscard::ErrorKind::InternalError);
+        assert!(error.description.contains("SCardEstablishContext"), "{error}");
+        assert!(error.description.contains(path), "{error}");
+    }
 
     #[test]
     fn get_feature_request_control_code_is_translated() {

@@ -144,11 +144,6 @@ pub type SCardListReadersFn = unsafe extern "system" fn(
     pcch_readers: LpDword,
 ) -> ScardStatus;
 
-/// Releases memory that has been returned from the resource manager using the `SCARD_AUTOALLOCATE` length designator.
-///
-/// [SCardFreeMemory](https://pcsclite.apdu.fr/api/group__API.html#ga0522241e3180cb05dfd166e28930e961)
-pub type SCardFreeMemoryFn = unsafe extern "system" fn(h_context: ScardContext, pv_mem: LpCVoid) -> ScardStatus;
-
 /// Returns a list of currently available reader groups on the system.
 ///
 /// [SCardListReaderGroups](https://pcsclite.apdu.fr/api/group__API.html#ga9d970d086d5218e080d0079d63f9d496)
@@ -168,7 +163,7 @@ pub type SCardCancelFn = unsafe extern "system" fn(h_context: ScardContext) -> S
 /// has been returned by `SCardEstablishContext()`, it may become invalid if the resource manager service has been shut down.
 pub type SCardIsValidContextFn = unsafe extern "system" fn(h_context: ScardContext) -> ScardStatus;
 
-/// This structure contains all pcsc-lite API functions.
+/// The PC/SC symbols used by the Unix system smart card backend.
 #[repr(C)]
 #[allow(non_snake_case)]
 pub struct PcscLiteApiFunctionTable {
@@ -186,7 +181,6 @@ pub struct PcscLiteApiFunctionTable {
     pub SCardSetAttrib: SCardSetAttribFn,
     pub SCardTransmit: SCardTransmitFn,
     pub SCardListReaders: SCardListReadersFn,
-    pub SCardFreeMemory: SCardFreeMemoryFn,
     pub SCardListReaderGroups: SCardListReaderGroupsFn,
     pub SCardCancel: SCardCancelFn,
     pub SCardIsValidContext: SCardIsValidContextFn,
