@@ -218,24 +218,24 @@ pub(crate) fn map_keb_error_code_to_sspi_error(krb_error_code: u32) -> (ErrorKin
         KDC_ERR_CLIENT_NAME_MISMATCH => (ErrorKind::InvalidParameter, "client name mismatch".into()),
         KDC_ERR_KDC_NAME_MISMATCH => (ErrorKind::InvalidParameter, "KDC name mismatch".into()),
         // [RFC 4556, Section 3.1](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.1):
-        // the PKINIT errors that `picky-krb` does not define.
-        PKINIT_ERR_INCONSISTENT_KEY_PURPOSE => (
+        // the PKINIT errors of the KDC.
+        KDC_ERR_INCONSISTENT_KEY_PURPOSE => (
             ErrorKind::InvalidParameter,
             "the certificate does not have the PKINIT key purpose".into(),
         ),
-        PKINIT_ERR_DIGEST_IN_CERT_NOT_ACCEPTED => (
+        KDC_ERR_DIGEST_IN_CERT_NOT_ACCEPTED => (
             ErrorKind::KdcInvalidRequest,
             "the digest algorithm of the certificate is not accepted".into(),
         ),
-        PKINIT_ERR_PA_CHECKSUM_MUST_BE_INCLUDED => (
+        KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED => (
             ErrorKind::KdcInvalidRequest,
             "the paChecksum must be included in the PKAuthenticator".into(),
         ),
-        PKINIT_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED => (
+        KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED => (
             ErrorKind::KdcInvalidRequest,
             "the digest algorithm of the signed data is not accepted".into(),
         ),
-        PKINIT_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED => (
+        KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED => (
             ErrorKind::KdcInvalidRequest,
             "public key encryption is not supported".into(),
         ),

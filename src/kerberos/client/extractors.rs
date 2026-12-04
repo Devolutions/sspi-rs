@@ -177,7 +177,7 @@ pub(crate) fn default_salt(realm: &str, name: &PrincipalName) -> String {
         .0
         .0
         .iter()
-        .fold(realm.to_owned(), |salt, component| salt + &component.0.as_utf8())
+        .fold(realm.to_owned(), |salt, component| salt + component.0.as_utf8())
 }
 
 /// Derives the long-term key from the password with the negotiated encryption type.

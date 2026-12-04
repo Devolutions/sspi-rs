@@ -480,6 +480,7 @@ fn check_dh_key_expiration(dh_key_info: &KdcDhKeyInfo, now: Option<OffsetDateTim
 ///
 /// [RFC 4556, Section 3.2.3](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3):
 /// the nonce is 0 for a reused key, and the key MUST NOT be used past `dhKeyExpiration`.
+#[cfg(feature = "scard")]
 pub(crate) fn check_reused_kdc_dh_key(
     nonce_is_zero: bool,
     expiration: OffsetDateTime,
@@ -1072,8 +1073,8 @@ mod kdc_dh_key_info_nonce_tests {
     }
 }
 
-// RFC 4556 §3.2.3: the checks of a reused KDC DH key, which need no PKINIT feature.
-#[cfg(test)]
+// RFC 4556 §3.2.3: the checks of a reused KDC DH key.
+#[cfg(all(test, feature = "scard"))]
 mod reused_key_tests {
     use rstest::rstest;
     use time::OffsetDateTime;
