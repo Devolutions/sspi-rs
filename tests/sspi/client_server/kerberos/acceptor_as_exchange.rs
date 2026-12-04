@@ -59,10 +59,10 @@ fn acceptor_acquires_tgt(configure_kdc: impl FnOnce(KdcMock) -> KdcMock) -> Seen
     };
 
     let credentials = CredentialsBuffers::try_from(credentials).unwrap();
-    let config = KerberosConfig {
-        kdc_resolution: KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
-        client_computer_name: CLIENT_COMPUTER_NAME.into(),
-    };
+    let config = KerberosConfig::new(
+        KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+        CLIENT_COMPUTER_NAME.into(),
+    );
     let mut client = SspiContext::Kerberos(Kerberos::new_client_from_config(config.clone()).unwrap());
     let mut server = SspiContext::Kerberos(
         Kerberos::new_server_from_config(
