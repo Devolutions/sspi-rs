@@ -2152,9 +2152,9 @@ dependencies = [
 
 [[package]]
 name = "picky-krb"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9306c2a07e8bfd1faa0985b76bc7b86ab98f2b9a1433fdfa4c9a116b6e4c8a3d"
+checksum = "32b300156670040903d54971d95cc644e6f6a6c588406d8e15304a53e79d0f7e"
 dependencies = [
  "aes",
  "block-padding",
@@ -3160,6 +3160,7 @@ dependencies = [
  "rand_core 0.10.1",
  "reqwest",
  "rsa",
+ "rstest",
  "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier",
