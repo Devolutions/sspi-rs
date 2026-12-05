@@ -114,6 +114,7 @@ See [`sspi::rcg`] for the specific results and limitations.
 * [NetExec](https://github.com/Pennyw0rth/NetExec)
 * [LDAP client library](https://github.com/kanidm/ldap3/blob/master/proto/examples/sasltest/main.rs)
 * [Remote Desktop Manager](https://devolutions.net/remote-desktop-manager/)
+* [Termalin](https://termal.in/rdp-client/)
 
 (Feel free to open a PR if you know about other projects!)
 
