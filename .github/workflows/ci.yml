@@ -148,7 +148,7 @@ jobs:
           rustup override set nightly-2026-02-11
 
       - name: Test
-        run: cargo miri test --manifest-path ffi/Cargo.toml --no-default-features --features ring
+        run: cargo miri test --manifest-path ffi/Cargo.toml --no-default-features
 
   wasm:
     name: WASM target

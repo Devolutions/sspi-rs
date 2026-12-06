@@ -17,7 +17,6 @@ default = ["aws-lc-rs", "scard", "dpapi"]
 tsssp = ["sspi/tsssp", "dpapi/tsssp"]
 scard = ["sspi/scard", "dep:winscard", "dep:bitflags", "dep:picky-asn1-x509", "dep:picky-asn1", "dep:picky", "dep:base64", "dep:cryptoki", "ffi-types/winscard"]
 aws-lc-rs = ["sspi/aws-lc-rs"]
-ring = ["sspi/ring"]
 dpapi = ["dep:dpapi", "dep:dpapi-transport", "dep:dpapi-native-transport", "dep:tokio", "dep:url"]
 
 [dependencies]

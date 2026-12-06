@@ -103,7 +103,7 @@ jobs:
           Install-Module VsDevShell -Force
 
       - name: Install dependencies
-        if: matrix.os == 'ios' || matrix.os == 'iossimulator'
+        if: matrix.os == 'ios' || matrix.os == 'iossimulator' || matrix.os == 'android'
         run: cargo install --force --locked bindgen-cli
 
       - name: Setup build environment
@@ -192,11 +192,10 @@ jobs:
             $CargoArgs += @('--features', 'tsssp')
           }
 
-          # No pregenerated Android bindings are provided for aws-lc-sys at this time.
+          # aws-lc-sys provides pregenerated bindings for aarch64 Android only, so bindgen-cli generates the others.
           # See: https://github.com/aws/aws-lc-rs/tree/main/aws-lc-sys#pregenerated-bindings-availability
-          # For simplicity, we’re using the ring crypto backend.
           if ($DotNetOs -Eq 'android') {
-            $CargoArgs += @('--no-default-features', '--features', 'scard,ring')
+            $CargoArgs += @('--no-default-features', '--features', 'scard,aws-lc-rs')
           }
 
           if ($DotNetOs -eq 'linux') {

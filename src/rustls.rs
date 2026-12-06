@@ -4,7 +4,7 @@
 #[doc(hidden)]
 #[allow(clippy::result_unit_err)]
 pub fn install_default_crypto_provider_if_necessary() -> Result<(), ()> {
-    #[cfg(feature = "__install-crypto-provider")]
+    #[cfg(feature = "aws-lc-rs")]
     {
         static INSTALL: std::sync::OnceLock<Result<(), ()>> = std::sync::OnceLock::new();
 
@@ -14,25 +14,15 @@ pub fn install_default_crypto_provider_if_necessary() -> Result<(), ()> {
                 return Ok(());
             }
 
-            #[cfg(feature = "aws-lc-rs")]
-            {
-                rustls::crypto::aws_lc_rs::default_provider()
-                    .install_default()
-                    .map_err(|_| ())
-            }
-
-            #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-            {
-                rustls::crypto::ring::default_provider()
-                    .install_default()
-                    .map_err(|_| ())
-            }
+            rustls::crypto::aws_lc_rs::default_provider()
+                .install_default()
+                .map_err(|_| ())
         });
 
         *result
     }
 
-    #[cfg(not(feature = "__install-crypto-provider"))]
+    #[cfg(not(feature = "aws-lc-rs"))]
     {
         Ok(())
     }
