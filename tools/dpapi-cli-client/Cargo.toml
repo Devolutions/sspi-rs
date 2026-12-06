@@ -8,7 +8,7 @@ publish = false
 xflags = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread"] }
 url = "2.5"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 sspi = { path = "../..", features = ["network_client"] }
 uuid = { version = "1.23", features = ["std"] }

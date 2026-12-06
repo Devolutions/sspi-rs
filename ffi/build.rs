@@ -126,7 +126,7 @@ fn main() {
         }
 
         fs::write(&merged_def_file, merged_content).expect("Failed to write merged .def file");
-        println!("cargo:rustc-link-arg=/DEF:{}", merged_def_file.display());
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", merged_def_file.display());
     }
 
     if !is_running_tests {

@@ -94,7 +94,7 @@ pub(crate) fn load_native_certs(
         Ok(builder)
     }
 
-    // We enable the rustls-tls-native-roots feature of reqwest when ring is used.
+    // reqwest verifies against the platform trust store by default when ring is used.
     #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
     {
         Ok(builder)
