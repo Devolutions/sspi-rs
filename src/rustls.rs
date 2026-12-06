@@ -69,34 +69,22 @@ pub(crate) fn load_native_certs(
 pub(crate) fn load_native_certs(
     builder: reqwest::blocking::ClientBuilder,
 ) -> crate::Result<reqwest::blocking::ClientBuilder> {
-    #[cfg(feature = "aws-lc-rs")]
-    {
-        let mut builder = builder;
+    let result = rustls_native_certs::load_native_certs();
 
-        let result = rustls_native_certs::load_native_certs();
-
-        for error in result.errors {
-            debug!(%error, "native root CA certificate loading error");
-        }
-
-        for cert in result.certs {
-            // Continue on parsing errors, as native stores often include ancient or syntactically
-            // invalid certificates, like root certificates without any X509 extensions.
-            // Inspiration: https://github.com/rustls/rustls/blob/633bf4ba9d9521a95f68766d04c22e2b01e68318/rustls/src/anchors.rs#L105-L112
-            match reqwest::Certificate::from_der(&cert) {
-                Ok(cert) => builder = builder.add_root_certificate(cert),
-                Err(error) => {
-                    debug!(%error, "failed to parse native certificate");
-                }
-            };
-        }
-
-        Ok(builder)
+    for error in result.errors {
+        debug!(%error, "native root CA certificate loading error");
     }
 
-    // reqwest verifies against the platform trust store by default when ring is used.
-    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-    {
-        Ok(builder)
-    }
+    let certs = result.certs.iter().filter_map(|cert| {
+        // Continue on parsing errors, as native stores often include ancient or syntactically
+        // invalid certificates, like root certificates without any X509 extensions.
+        // Inspiration: https://github.com/rustls/rustls/blob/633bf4ba9d9521a95f68766d04c22e2b01e68318/rustls/src/anchors.rs#L105-L112
+        reqwest::Certificate::from_der(cert)
+            .inspect_err(|error| debug!(%error, "failed to parse native certificate"))
+            .ok()
+    });
+
+    // Trusting only the native roots avoids reqwest's platform verifier,
+    // which needs JVM initialization and a packaged Kotlin helper on Android.
+    Ok(builder.tls_certs_only(certs))
 }
