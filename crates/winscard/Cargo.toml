@@ -19,16 +19,16 @@ name = "winscard"
 bitflags = "2.11"
 iso7816 = "0.1"
 iso7816-tlv = "0.4"
-picky = { version = "=7.0.0-rc.27", default-features = false, features = ["x509"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 secret = { workspace = true, features = ["picky"] }
-picky-asn1-x509 = "0.15"
+picky-asn1-x509 = "0.16"
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }
 time = { version = "0.3", default-features = false, features = [
     "formatting",
 ] }
 uuid = { version = "1.23", default-features = false }
 flate2 = { version = "1.1", default-features = false }
-rsa = { version = "=0.10.0-rc.18", default-features = false, features = ["hazmat"] }
+rsa = { version = "0.10", default-features = false, features = ["hazmat"] }
 # Emulated smart cards with EC keys: ECDSA signing and ECDH key agreement.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "pkcs8"] }
 sha1 = { version = "0.11", default-features = false }

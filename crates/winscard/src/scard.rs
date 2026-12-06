@@ -12,7 +12,7 @@ use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::pkcs8::DecodePrivateKey as _;
 use picky::key::{KeyKind, PrivateKey};
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey};
 use secret::{Secret, SecretPrivateKey};
 use sha1::Sha1;
 use uuid::Uuid;
