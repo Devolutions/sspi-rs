@@ -337,7 +337,7 @@ impl arbitrary::Arbitrary<'_> for FfcdhParameters {
         let field_order = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let generator = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = field_order.bits().max(generator.bits());
+        let bits = field_order.bit_width().max(generator.bit_width());
 
         Ok(Self {
             key_length: bits.div_ceil(8),
@@ -364,8 +364,8 @@ impl Encode for FfcdhParameters {
         dst.write_slice(Self::MAGIC);
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.field_order.bits().div_ceil(8u32)
-            || self.key_length < self.generator.bits().div_ceil(8u32)
+        if self.key_length < self.field_order.bit_width().div_ceil(8u32)
+            || self.key_length < self.generator.bit_width().div_ceil(8u32)
         {
             return Err(EncodeError::invalid_field("FfcdhParameters", "key_length", "too small"));
         }
@@ -460,7 +460,7 @@ impl arbitrary::Arbitrary<'_> for FfcdhKey {
         let generator = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let public_key = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = field_order.bits().max(generator.bits().max(public_key.bits()));
+        let bits = field_order.bit_width().max(generator.bit_width().max(public_key.bit_width()));
 
         Ok(Self {
             key_length: bits.div_ceil(8),
@@ -483,9 +483,9 @@ impl Encode for FfcdhKey {
 
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.field_order.bits().div_ceil(8)
-            || self.key_length < self.generator.bits().div_ceil(8)
-            || self.key_length < self.public_key.bits().div_ceil(8)
+        if self.key_length < self.field_order.bit_width().div_ceil(8)
+            || self.key_length < self.generator.bit_width().div_ceil(8)
+            || self.key_length < self.public_key.bit_width().div_ceil(8)
         {
             return Err(EncodeError::invalid_field("FfcdhKey", "key_length", "too small"));
         }
@@ -610,7 +610,7 @@ impl arbitrary::Arbitrary<'_> for EcdhKey {
         let x = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let y = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = x.bits().max(y.bits());
+        let bits = x.bit_width().max(y.bit_width());
 
         Ok(Self {
             curve: u.arbitrary()?,
@@ -633,7 +633,7 @@ impl Encode for EcdhKey {
 
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.x.bits().div_ceil(8) || self.key_length < self.y.bits().div_ceil(8) {
+        if self.key_length < self.x.bit_width().div_ceil(8) || self.key_length < self.y.bit_width().div_ceil(8) {
             return Err(EncodeError::invalid_field("EcdhKey", "key_length", "too small"));
         }
 
