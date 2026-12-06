@@ -460,7 +460,9 @@ impl arbitrary::Arbitrary<'_> for FfcdhKey {
         let generator = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let public_key = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = field_order.bit_width().max(generator.bit_width().max(public_key.bit_width()));
+        let bits = field_order
+            .bit_width()
+            .max(generator.bit_width().max(public_key.bit_width()));
 
         Ok(Self {
             key_length: bits.div_ceil(8),
