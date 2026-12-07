@@ -17,14 +17,9 @@ As all APIs are bundled in the same dynamic library, this crate provides feature
 - `tsssp` to enable the CredSSP security package in the SSPI API. Note that Kerberos/NTLM/Negotiate security packages are always available, even without this flag.
 - `scard` to enable WinSCard.
 - `dpapi` to enable DPAPI.
-
-Two features can be enabled to use an alternate rustls crypto provider:
-
-- `aws-lc-rs` to use [aws-lc-rs] crate (takes precedence over `ring`).
-- `ring` to use [ring] crate.
+- `aws-lc-rs` to use the [aws-lc-rs] crate as the rustls crypto provider.
 
 [aws-lc-rs]: https://github.com/aws/aws-lc-rs
-[ring]: https://docs.rs/ring/latest/ring/
 
 # Logging
 

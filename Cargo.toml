@@ -102,15 +102,12 @@ tsssp = ["dep:rustls", "__rustls-used"]
 # Turns on Kerberos smart card logon.
 scard = ["dep:winscard", "dep:cryptoki", "dep:rustls-native-certs"]
 # Use AWS LC as TLS cryptography provider.
-aws-lc-rs = ["rustls?/aws-lc-rs", "__install-crypto-provider"]
-# Use ring as TLS cryptography provider.
-ring = ["rustls?/ring", "__install-crypto-provider"]
+aws-lc-rs = ["rustls?/aws-lc-rs"]
 
 # Internal (PRIVATE!) features. Do not rely on these whatsoever. They may disappear at anytime.
 
 __test-data = ["dep:tracing-subscriber"]
 __rustls-used = ["dep:rustls"]
-__install-crypto-provider = []
 
 [dependencies]
 bitflags = "2.11"
