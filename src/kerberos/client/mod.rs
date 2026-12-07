@@ -242,7 +242,7 @@ pub async fn initialize_security_context<'a>(
                             }
                         };
 
-                        client.realm = Some(realm.clone());
+                        client.start_home_realm(realm.clone());
 
                         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
                         let as_req_requirements = if client.is_remote_guard() {

@@ -11,7 +11,7 @@ pub mod server;
 mod tests;
 pub(crate) mod utils;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use picky_asn1::restricted_string::IA5String;
@@ -199,11 +199,12 @@ impl Kerberos {
         })
     }
 
-    pub(crate) fn with_discovered_kdcs(mut self, realm: String, initial_candidates: Vec<Url>) -> Self {
-        if !initial_candidates.is_empty() {
+    pub(crate) fn with_home_kdc_candidates(mut self, realm: String, initial_candidates: Vec<Url>) -> Self {
+        let initial_candidates = (!initial_candidates.is_empty()).then_some(initial_candidates);
+        if initial_candidates.is_some() || matches!(&self.config.kdc_resolution, KdcResolution::KdcUrl(Some(_))) {
             self.home_kdc_discovery = Some(HomeKdcDiscovery {
                 realm,
-                initial_candidates: Some(initial_candidates),
+                initial_candidates,
             });
         }
         self
@@ -224,13 +225,30 @@ impl Kerberos {
         self.realm = Some(realm);
     }
 
+    fn start_home_realm(&mut self, realm: String) {
+        if self
+            .home_kdc_discovery
+            .as_ref()
+            .is_some_and(|discovery| !discovery.realm.eq_ignore_ascii_case(&realm))
+        {
+            self.home_kdc_discovery = None;
+            self.config.kdc_resolution = KdcResolution::KdcUrl(None);
+        }
+        self.realm = Some(realm);
+    }
+
     fn password_change_home_realm(&mut self, realm: &str) -> Option<&str> {
         // A configured KDC can serve the requested realm until a validated AS reply establishes the home realm.
         if self.realm.is_none()
             || (self.home_kdc_discovery.is_none()
                 && matches!(&self.config.kdc_resolution, KdcResolution::KdcUrl(Some(_))))
         {
-            self.realm = Some(realm.to_owned());
+            self.realm = Some(
+                self.home_kdc_discovery
+                    .as_ref()
+                    .map_or(realm, |discovery| discovery.realm.as_str())
+                    .to_owned(),
+            );
         }
         self.realm.as_deref().filter(|home| {
             home.eq_ignore_ascii_case(realm)
@@ -323,10 +341,10 @@ impl Kerberos {
         yield_point: &mut YieldPointLocal,
         realm: &str,
         data: &[u8],
-        detect: impl FnOnce(&str) -> Vec<Url>,
+        mut detect: impl FnMut(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
         let mut last_error = None;
-        let mut already_tried = None;
+        let mut already_tried = HashSet::new();
         // Realms are case-insensitive, so normalize the cache key to avoid duplicate entries.
         let cache_key = realm.to_ascii_uppercase();
 
@@ -337,17 +355,19 @@ impl Kerberos {
                 Err(error) => {
                     warn!(kdc = %pinned, %error, realm, "Pinned KDC failed; re-resolving candidates");
                     self.kdc_cache.remove(&cache_key);
-                    already_tried = Some(pinned);
+                    already_tried.insert(pinned);
                     last_error = Some(error);
                 }
             }
         }
 
         let home_realm = self.realm.as_deref();
+        let mut try_wire_realm = false;
         let kdc_urls = select_kdc_urls(realm, home_realm, &self.config.kdc_resolution, |realm| {
             if home_realm.is_some_and(|home| home.eq_ignore_ascii_case(realm))
                 && let Some(discovery) = &mut self.home_kdc_discovery
             {
+                try_wire_realm = discovery.realm != realm;
                 discovery
                     .initial_candidates
                     .take()
@@ -356,36 +376,29 @@ impl Kerberos {
                 detect(realm)
             }
         });
-        if kdc_urls.is_empty() {
-            return Err(last_error.unwrap_or_else(|| {
-                Error::new(
-                    ErrorKind::NoAuthenticatingAuthority,
-                    format!("no KDC server found for realm `{realm}`"),
-                )
-            }));
-        }
-
-        let candidate_count = kdc_urls.len();
-        for (index, kdc_url) in kdc_urls.into_iter().enumerate() {
-            // Don't immediately retry the pinned KDC we just failed over from.
-            if already_tried.as_ref() == Some(&kdc_url) {
-                continue;
-            }
-            match self.send_to(yield_point, realm, kdc_url.clone(), data).await {
-                Ok(response) => {
-                    self.kdc_cache.insert(cache_key, kdc_url);
-                    return Ok(response);
+        let candidate_lists = std::iter::once(kdc_urls).chain(try_wire_realm.then_some(realm).into_iter().map(detect));
+        for kdc_urls in candidate_lists {
+            let candidate_count = kdc_urls.len();
+            for (index, kdc_url) in kdc_urls.into_iter().enumerate() {
+                if !already_tried.insert(kdc_url.clone()) {
+                    continue;
                 }
-                Err(error) => {
-                    warn!(
-                        kdc = %kdc_url,
-                        %error,
-                        candidate = index + 1,
-                        candidate_count,
-                        realm,
-                        "KDC request failed; trying next candidate if available"
-                    );
-                    last_error = Some(error);
+                match self.send_to(yield_point, realm, kdc_url.clone(), data).await {
+                    Ok(response) => {
+                        self.kdc_cache.insert(cache_key, kdc_url);
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        warn!(
+                            kdc = %kdc_url,
+                            %error,
+                            candidate = index + 1,
+                            candidate_count,
+                            realm,
+                            "KDC request failed; trying next candidate if available"
+                        );
+                        last_error = Some(error);
+                    }
                 }
             }
         }
@@ -393,7 +406,7 @@ impl Kerberos {
         Err(last_error.unwrap_or_else(|| {
             Error::new(
                 ErrorKind::NoAuthenticatingAuthority,
-                format!("no KDC server reachable for realm `{realm}`"),
+                format!("no KDC server found for realm `{realm}`"),
             )
         }))
     }
@@ -1323,11 +1336,21 @@ mod kdc_failover_tests {
 
     /// Drives one `send_for_realm_with` call to completion against `network`, resolving to `candidates`.
     fn send(kerberos: &mut Kerberos, network: &mut FakeNetwork, candidates: &[&str]) -> crate::Result<Vec<u8>> {
-        let candidates: Vec<Url> = candidates.iter().map(|kdc| url(kdc)).collect();
+        send_with_detector(kerberos, network, |realm| {
+            assert_eq!(realm, REALM);
+            candidates.iter().map(|kdc| url(kdc)).collect()
+        })
+    }
+
+    fn send_with_detector(
+        kerberos: &mut Kerberos,
+        network: &mut FakeNetwork,
+        detect: impl FnMut(&str) -> Vec<Url> + Send,
+    ) -> crate::Result<Vec<u8>> {
         let mut generator: Generator<'_, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<Vec<u8>>> =
             Generator::new(move |mut yield_point| async move {
                 kerberos
-                    .send_for_realm_with(&mut yield_point, REALM, REQUEST, move |_| candidates)
+                    .send_for_realm_with(&mut yield_point, REALM, REQUEST, detect)
                     .await
             });
 
@@ -1386,7 +1409,7 @@ mod kdc_failover_tests {
     // oracle: regression RDMW-24975
     #[test]
     fn first_home_request_reuses_negotiate_candidates_even_if_rediscovery_is_empty() {
-        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1)]);
+        let mut kerberos = fake_client().with_home_kdc_candidates(REALM.to_owned(), vec![url(DC1)]);
         kerberos.realm = Some(REALM.to_owned());
         let mut network = FakeNetwork::default();
 
@@ -1398,13 +1421,53 @@ mod kdc_failover_tests {
     // oracle: regression RDMW-24975
     #[test]
     fn empty_initial_discovery_allows_the_first_home_request_to_resolve_again() {
-        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_ascii_lowercase(), Vec::new());
+        let mut kerberos = fake_client().with_home_kdc_candidates(REALM.to_ascii_lowercase(), Vec::new());
         kerberos.realm = Some(REALM.to_owned());
         let mut network = FakeNetwork::default();
 
         send(&mut kerberos, &mut network, &[DC1]).unwrap();
 
         assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: regression RDMW-24975
+    #[test]
+    fn canonical_home_realm_is_resolved_after_the_alias_route_fails() {
+        const ALIAS: &str = "EXAMPLE";
+        const PINNED: &str = "tcp://pinned.example.com:88";
+        let mut kerberos = fake_client();
+        kerberos.realm = Some(ALIAS.to_owned());
+        kerberos.kdc_cache.insert(ALIAS.to_owned(), url(PINNED));
+        kerberos.set_canonical_home_realm(REALM.to_owned());
+        let mut network = FakeNetwork::unreachable(&[PINNED, DC1]);
+        let mut lookups = Vec::new();
+
+        send_with_detector(&mut kerberos, &mut network, |realm| {
+            lookups.push(realm.to_owned());
+            match realm {
+                ALIAS => vec![url(PINNED), url(DC1)],
+                REALM => vec![url(DC1), url(DC2)],
+                _ => unreachable!(),
+            }
+        })
+        .unwrap();
+
+        assert_eq!(lookups, [ALIAS, REALM]);
+        assert_eq!(network.requests(), [PINNED, DC1, DC2]);
+    }
+
+    // oracle: regression RDMW-24975
+    #[test]
+    fn password_change_for_another_realm_keeps_unconsumed_home_discovery() {
+        const HOME: &str = "HOME.EXAMPLE";
+        let mut kerberos = fake_client().with_home_kdc_candidates(HOME.to_owned(), vec![url(DC1)]);
+        let mut network = FakeNetwork::default();
+
+        assert_eq!(kerberos.password_change_home_realm(REALM), None);
+        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+
+        assert_eq!(network.requests(), [DC2]);
+        assert_eq!(kerberos.password_change_home_realm(HOME), Some(HOME));
     }
 
     // oracle: mutant a pinned KDC is reused ahead of the candidate list

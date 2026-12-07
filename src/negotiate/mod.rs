@@ -637,15 +637,12 @@ impl Negotiate {
         debug!("Negotiate: try Kerberos");
 
         let (url, discovered) = match candidates {
-            KdcCandidates::Explicit(url) => (Some(url), None),
-            KdcCandidates::Discovered(urls) => (None, Some(urls)),
+            KdcCandidates::Explicit(url) => (Some(url), Vec::new()),
+            KdcCandidates::Discovered(urls) => (None, urls),
         };
         let config = KerberosConfig::new(KdcResolution::KdcUrl(url), self.client_computer_name.clone())
             .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert);
-        let mut kerberos = Kerberos::new_client_from_config(config)?;
-        if let Some(urls) = discovered {
-            kerberos = kerberos.with_discovered_kdcs(realm, urls);
-        }
+        let kerberos = Kerberos::new_client_from_config(config)?.with_home_kdc_candidates(realm, discovered);
         self.protocol = NegotiatedProtocol::Kerberos(kerberos);
         Ok(())
     }

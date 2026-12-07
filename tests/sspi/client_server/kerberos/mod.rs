@@ -898,7 +898,7 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
             )
             .env_remove("SSPI_KDC_URL")
             .env_remove("SSPI_KDC_URL_EXAMPLE")
-            .env("SSPI_KDC_URL_EXAMPLE.COM", "tcp://127.0.0.1:30088")
+            .env("SSPI_KDC_URL_EXAMPLE.COM", "tcp://127.0.0.3:30088")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -979,10 +979,10 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
             }
 
             assert_eq!(self.first_kdc_attempts.load(Ordering::Relaxed), 1);
-            if request.url.as_str() == "tcp://127.0.0.1:464" {
+            if request.url.as_str() == "tcp://127.0.0.2:464" {
                 return Err(Error::new(ErrorKind::InternalError, PASSWORD_SERVICE_REACHED));
             }
-            assert_eq!(request.url.as_str(), "tcp://127.0.0.1:20088");
+            assert_eq!(request.url.as_str(), "tcp://127.0.0.2:20088");
             self.reachable.send(request)
         }
     }

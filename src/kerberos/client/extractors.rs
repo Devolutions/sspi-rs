@@ -226,7 +226,7 @@ impl SessionKey {
     }
 }
 
-/// Extracts the session key from the [AsRep] after checking that its nonce is the AS-REQ nonce.
+/// Extracts the session key from an AS reply for a home-realm service.
 ///
 /// [RFC 4120, Section 3.1.5](https://www.rfc-editor.org/rfc/rfc4120#section-3.1.5):
 /// the client must verify that the nonce in the encrypted part is the one it sent.
@@ -243,6 +243,15 @@ pub(crate) fn extract_checked_session_key(
         return Err(Error::new(
             ErrorKind::InvalidToken,
             "AS-REP nonce does not match the AS-REQ nonce",
+        ));
+    }
+
+    // The home TGT and password-change service are in the client's realm.
+    // Bind the cleartext client realm to the authenticated service realm before using it for routing.
+    if enc_part.srealm.0 != as_rep.0.crealm.0 {
+        return Err(Error::new(
+            ErrorKind::InvalidToken,
+            "AS reply client realm does not match the authenticated home service realm",
         ));
     }
 
@@ -1077,6 +1086,18 @@ pub(crate) mod as_rep_regressions {
                 &SESSION_KEY
             );
         }
+    }
+
+    // oracle: regression Devolutions/sspi-rs#822
+    #[test]
+    fn checked_extractor_rejects_an_as_reply_with_inconsistent_home_realms() {
+        let (mut reply, key) = encrypted_as_rep(25, SALT);
+        reply.0.crealm = ExplicitContextTag3::from(krb_string("OTHER.EXAMPLE"));
+
+        let error = extract_checked_session_key(&reply, &key, &EncryptionParams::default_for_client(), 0x0102_0304)
+            .unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 
     // A reply to an earlier request has a different nonce, but is otherwise authentic.
