@@ -29,7 +29,7 @@ use url::Url;
 pub use self::client::initialize_security_context;
 use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
-pub use self::server::{ClientPrincipal, ServerProperties, accept_security_context};
+pub use self::server::{AuthenticatorsCache, ClientPrincipal, ServerProperties, accept_security_context};
 use super::channel_bindings::ChannelBindings;
 use crate::builders::ChangePassword;
 use crate::generator::{
@@ -219,11 +219,14 @@ impl Kerberos {
             KdcResolution::KdcUrl(kdc_url) => {
                 let realm = self.realm.to_owned()?;
                 if let Some(kdc_url) = kdc_url {
-                    Some((realm, kdc_url.to_owned()))
-                } else {
-                    let kdc_url = detect_kdc_url(&realm)?;
-                    Some((realm, kdc_url))
+                    return Some((realm, kdc_url.to_owned()));
                 }
+                // The KDC that answered for the realm is preferred over the first detected candidate.
+                if let Some(pinned) = self.kdc_cache.get(&realm.to_ascii_uppercase()) {
+                    return Some((realm, pinned.clone()));
+                }
+                let kdc_url = detect_kdc_url(&realm)?;
+                Some((realm, kdc_url))
             }
         }
     }
@@ -593,10 +596,26 @@ impl Sspi for Kerberos {
             return decrypt_integrity_only_wrap(&wrap_token, key.as_ref(), &aes_size, key_usage, message);
         }
 
+        // The header inside the encrypted body repeats the outer header, with RRC zero (RFC 4121 §4.2.4).
+        let expected_header = WrapToken {
+            rrc: 0,
+            checksum: Vec::new(),
+            payload: None,
+            ..wrap_token.clone()
+        }
+        .header();
+
         let mut checksum = wrap_token.checksum;
+        if checksum.is_empty() {
+            return Err(Error::new(ErrorKind::DecryptFailure, "empty sealed WRAP token"));
+        }
+        // [RFC 4121 §4.2.5](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.5): the receiver must honor
+        // the sender's RRC value, including values larger than the token.
+        //
         // [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550):
         // The trailing metadata H1 is rotated by RRC+EC bytes, which is different from RRC alone.
-        checksum.rotate_left((RRC + wrap_token.ec).into());
+        let rotation = (usize::from(wrap_token.rrc) + usize::from(wrap_token.ec)) % checksum.len();
+        checksum.rotate_left(rotation);
 
         let DecryptWithoutChecksum {
             plaintext: decrypted,
@@ -607,6 +626,16 @@ impl Sspi for Kerberos {
 
         if decrypted.len() < usize::from(wrap_token.ec) + WrapToken::header_len() {
             return Err(Error::new(ErrorKind::DecryptFailure, "decrypted data is too short"));
+        }
+
+        // The encrypted header is the last octets of the body. Its position does not depend on the outer EC,
+        // so an outer EC that moves the plaintext boundary is detected by this comparison.
+        let header_start = decrypted.len() - WrapToken::header_len();
+        if decrypted[header_start..] != expected_header {
+            return Err(Error::new(
+                ErrorKind::MessageAltered,
+                "the Wrap token header does not match the encrypted header",
+            ));
         }
 
         let plaintext_len = decrypted.len() - usize::from(wrap_token.ec) - WrapToken::header_len();
@@ -1241,6 +1270,19 @@ mod kdc_failover_tests {
 
     fn pinned(kerberos: &Kerberos) -> Option<&str> {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange
+    #[test]
+    fn get_kdc_returns_the_kdc_that_answered_for_the_realm() {
+        let mut kerberos = fake_client();
+        kerberos.realm = Some(REALM.to_owned());
+        kerberos.kdc_cache.insert(REALM.to_owned(), url(DC2));
+
+        let (realm, kdc) = kerberos.get_kdc().unwrap();
+
+        assert_eq!(realm, REALM);
+        assert_eq!(kdc, url(DC2));
     }
 
     // oracle: mutant failover stops at the first candidate that answers

@@ -1,8 +1,9 @@
+use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::PaData;
 use picky_krb::messages::AsRep;
 use time::OffsetDateTime;
 
-use crate::kerberos::client::extractors::{extract_session_key_from_as_rep, extract_session_key_from_as_rep_with_key};
+use crate::kerberos::client::extractors::{SessionKey, extract_checked_session_key, password_key};
 use crate::kerberos::client::generators::{
     GenerateAsPaDataOptions as AuthIdentityPaDataOptions, GenerateKeytabPaDataOptions,
     generate_pa_datas_for_as_req_at as generate_password_based_at,
@@ -54,6 +55,17 @@ impl AsReqPaDataOptions<'_> {
         }
     }
 
+    /// Sets the encryption type of the password key of the PA-ENC-TIMESTAMP.
+    pub(crate) fn with_encryption_type(&mut self, cipher_suite: CipherSuite) {
+        match self {
+            AsReqPaDataOptions::AuthIdentity(options) => options.enc_params.encryption_type = Some(cipher_suite),
+            #[cfg(feature = "scard")]
+            AsReqPaDataOptions::SmartCard(_) => {}
+            // The keytab key has its own encryption type.
+            AsReqPaDataOptions::Keytab(_) => {}
+        }
+    }
+
     pub(crate) fn salt(&self) -> &[u8] {
         match self {
             AsReqPaDataOptions::AuthIdentity(options) => &options.salt,
@@ -85,6 +97,20 @@ fn verify_kdc_reply(
     validate_content_type_attribute(signed_data)
 }
 
+/// The nonces the client sent in the AS-REQ, which the AS-REP must echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsRequestNonces {
+    /// The `KDC-REQ-BODY` nonce, echoed in the encrypted part of the AS-REP.
+    ///
+    /// [RFC 4120, Section 3.1.5](https://www.rfc-editor.org/rfc/rfc4120#section-3.1.5)
+    pub kdc_req: u32,
+    /// The `PKAuthenticator` nonce, echoed in the `KDCDHKeyInfo`.
+    ///
+    /// [RFC 4556, Section 3.2.3](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3)
+    #[cfg(feature = "scard")]
+    pub pk_authenticator: u32,
+}
+
 // ApRep session key extraction process is different for the Kerberos logon using username+password and smart card.
 // This enum provides a unified way to extract session key from the AsRep.
 #[derive(Debug)]
@@ -93,10 +119,12 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
         salt: &'a str,
         password: &'a Secret<String>,
         enc_params: &'a EncryptionParams,
+        nonces: AsRequestNonces,
     },
     Keytab {
         key: &'a Secret<Vec<u8>>,
         enc_params: &'a EncryptionParams,
+        nonces: AsRequestNonces,
     },
     #[cfg(feature = "scard")]
     SmartCard {
@@ -109,21 +137,29 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
         enforce_ca_cert: bool,
         /// The time to validate the KDC certificate and the KDC DH key against.
         now: OffsetDateTime,
+        nonces: AsRequestNonces,
     },
 }
 
 impl AsRepSessionKeyExtractor<'_> {
     #[instrument(level = "trace", ret, skip(self))]
-    pub(super) fn session_key(&mut self, as_rep: &AsRep) -> Result<Secret<Vec<u8>>> {
+    pub(super) fn session_key(&mut self, as_rep: &AsRep) -> Result<SessionKey> {
         match self {
             AsRepSessionKeyExtractor::AuthIdentity {
                 salt,
                 password,
                 enc_params,
-            } => extract_session_key_from_as_rep(as_rep, salt, password.as_ref(), enc_params),
-            AsRepSessionKeyExtractor::Keytab { key, enc_params } => {
-                extract_session_key_from_as_rep_with_key(as_rep, key.as_ref(), enc_params)
+                nonces,
+            } => {
+                let key = password_key(password.as_ref(), salt, enc_params)?;
+
+                extract_checked_session_key(as_rep, &key, enc_params, nonces.kdc_req)
             }
+            AsRepSessionKeyExtractor::Keytab {
+                key,
+                enc_params,
+                nonces,
+            } => extract_checked_session_key(as_rep, key.as_ref(), enc_params, nonces.kdc_req),
             #[cfg(feature = "scard")]
             AsRepSessionKeyExtractor::SmartCard {
                 key_agreement,
@@ -131,6 +167,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 ca_cert,
                 enforce_ca_cert,
                 now,
+                nonces,
             } => {
                 use picky_asn1_x509::signed_data::SignedData;
                 use picky_krb::crypto::CipherSuite;
@@ -138,7 +175,8 @@ impl AsRepSessionKeyExtractor<'_> {
                 use picky_krb::pkinit::PaPkAsRep;
 
                 use crate::pk_init::{
-                    KeyAgreement, Wrapper, extract_server_dh_public_key, extract_server_ecdh_public_key,
+                    KeyAgreement, Wrapper, check_kdc_dh_key_info_nonce, extract_server_dh_public_key,
+                    extract_server_ecdh_public_key, validate_dh_public_key,
                 };
                 use crate::pku2u::{extract_pa_pk_as_rep, extract_server_nonce};
                 use crate::{Error, ErrorKind, check_if_empty};
@@ -170,7 +208,9 @@ impl AsRepSessionKeyExtractor<'_> {
                         dh_parameters.server_nonce = Some(server_nonce);
 
                         verify_kdc_reply(&signed_data, ca_cert.as_ref(), *enforce_ca_cert, *now)?;
+                        check_kdc_dh_key_info_nonce(&signed_data, nonces.pk_authenticator, *now)?;
                         let public_key = extract_server_dh_public_key(&signed_data, Some(*now))?;
+                        validate_dh_public_key(&public_key, &dh_parameters.modulus)?;
                         dh_parameters.other_public_key = Some(public_key);
 
                         generate_key(
@@ -192,6 +232,7 @@ impl AsRepSessionKeyExtractor<'_> {
                     }
                     KeyAgreement::Ecdh(ecdh_parameters) => {
                         verify_kdc_reply(&signed_data, ca_cert.as_ref(), *enforce_ca_cert, *now)?;
+                        check_kdc_dh_key_info_nonce(&signed_data, nonces.pk_authenticator, *now)?;
                         let server_public_key = extract_server_ecdh_public_key(&signed_data, Some(*now))?;
                         let shared_secret = ecdh_parameters.shared_secret(&server_public_key)?;
 
@@ -206,9 +247,7 @@ impl AsRepSessionKeyExtractor<'_> {
                     }
                 };
 
-                let session_key = extract_session_key_from_as_rep_with_key(as_rep, &key, enc_params)?;
-
-                Ok(session_key)
+                extract_checked_session_key(as_rep, &key, enc_params, nonces.kdc_req)
             }
         }
     }

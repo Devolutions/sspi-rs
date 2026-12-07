@@ -3037,6 +3037,7 @@ dependencies = [
  "rand_core 0.10.1",
  "reqwest",
  "rsa",
+ "rstest",
  "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier",
