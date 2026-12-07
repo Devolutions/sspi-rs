@@ -96,6 +96,13 @@ pub enum KerberosState {
 }
 
 #[derive(Debug, Clone)]
+struct HomeKdcDiscovery {
+    /// Realm spelling used for discovery, which can differ from the realm on the wire.
+    realm: String,
+    initial_candidates: Option<Vec<Url>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Kerberos {
     pub(crate) state: KerberosState,
     pub(crate) config: KerberosConfig,
@@ -122,6 +129,7 @@ pub struct Kerberos {
     ///
     /// Reused for the following messages of the same authentication and re-resolved only when it stops answering.
     pub(crate) kdc_cache: HashMap<String, Url>,
+    home_kdc_discovery: Option<HomeKdcDiscovery>,
 }
 
 impl Kerberos {
@@ -161,6 +169,7 @@ impl Kerberos {
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
             kdc_cache: HashMap::new(),
+            home_kdc_discovery: None,
         })
     }
 
@@ -186,7 +195,26 @@ impl Kerberos {
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
             kdc_cache: HashMap::new(),
+            home_kdc_discovery: None,
         })
+    }
+
+    pub(crate) fn with_discovered_kdcs(mut self, realm: String, initial_candidates: Vec<Url>) -> Self {
+        self.home_kdc_discovery = Some(HomeKdcDiscovery {
+            realm,
+            initial_candidates: Some(initial_candidates),
+        });
+        self
+    }
+
+    pub(crate) fn set_canonical_home_realm(&mut self, realm: String) {
+        if let Some(previous) = &self.realm
+            && !previous.eq_ignore_ascii_case(&realm)
+            && let Some(kdc) = self.kdc_cache.remove(&previous.to_ascii_uppercase())
+        {
+            self.kdc_cache.insert(realm.to_ascii_uppercase(), kdc);
+        }
+        self.realm = Some(realm);
     }
 
     pub fn is_client(&self) -> bool {
@@ -225,7 +253,13 @@ impl Kerberos {
                 if let Some(pinned) = self.kdc_cache.get(&realm.to_ascii_uppercase()) {
                     return Some((realm, pinned.clone()));
                 }
-                let kdc_url = detect_kdc_url(&realm)?;
+                let kdc_url = match &self.home_kdc_discovery {
+                    Some(discovery) => match &discovery.initial_candidates {
+                        Some(candidates) => candidates.first().cloned(),
+                        None => detect_kdc_url(&discovery.realm),
+                    },
+                    None => detect_kdc_url(&realm),
+                }?;
                 Some((realm, kdc_url))
             }
         }
@@ -285,7 +319,19 @@ impl Kerberos {
             }
         }
 
-        let kdc_urls = select_kdc_urls(realm, self.realm.as_deref(), &self.config.kdc_resolution, detect);
+        let home_realm = self.realm.as_deref();
+        let kdc_urls = select_kdc_urls(realm, home_realm, &self.config.kdc_resolution, |realm| {
+            if home_realm.is_some_and(|home| home.eq_ignore_ascii_case(realm))
+                && let Some(discovery) = &mut self.home_kdc_discovery
+            {
+                discovery
+                    .initial_candidates
+                    .take()
+                    .unwrap_or_else(|| detect(&discovery.realm))
+            } else {
+                detect(realm)
+            }
+        });
         if kdc_urls.is_empty() {
             return Err(last_error.unwrap_or_else(|| {
                 Error::new(
@@ -1083,6 +1129,7 @@ pub mod test_data {
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
             kdc_cache: HashMap::new(),
+            home_kdc_discovery: None,
         }
     }
 
@@ -1132,6 +1179,7 @@ pub mod test_data {
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
             kdc_cache: HashMap::new(),
+            home_kdc_discovery: None,
         }
     }
 }
@@ -1309,6 +1357,18 @@ mod kdc_failover_tests {
         assert_eq!(response, DC2.as_bytes());
         assert_eq!(network.requests(), [DC1, DC2]);
         assert_eq!(pinned(&kerberos), Some(DC2));
+    }
+
+    // oracle: regression RDMW-24975
+    #[test]
+    fn first_home_request_reuses_negotiate_candidates_even_if_rediscovery_is_empty() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some(REALM.to_owned());
+        let mut network = FakeNetwork::default();
+
+        send(&mut kerberos, &mut network, &[]).unwrap();
+
+        assert_eq!(network.requests(), [DC1]);
     }
 
     // oracle: mutant a pinned KDC is reused ahead of the candidate list

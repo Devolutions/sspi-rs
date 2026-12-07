@@ -18,7 +18,7 @@ use crate::builders::{EmptyAcceptSecurityContext, FilledAcceptSecurityContext, F
 use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, YieldPointLocal,
 };
-use crate::kdc::detect_kdc_url;
+use crate::kdc::{KdcCandidates, detect_kdc_candidates};
 use crate::kerberos::ClientPrincipal;
 use crate::kerberos::client::principal::{get_client_principal_name, get_client_principal_realm};
 use crate::kerberos::config::KdcResolution;
@@ -611,13 +611,12 @@ impl Negotiate {
                 )?);
             }
 
-            if enabled_packages.kerberos && detect_kdc_url(&get_client_principal_realm(username, domain)).is_some() {
-                debug!("Negotiate: try Kerberos");
-
-                self.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(
-                    KerberosConfig::new(KdcResolution::KdcUrl(None), self.client_computer_name.clone())
-                        .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert),
-                )?);
+            if enabled_packages.kerberos {
+                let realm = get_client_principal_realm(username, domain);
+                let candidates = detect_kdc_candidates(&realm);
+                if !matches!(&candidates, KdcCandidates::Discovered(urls) if urls.is_empty()) {
+                    self.use_kerberos_candidates(realm, candidates)?;
+                }
             }
         }
 
@@ -631,6 +630,23 @@ impl Negotiate {
             self.protocol = filtered_protocol;
         }
 
+        Ok(())
+    }
+
+    fn use_kerberos_candidates(&mut self, realm: String, candidates: KdcCandidates) -> Result<()> {
+        debug!("Negotiate: try Kerberos");
+
+        let (url, discovered) = match candidates {
+            KdcCandidates::Explicit(url) => (Some(url), None),
+            KdcCandidates::Discovered(urls) => (None, Some(urls)),
+        };
+        let config = KerberosConfig::new(KdcResolution::KdcUrl(url), self.client_computer_name.clone())
+            .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert);
+        let mut kerberos = Kerberos::new_client_from_config(config)?;
+        if let Some(urls) = discovered {
+            kerberos = kerberos.with_discovered_kdcs(realm, urls);
+        }
+        self.protocol = NegotiatedProtocol::Kerberos(kerberos);
         Ok(())
     }
 

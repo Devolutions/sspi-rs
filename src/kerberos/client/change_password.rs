@@ -47,6 +47,7 @@ pub async fn change_password<'a>(
 
     let cname_type = get_client_principal_name_type(username, domain);
     let realm = &get_client_principal_realm(username, domain);
+    client.realm = Some(realm.clone());
 
     let mut rand = StdRng::try_from_rng(&mut SysRng)?;
     let nonce = generate_nonce(&mut rand);
@@ -74,8 +75,6 @@ pub async fn change_password<'a>(
 
     debug!("AS exchange finished successfully.");
 
-    client.realm = Some(as_rep.0.crealm.0.to_string());
-
     let (encryption_type, salt) = extract_encryption_params_from_as_rep_with_salt(&as_rep, &preauth_salt)?;
     debug!(?encryption_type, "Negotiated encryption type");
 
@@ -87,6 +86,7 @@ pub async fn change_password<'a>(
         &client.encryption_params,
         nonce,
     )?;
+    client.set_canonical_home_realm(as_rep.0.crealm.0.to_string());
     // The long-term key encrypted the reply, the session key has its own type.
     // The AP-REQ authenticator and the KRB-PRIV are protected with it.
     client.encryption_params.encryption_type = Some(session_key.cipher_suite);

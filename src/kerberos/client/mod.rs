@@ -401,8 +401,6 @@ pub async fn initialize_security_context<'a>(
                     } => {
                         debug!("AS exchange finished successfully");
 
-                        client.realm = Some(as_rep.0.crealm.0.to_string());
-
                         let (encryption_type, salt) =
                             extract_encryption_params_from_as_rep_with_salt(&as_rep, &preauth_salt)?;
 
@@ -442,6 +440,7 @@ pub async fn initialize_security_context<'a>(
                             key: session_key,
                             cipher_suite: session_key_type,
                         } = session_key_extractor.session_key(&as_rep)?;
+                        client.set_canonical_home_realm(as_rep.0.crealm.0.to_string());
                         // The long-term key encrypted the reply, the TGT session key has its own type.
                         // The TGS-REQ authenticator is protected with that key.
                         client.encryption_params.encryption_type = Some(session_key_type.clone());

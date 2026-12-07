@@ -897,7 +897,8 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/test_assets/krb5-kdc-failover.conf"),
             )
             .env_remove("SSPI_KDC_URL")
-            .env_remove("SSPI_KDC_URL_EXAMPLE.COM")
+            .env_remove("SSPI_KDC_URL_EXAMPLE")
+            .env("SSPI_KDC_URL_EXAMPLE.COM", "tcp://127.0.0.1:30088")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1494,10 +1495,7 @@ mod salt_regressions {
         environment.keys.insert(UserName(service_name), key);
     }
 
-    /// Creates a client that has resolved its realm, and returns the error of the mocked transport it stopped at.
-    ///
-    /// `change_password` uses the realm that the context resolved earlier.
-    /// The client resolves it through the public context API.
+    /// Creates a client after a failed authentication attempt and returns the transport error.
     fn client_before_change_password(credentials: Credentials, target_name: &str) -> (Kerberos, sspi::Error) {
         let mut client = Kerberos::new_client_from_config(KerberosConfig::new(
             KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),

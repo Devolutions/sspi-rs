@@ -61,24 +61,17 @@ pub(crate) async fn initialize_security_context<'a>(
     }
 
     #[cfg(feature = "scard")]
-    if let Some(Some(CredentialsBuffers::SmartCard(_))) = builder.credentials_handle {
-        use crate::NegotiatedProtocol;
+    if let Some(Some(CredentialsBuffers::SmartCard(identity))) = builder.credentials_handle
+        && matches!(&negotiate.protocol, NegotiatedProtocol::Ntlm(_))
+    {
+        use crate::kdc::detect_kdc_candidates;
+        use crate::kerberos::client::principal::get_client_principal_realm;
 
-        if let NegotiatedProtocol::Ntlm(_) = &negotiate.protocol {
-            // If the user provided smart card credentials, then they definitely want to use Kerberos,
-            // because NTLM does not support scard logon.
-
-            use crate::{KdcResolution, Kerberos, KerberosConfig};
-
-            debug!("Negotiate: try Kerberos");
-
-            // UNTESTED: Smart-card logon requires Kerberos, so check that PKINIT reaches the second
-            // discovered KDC when the first is unreachable.
-            let config = KerberosConfig::new(KdcResolution::KdcUrl(None), negotiate.client_computer_name.clone())
-                .with_enforce_kdc_ca_cert(negotiate.enforce_kdc_ca_cert);
-
-            negotiate.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(config)?);
-        }
+        // UNTESTED: Smart-card logon requires Kerberos, so check that PKINIT reaches the second
+        // discovered KDC when the first is unreachable.
+        let realm = get_client_principal_realm(&identity.username.to_string(), "");
+        let candidates = detect_kdc_candidates(&realm);
+        negotiate.use_kerberos_candidates(realm, candidates)?;
     }
 
     // PKU2U contains its own SPNEGO/NEGOEX exchange. Wrapping it in this
