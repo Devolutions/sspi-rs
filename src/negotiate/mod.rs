@@ -611,13 +611,11 @@ impl Negotiate {
                 )?);
             }
 
-            if enabled_packages.kerberos
-                && let Some(host) = detect_kdc_url(&get_client_principal_realm(username, domain))
-            {
+            if enabled_packages.kerberos && detect_kdc_url(&get_client_principal_realm(username, domain)).is_some() {
                 debug!("Negotiate: try Kerberos");
 
                 self.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(
-                    KerberosConfig::new(KdcResolution::KdcUrl(Some(host)), self.client_computer_name.clone())
+                    KerberosConfig::new(KdcResolution::KdcUrl(None), self.client_computer_name.clone())
                         .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert),
                 )?);
             }

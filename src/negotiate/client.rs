@@ -61,21 +61,20 @@ pub(crate) async fn initialize_security_context<'a>(
     }
 
     #[cfg(feature = "scard")]
-    if let Some(Some(CredentialsBuffers::SmartCard(identity))) = builder.credentials_handle {
+    if let Some(Some(CredentialsBuffers::SmartCard(_))) = builder.credentials_handle {
         use crate::NegotiatedProtocol;
 
         if let NegotiatedProtocol::Ntlm(_) = &negotiate.protocol {
             // If the user provided smart card credentials, then they definitely want to use Kerberos,
             // because NTLM does not support scard logon.
 
-            use crate::kerberos::client::principal::get_client_principal_realm;
-            use crate::{KdcResolution, Kerberos, KerberosConfig, detect_kdc_url};
+            use crate::{KdcResolution, Kerberos, KerberosConfig};
 
-            let username = identity.username.to_string();
-            let kdc_url = detect_kdc_url(&get_client_principal_realm(&username, ""));
             debug!("Negotiate: try Kerberos");
 
-            let config = KerberosConfig::new(KdcResolution::KdcUrl(kdc_url), negotiate.client_computer_name.clone())
+            // UNTESTED: Smart-card logon requires Kerberos, so check that PKINIT reaches the second
+            // discovered KDC when the first is unreachable.
+            let config = KerberosConfig::new(KdcResolution::KdcUrl(None), negotiate.client_computer_name.clone())
                 .with_enforce_kdc_ca_cert(negotiate.enforce_kdc_ca_cert);
 
             negotiate.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(config)?);
