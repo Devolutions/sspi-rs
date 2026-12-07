@@ -98,7 +98,7 @@ pub enum KerberosState {
 #[derive(Debug, Clone)]
 struct DiscoveredKdcs {
     realm: String,
-    urls: Vec<Url>,
+    initial_urls: Option<Vec<Url>>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,18 +200,20 @@ impl Kerberos {
 
     pub(crate) fn with_discovered_kdcs(mut self, realm: String, urls: Vec<Url>) -> Self {
         if !urls.is_empty() {
-            self.discovered_kdcs = Some(DiscoveredKdcs { realm, urls });
+            self.discovered_kdcs = Some(DiscoveredKdcs {
+                realm,
+                initial_urls: Some(urls),
+            });
         }
         self
     }
 
-    fn finish_home_as_exchange(&mut self, client_realm: &str, service_realm: &str) {
+    fn finish_home_as_exchange(&mut self, client_realm: &str, service_realm: &str) -> String {
         let mut home_realm = client_realm;
-        // Only the authenticated home-service realm can inherit the Negotiate discovery result.
-        if let Some(discovery) = &mut self.discovered_kdcs
+        // The cleartext client realm must not select a new KDC for a Negotiate-discovered route.
+        if let Some(discovery) = &self.discovered_kdcs
             && let Some(request_realm) = &self.realm
             && discovery.realm.eq_ignore_ascii_case(request_realm)
-            && client_realm.eq_ignore_ascii_case(service_realm)
         {
             let previous_key = request_realm.to_ascii_uppercase();
             let canonical_key = service_realm.to_ascii_uppercase();
@@ -220,10 +222,11 @@ impl Kerberos {
             {
                 self.kdc_cache.insert(canonical_key, kdc);
             }
-            discovery.realm = service_realm.to_owned();
             home_realm = service_realm;
         }
-        self.realm = Some(home_realm.to_owned());
+        let home_realm = home_realm.to_owned();
+        self.realm = Some(home_realm.clone());
+        home_realm
     }
 
     pub fn is_client(&self) -> bool {
@@ -322,12 +325,14 @@ impl Kerberos {
             }
         }
 
-        let discovery = self.discovered_kdcs.as_ref().filter(|discovery| {
+        let discovery = self.discovered_kdcs.as_mut().filter(|discovery| {
             self.realm.as_ref().is_some_and(|home| home.eq_ignore_ascii_case(realm))
                 && discovery.realm.eq_ignore_ascii_case(realm)
         });
         let kdc_urls = select_kdc_urls(realm, self.realm.as_deref(), &self.config.kdc_resolution, |realm| {
-            discovery.map_or_else(|| detect(realm), |discovery| discovery.urls.clone())
+            discovery
+                .and_then(|discovery| discovery.initial_urls.take())
+                .unwrap_or_else(|| detect(realm))
         });
         if kdc_urls.is_empty() {
             return Err(last_error.unwrap_or_else(|| {
@@ -1371,7 +1376,7 @@ mod kdc_failover_tests {
         assert_eq!(network.requests(), [DC1]);
     }
 
-    // oracle: regression Devolutions/sspi-rs#822
+    // oracle: mutant caching an empty list suppresses discovery for the wire realm.
     #[test]
     fn empty_negotiate_discovery_retries_with_the_wire_realm() {
         let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_ascii_lowercase(), Vec::new());
@@ -1399,18 +1404,19 @@ mod kdc_failover_tests {
         assert_eq!(network.requests(), [DC2, DC1]);
     }
 
-    // oracle: mutant a cleartext realm mismatch must not transfer the original KDC route.
+    // oracle: mutant the cleartext client realm selects the KDC route after the AS exchange.
     #[test]
     fn as_reply_only_carries_candidates_to_the_authenticated_realm() {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
         kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
-        kerberos.finish_home_as_exchange(REALM, "OTHER.EXAMPLE");
+        let realm = kerberos.finish_home_as_exchange("OTHER.EXAMPLE", REALM);
         let mut network = FakeNetwork::default();
 
-        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+        assert_eq!(realm, REALM);
+        send(&mut kerberos, &mut network, &[]).unwrap();
 
-        assert_eq!(network.requests(), [DC2]);
+        assert_eq!(network.requests(), [DC1]);
     }
 
     // oracle: spec MS-KILE §3.1.5.7
@@ -1418,12 +1424,27 @@ mod kdc_failover_tests {
     fn home_route_accepts_case_only_differences_in_the_as_reply() {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
-        kerberos.finish_home_as_exchange(&REALM.to_ascii_lowercase(), REALM);
+        kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
+        let realm = kerberos.finish_home_as_exchange(&REALM.to_ascii_lowercase(), REALM);
         let mut network = FakeNetwork::default();
 
+        assert_eq!(realm, REALM);
         send(&mut kerberos, &mut network, &[]).unwrap();
 
         assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: mutant consumed Negotiate candidates mask new discovery after the answering KDC fails.
+    #[test]
+    fn failed_home_pin_resolves_again_after_using_negotiate_candidates() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some(REALM.to_owned());
+        send(&mut kerberos, &mut FakeNetwork::default(), &[]).unwrap();
+        let mut network = FakeNetwork::unreachable(&[DC1]);
+
+        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+
+        assert_eq!(network.requests(), [DC1, DC2]);
     }
 
     // oracle: mutant a pinned KDC is reused ahead of the candidate list
