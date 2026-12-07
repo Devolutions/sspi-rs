@@ -46,14 +46,16 @@ pub async fn change_password<'a>(
     let salt = format!("{domain}{username}");
 
     let cname_type = get_client_principal_name_type(username, domain);
-    let realm = &get_client_principal_realm(username, domain);
-    client.realm = Some(realm.clone());
+    let realm = get_client_principal_realm(username, domain);
+    let home_realm = client.password_change_home_realm(&realm);
+    let is_home = home_realm.is_some();
+    let kdc_realm = home_realm.unwrap_or(&realm).to_owned();
 
     let mut rand = StdRng::try_from_rng(&mut SysRng)?;
     let nonce = generate_nonce(&mut rand);
 
     let options = GenerateAsReqOptions {
-        realm,
+        realm: &realm,
         username,
         cname_type,
         snames: &[KADMIN, CHANGE_PASSWORD_SERVICE_NAME],
@@ -71,7 +73,7 @@ pub async fn change_password<'a>(
     });
 
     let (as_rep, preauth_salt) =
-        server::as_exchange::as_exchange(client, yield_point, &kdc_req_body, pa_data_options).await?;
+        server::as_exchange::as_exchange(client, yield_point, &kdc_realm, &kdc_req_body, pa_data_options).await?;
 
     debug!("AS exchange finished successfully.");
 
@@ -86,7 +88,11 @@ pub async fn change_password<'a>(
         &client.encryption_params,
         nonce,
     )?;
-    client.set_canonical_home_realm(as_rep.0.crealm.0.to_string());
+    let kdc_url = client.kdc_cache.get(&kdc_realm.to_ascii_uppercase()).cloned();
+    let canonical_realm = as_rep.0.crealm.0.to_string();
+    if is_home {
+        client.set_canonical_home_realm(canonical_realm.clone());
+    }
     // The long-term key encrypted the reply, the session key has its own type.
     // The AP-REQ authenticator and the KRB-PRIV are protected with it.
     client.encryption_params.encryption_type = Some(session_key.cipher_suite);
@@ -127,11 +133,11 @@ pub async fn change_password<'a>(
         &client.config.client_computer_name,
     )?;
 
-    if let Some((realm, kdc_url)) = client.get_kdc() {
+    if let Some(kdc_url) = kdc_url {
         let kdc_url = kpasswd_url(kdc_url)?;
 
         let response = client
-            .send_to(yield_point, &realm, kdc_url, &serialize_message(&krb_priv)?)
+            .send_to(yield_point, &canonical_realm, kdc_url, &serialize_message(&krb_priv)?)
             .await?;
         trace!(?response, "Change password raw response");
 

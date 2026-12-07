@@ -200,21 +200,45 @@ impl Kerberos {
     }
 
     pub(crate) fn with_discovered_kdcs(mut self, realm: String, initial_candidates: Vec<Url>) -> Self {
-        self.home_kdc_discovery = Some(HomeKdcDiscovery {
-            realm,
-            initial_candidates: Some(initial_candidates),
-        });
+        if !initial_candidates.is_empty() {
+            self.home_kdc_discovery = Some(HomeKdcDiscovery {
+                realm,
+                initial_candidates: Some(initial_candidates),
+            });
+        }
         self
     }
 
     pub(crate) fn set_canonical_home_realm(&mut self, realm: String) {
-        if let Some(previous) = &self.realm
-            && !previous.eq_ignore_ascii_case(&realm)
-            && let Some(kdc) = self.kdc_cache.remove(&previous.to_ascii_uppercase())
-        {
-            self.kdc_cache.insert(realm.to_ascii_uppercase(), kdc);
+        if let Some(previous) = &self.realm {
+            self.home_kdc_discovery.get_or_insert_with(|| HomeKdcDiscovery {
+                realm: previous.clone(),
+                initial_candidates: None,
+            });
+            if !previous.eq_ignore_ascii_case(&realm)
+                && let Some(kdc) = self.kdc_cache.remove(&previous.to_ascii_uppercase())
+            {
+                self.kdc_cache.insert(realm.to_ascii_uppercase(), kdc);
+            }
         }
         self.realm = Some(realm);
+    }
+
+    fn password_change_home_realm(&mut self, realm: &str) -> Option<&str> {
+        // A configured KDC can serve the requested realm until a validated AS reply establishes the home realm.
+        if self.realm.is_none()
+            || (self.home_kdc_discovery.is_none()
+                && matches!(&self.config.kdc_resolution, KdcResolution::KdcUrl(Some(_))))
+        {
+            self.realm = Some(realm.to_owned());
+        }
+        self.realm.as_deref().filter(|home| {
+            home.eq_ignore_ascii_case(realm)
+                || self
+                    .home_kdc_discovery
+                    .as_ref()
+                    .is_some_and(|discovery| discovery.realm.eq_ignore_ascii_case(realm))
+        })
     }
 
     pub fn is_client(&self) -> bool {
@@ -1367,6 +1391,18 @@ mod kdc_failover_tests {
         let mut network = FakeNetwork::default();
 
         send(&mut kerberos, &mut network, &[]).unwrap();
+
+        assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: regression RDMW-24975
+    #[test]
+    fn empty_initial_discovery_allows_the_first_home_request_to_resolve_again() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_ascii_lowercase(), Vec::new());
+        kerberos.realm = Some(REALM.to_owned());
+        let mut network = FakeNetwork::default();
+
+        send(&mut kerberos, &mut network, &[DC1]).unwrap();
 
         assert_eq!(network.requests(), [DC1]);
     }

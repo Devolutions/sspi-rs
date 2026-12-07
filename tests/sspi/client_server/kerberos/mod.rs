@@ -877,9 +877,9 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
 #[test]
 fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
     use std::process::Command;
-    use std::sync::atomic::AtomicBool;
 
     use sspi::Error;
+    use sspi::builders::ChangePasswordBuilder;
     use sspi::generator::NetworkRequest;
     use sspi::ntlm::NtlmConfig;
 
@@ -910,6 +910,9 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         return;
     }
 
+    const PASSWORD_SERVICE_REACHED: &str = "password change reached the answering KDC";
+    let mut environment = init_krb_environment();
+    salt_regressions::add_changepw_service(&mut environment, vec![0x69; 32]);
     let KrbEnvironment {
         realm,
         keys,
@@ -917,12 +920,12 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         credentials,
         target_name,
         ..
-    } = init_krb_environment();
+    } = environment;
     let mut network = FailoverNetwork {
         reachable: NetworkClientMock {
             kdc: KdcMock::new(realm, keys, users, Validators::default()),
         },
-        first_kdc_timed_out: AtomicBool::new(false),
+        first_kdc_attempts: AtomicUsize::new(0),
     };
     let negotiate = Negotiate::new_client(NegotiateConfig::new(
         Box::new(NtlmConfig::new(CLIENT_COMPUTER_NAME.into())),
@@ -941,27 +944,45 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         &mut network,
     );
     assert_eq!(status, SecurityStatus::ContinueNeeded);
-    assert!(network.first_kdc_timed_out.load(Ordering::Relaxed));
+    assert_eq!(network.first_kdc_attempts.load(Ordering::Relaxed), 1);
     assert!(
-        matches!(client, SspiContext::Negotiate(negotiate)
+        matches!(&client, SspiContext::Negotiate(negotiate)
             if matches!(negotiate.negotiated_protocol(), NegotiatedProtocol::Kerberos(_))),
         "Negotiate fell back to NTLM instead of authenticating with the second KDC"
     );
 
+    let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let change = ChangePasswordBuilder::new()
+        .with_domain_name("EXAMPLE")
+        .with_account_name("pw13")
+        .with_old_password("qweQWE123!@#")
+        .with_new_password("new test password")
+        .with_output(&mut output)
+        .build()
+        .unwrap();
+    let error = Sspi::change_password(&mut client, change)
+        .unwrap()
+        .resolve_with_client(&network)
+        .unwrap_err();
+    assert_eq!(error.description, PASSWORD_SERVICE_REACHED);
+
     struct FailoverNetwork {
         reachable: NetworkClientMock,
-        first_kdc_timed_out: AtomicBool,
+        first_kdc_attempts: AtomicUsize,
     }
 
     impl NetworkClient for FailoverNetwork {
         fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
             if request.url.as_str() == "tcp://127.0.0.1:10088" {
-                self.first_kdc_timed_out.store(true, Ordering::Relaxed);
+                self.first_kdc_attempts.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::new(ErrorKind::NoAuthenticatingAuthority, "first KDC timed out"));
             }
 
+            assert_eq!(self.first_kdc_attempts.load(Ordering::Relaxed), 1);
+            if request.url.as_str() == "tcp://127.0.0.1:464" {
+                return Err(Error::new(ErrorKind::InternalError, PASSWORD_SERVICE_REACHED));
+            }
             assert_eq!(request.url.as_str(), "tcp://127.0.0.1:20088");
-            assert!(self.first_kdc_timed_out.load(Ordering::Relaxed));
             self.reachable.send(request)
         }
     }
@@ -1483,7 +1504,7 @@ mod salt_regressions {
     }
 
     /// Registers the password service, `kadmin/changepw`, in the KDC database.
-    fn add_changepw_service(environment: &mut KrbEnvironment, key: Vec<u8>) {
+    pub(super) fn add_changepw_service(environment: &mut KrbEnvironment, key: Vec<u8>) {
         let service_name = PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
             name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(
