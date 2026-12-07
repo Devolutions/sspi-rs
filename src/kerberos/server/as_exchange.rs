@@ -138,7 +138,7 @@ pub(crate) async fn request_tgt(
         }),
     };
 
-    let (as_rep, preauth_salt) = as_exchange(server, yield_point, &realm, &kdc_req_body, pa_data_options).await?;
+    let (as_rep, preauth_salt) = as_exchange(server, yield_point, &kdc_req_body, pa_data_options).await?;
 
     debug!("AS exchange finished successfully.");
 
@@ -176,7 +176,8 @@ pub(crate) async fn request_tgt(
             "Kerberos server properties are not initialized",
         )
     })?;
-    server_props.ticket_decryption_key = Some(session_key_extractor.session_key(&as_rep)?.key);
+    let (session_key, _) = session_key_extractor.session_key(&as_rep)?;
+    server_props.ticket_decryption_key = Some(session_key.key);
 
     Ok(as_rep.0.ticket.0)
 }
@@ -189,7 +190,6 @@ pub(crate) async fn request_tgt(
 pub(crate) async fn as_exchange(
     client: &mut Kerberos,
     yield_point: &mut YieldPointLocal,
-    kdc_realm: &str,
     kdc_req_body: &KdcReqBody,
     mut pa_data_options: AsReqPaDataOptions<'_>,
 ) -> Result<(AsRep, String)> {
@@ -197,9 +197,7 @@ pub(crate) async fn as_exchange(
     let pa_datas = pa_data_options.generate(client.current_kdc_time()?)?;
     let as_req = generate_as_req(pa_datas, kdc_req_body.clone());
 
-    let response = client
-        .send_for_realm(yield_point, kdc_realm, &serialize_message(&as_req)?)
-        .await?;
+    let response = client.send(yield_point, &serialize_message(&as_req)?).await?;
 
     // first 4 bytes are message len. skipping them
     {
@@ -247,9 +245,7 @@ pub(crate) async fn as_exchange(
     loop {
         let pa_datas = pa_data_options.generate(client.current_kdc_time()?)?;
         let as_req = generate_as_req(pa_datas, kdc_req_body.clone());
-        let response = client
-            .send_for_realm(yield_point, kdc_realm, &serialize_message(&as_req)?)
-            .await?;
+        let response = client.send(yield_point, &serialize_message(&as_req)?).await?;
         let received_at = OffsetDateTime::now_utc();
 
         if response.len() < 4 {

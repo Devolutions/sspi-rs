@@ -242,7 +242,7 @@ pub async fn initialize_security_context<'a>(
                             }
                         };
 
-                        client.start_home_realm(realm.clone());
+                        client.realm = Some(realm.clone());
 
                         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
                         let as_req_requirements = if client.is_remote_guard() {
@@ -436,11 +436,14 @@ pub async fn initialize_security_context<'a>(
                                 nonces,
                             },
                         };
-                        let SessionKey {
-                            key: session_key,
-                            cipher_suite: session_key_type,
-                        } = session_key_extractor.session_key(&as_rep)?;
-                        client.set_canonical_home_realm(as_rep.0.crealm.0.to_string());
+                        let (
+                            SessionKey {
+                                key: session_key,
+                                cipher_suite: session_key_type,
+                            },
+                            service_realm,
+                        ) = session_key_extractor.session_key(&as_rep)?;
+                        client.finish_home_as_exchange(as_rep.0.crealm.0.0.as_utf8(), service_realm.0.as_utf8());
                         // The long-term key encrypted the reply, the TGT session key has its own type.
                         // The TGS-REQ authenticator is protected with that key.
                         client.encryption_params.encryption_type = Some(session_key_type.clone());

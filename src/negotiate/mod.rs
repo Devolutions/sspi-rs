@@ -642,7 +642,7 @@ impl Negotiate {
         };
         let config = KerberosConfig::new(KdcResolution::KdcUrl(url), self.client_computer_name.clone())
             .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert);
-        let kerberos = Kerberos::new_client_from_config(config)?.with_home_kdc_candidates(realm, discovered);
+        let kerberos = Kerberos::new_client_from_config(config)?.with_discovered_kdcs(realm, discovered);
         self.protocol = NegotiatedProtocol::Kerberos(kerberos);
         Ok(())
     }

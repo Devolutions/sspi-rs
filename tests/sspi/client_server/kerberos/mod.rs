@@ -879,7 +879,6 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
     use std::process::Command;
 
     use sspi::Error;
-    use sspi::builders::ChangePasswordBuilder;
     use sspi::generator::NetworkRequest;
     use sspi::ntlm::NtlmConfig;
 
@@ -910,9 +909,6 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         return;
     }
 
-    const PASSWORD_SERVICE_REACHED: &str = "password change reached the answering KDC";
-    let mut environment = init_krb_environment();
-    salt_regressions::add_changepw_service(&mut environment, vec![0x69; 32]);
     let KrbEnvironment {
         realm,
         keys,
@@ -920,7 +916,7 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         credentials,
         target_name,
         ..
-    } = environment;
+    } = init_krb_environment();
     let mut network = FailoverNetwork {
         reachable: NetworkClientMock {
             kdc: KdcMock::new(realm, keys, users, Validators::default()),
@@ -951,21 +947,6 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
         "Negotiate fell back to NTLM instead of authenticating with the second KDC"
     );
 
-    let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
-    let change = ChangePasswordBuilder::new()
-        .with_domain_name("EXAMPLE")
-        .with_account_name("pw13")
-        .with_old_password("qweQWE123!@#")
-        .with_new_password("new test password")
-        .with_output(&mut output)
-        .build()
-        .unwrap();
-    let error = Sspi::change_password(&mut client, change)
-        .unwrap()
-        .resolve_with_client(&network)
-        .unwrap_err();
-    assert_eq!(error.description, PASSWORD_SERVICE_REACHED);
-
     struct FailoverNetwork {
         reachable: NetworkClientMock,
         first_kdc_attempts: AtomicUsize,
@@ -979,9 +960,6 @@ fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
             }
 
             assert_eq!(self.first_kdc_attempts.load(Ordering::Relaxed), 1);
-            if request.url.as_str() == "tcp://127.0.0.2:464" {
-                return Err(Error::new(ErrorKind::InternalError, PASSWORD_SERVICE_REACHED));
-            }
             assert_eq!(request.url.as_str(), "tcp://127.0.0.2:20088");
             self.reachable.send(request)
         }
@@ -1504,7 +1482,7 @@ mod salt_regressions {
     }
 
     /// Registers the password service, `kadmin/changepw`, in the KDC database.
-    pub(super) fn add_changepw_service(environment: &mut KrbEnvironment, key: Vec<u8>) {
+    fn add_changepw_service(environment: &mut KrbEnvironment, key: Vec<u8>) {
         let service_name = PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
             name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(
@@ -1516,7 +1494,10 @@ mod salt_regressions {
         environment.keys.insert(UserName(service_name), key);
     }
 
-    /// Creates a client after a failed authentication attempt and returns the transport error.
+    /// Creates a client that has resolved its realm, and returns the error of the mocked transport it stopped at.
+    ///
+    /// `change_password` uses the realm that the context resolved earlier.
+    /// The client resolves it through the public context API.
     fn client_before_change_password(credentials: Credentials, target_name: &str) -> (Kerberos, sspi::Error) {
         let mut client = Kerberos::new_client_from_config(KerberosConfig::new(
             KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),

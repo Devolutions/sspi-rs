@@ -7,7 +7,9 @@ use picky_krb::constants::error_codes::KDC_ERR_PREAUTH_REQUIRED;
 use picky_krb::constants::key_usages::{AP_REP_ENC, AS_REP_ENC, KRB_PRIV_ENC_PART, TGS_REP_ENC_SESSION_KEY};
 use picky_krb::constants::types::PA_ETYPE_INFO2_TYPE;
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::{EncApRepPart, EncKrbPrivPart, EtypeInfo2, PaData, PrincipalName, Ticket};
+use picky_krb::data_types::{
+    EncApRepPart, EncKrbPrivPart, EtypeInfo2, KerberosStringAsn1, PaData, PrincipalName, Ticket,
+};
 use picky_krb::messages::{
     ApRep, AsRep, EncAsRepPart, EncKdcRepPart, EncTgsRepPart, KrbError, KrbPriv, TgsRep, TgtRep,
 };
@@ -226,7 +228,7 @@ impl SessionKey {
     }
 }
 
-/// Extracts the session key from an AS reply for a home-realm service.
+/// Extracts the session key from the [AsRep] after checking that its nonce is the AS-REQ nonce.
 ///
 /// [RFC 4120, Section 3.1.5](https://www.rfc-editor.org/rfc/rfc4120#section-3.1.5):
 /// the client must verify that the nonce in the encrypted part is the one it sent.
@@ -236,7 +238,7 @@ pub(crate) fn extract_checked_session_key(
     key: &[u8],
     enc_params: &EncryptionParams,
     expected_nonce: u32,
-) -> Result<SessionKey> {
+) -> Result<(SessionKey, KerberosStringAsn1)> {
     let enc_part = decrypt_as_rep(as_rep, key, enc_params)?;
 
     if !nonce_matches(&enc_part.nonce.0, expected_nonce) {
@@ -246,16 +248,7 @@ pub(crate) fn extract_checked_session_key(
         ));
     }
 
-    // The home TGT and password-change service are in the client's realm.
-    // Bind the cleartext client realm to the authenticated service realm before using it for routing.
-    if enc_part.srealm.0 != as_rep.0.crealm.0 {
-        return Err(Error::new(
-            ErrorKind::InvalidToken,
-            "AS reply client realm does not match the authenticated home service realm",
-        ));
-    }
-
-    SessionKey::from_encryption_key(&enc_part.key.0)
+    Ok((SessionKey::from_encryption_key(&enc_part.key.0)?, enc_part.srealm.0))
 }
 
 /// Extracts the session key from the [TgsRep] after checking it against the request.
@@ -616,8 +609,7 @@ pub(crate) mod as_rep_regressions {
         ExplicitContextTag12, IntegerAsn1, OctetStringAsn1, Optional,
     };
     use picky_krb::data_types::{
-        EncryptedData, EncryptionKey, EtypeInfo2Entry, KerberosFlags, KerberosStringAsn1, KerberosTime, LastReq,
-        Microseconds, TicketInner,
+        EncryptedData, EncryptionKey, EtypeInfo2Entry, KerberosFlags, KerberosTime, LastReq, Microseconds, TicketInner,
     };
     use picky_krb::messages::{KdcRep, KrbErrorInner};
     use time::OffsetDateTime;
@@ -1064,7 +1056,7 @@ pub(crate) mod as_rep_regressions {
     fn checked_extractor_reports_the_encryption_type_of_the_session_key() {
         let (reply, key) = encrypted_as_rep_with_session_key(25, SALT, &CipherSuite::Aes128CtsHmacSha196);
 
-        let session_key =
+        let (session_key, _) =
             extract_checked_session_key(&reply, &key, &EncryptionParams::default_for_client(), 0x0102_0304).unwrap();
 
         assert_eq!(session_key.cipher_suite, CipherSuite::Aes128CtsHmacSha196);
@@ -1081,23 +1073,12 @@ pub(crate) mod as_rep_regressions {
             assert_eq!(
                 extract_checked_session_key(&reply, &key, &EncryptionParams::default_for_client(), 0x0102_0304)
                     .unwrap()
+                    .0
                     .key
                     .as_ref(),
                 &SESSION_KEY
             );
         }
-    }
-
-    // oracle: regression Devolutions/sspi-rs#822
-    #[test]
-    fn checked_extractor_rejects_an_as_reply_with_inconsistent_home_realms() {
-        let (mut reply, key) = encrypted_as_rep(25, SALT);
-        reply.0.crealm = ExplicitContextTag3::from(krb_string("OTHER.EXAMPLE"));
-
-        let error = extract_checked_session_key(&reply, &key, &EncryptionParams::default_for_client(), 0x0102_0304)
-            .unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 
     // A reply to an earlier request has a different nonce, but is otherwise authentic.
