@@ -67,7 +67,7 @@ sspi = { path = "..", default-features = false, features = ["dns_resolver"] }
 csbindgen = "1.9"
 
 [dev-dependencies]
-sspi = { path = "..", features = ["__test-data"] }
+sspi = { path = "..", default-features = false, features = ["__test-data"] }
 
 [lints]
 workspace = true
