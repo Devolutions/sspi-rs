@@ -85,6 +85,8 @@ pub async fn change_password<'a>(
         &client.encryption_params,
         nonce,
     )?;
+    // UNTESTED: The password-service request must use the KDC that answered for the Negotiate alias.
+    // Check the canonical realm and the answering host on the password-service request after an expired-password logon.
     client.finish_home_as_exchange(as_rep.0.crealm.0.0.as_utf8(), service_realm.0.as_utf8());
     // The long-term key encrypted the reply, the session key has its own type.
     // The AP-REQ authenticator and the KRB-PRIV are protected with it.

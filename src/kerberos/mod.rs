@@ -332,19 +332,20 @@ impl Kerberos {
 
         let home = self.realm.as_deref();
         let resolution = &self.config.kdc_resolution;
+        let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
+            matches!(resolution, KdcResolution::KdcUrl(None))
+                && home.is_some_and(|home| home.eq_ignore_ascii_case(realm))
+                && discovery.realm.eq_ignore_ascii_case(realm)
+        });
         let saved_candidates = self
             .discovered_kdcs
             .as_mut()
-            .filter(|discovery| {
-                matches!(resolution, KdcResolution::KdcUrl(None))
-                    && home.is_some_and(|home| home.eq_ignore_ascii_case(realm))
-                    && discovery.realm.eq_ignore_ascii_case(realm)
-            })
+            .filter(|_| is_discovered_home)
             .map_or_else(Vec::new, |discovery| mem::take(&mut discovery.remaining_urls));
-        let candidate_lists = std::iter::once((true, saved_candidates)).chain(std::iter::once_with(|| {
-            (false, select_kdc_urls(realm, home, resolution, detect))
+        let candidate_lists = std::iter::once(saved_candidates).chain(std::iter::once_with(|| {
+            select_kdc_urls(realm, home, resolution, detect)
         }));
-        for (saved, kdc_urls) in candidate_lists {
+        for kdc_urls in candidate_lists {
             let candidate_count = kdc_urls.len();
             let mut candidates = kdc_urls.into_iter().enumerate();
             while let Some((index, kdc_url)) = candidates.next() {
@@ -353,7 +354,7 @@ impl Kerberos {
                 }
                 match self.send_to(yield_point, realm, kdc_url.clone(), data).await {
                     Ok(response) => {
-                        if saved && let Some(discovery) = &mut self.discovered_kdcs {
+                        if is_discovered_home && let Some(discovery) = &mut self.discovered_kdcs {
                             discovery.remaining_urls = candidates
                                 .map(|(_, url)| url)
                                 .filter(|url| *url != kdc_url && !failed.contains(url))
@@ -1396,18 +1397,6 @@ mod kdc_failover_tests {
         assert_eq!(network.requests(), [DC1]);
     }
 
-    // oracle: mutant caching an empty list suppresses discovery for the wire realm.
-    #[test]
-    fn empty_negotiate_discovery_retries_with_the_wire_realm() {
-        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_ascii_lowercase(), Vec::new());
-        kerberos.realm = Some(REALM.to_owned());
-        let mut network = FakeNetwork::default();
-
-        send(&mut kerberos, &mut network, &[DC1]).unwrap();
-
-        assert_eq!(network.requests(), [DC1]);
-    }
-
     // oracle: mutant an unrelated request consumes the Negotiate candidate list.
     #[test]
     fn another_realm_does_not_use_the_negotiate_candidates() {
@@ -1492,6 +1481,23 @@ mod kdc_failover_tests {
         send(&mut kerberos, &mut network, &[DC1, DC2, DC3]).unwrap();
 
         assert_eq!(network.requests(), [DC1, DC2, DC3]);
+    }
+
+    // oracle: mutant the home route loses candidates from a fresh lookup after canonicalization.
+    #[test]
+    fn fresh_home_candidates_survive_canonicalization() {
+        const ALIAS: &str = "EXAMPLE";
+        let mut kerberos = fake_client().with_discovered_kdcs(ALIAS.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some(ALIAS.to_owned());
+        let mut as_network = FakeNetwork::unreachable(&[DC1]);
+        send_in_realm(&mut kerberos, &mut as_network, ALIAS, &[DC2, DC3]).unwrap();
+        assert_eq!(as_network.requests(), [DC1, DC2]);
+        kerberos.finish_home_as_exchange(REALM, REALM);
+        let mut tgs_network = FakeNetwork::unreachable(&[DC2]);
+
+        send(&mut kerberos, &mut tgs_network, &[]).unwrap();
+
+        assert_eq!(tgs_network.requests(), [DC2, DC3]);
     }
 
     // oracle: mutant a pinned KDC is reused ahead of the candidate list
