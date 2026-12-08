@@ -14,7 +14,6 @@ use std::sync::{LazyLock, Mutex};
 
 use libc::c_void;
 use num_traits::{FromPrimitive, ToPrimitive};
-#[cfg(feature = "tsssp")]
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "scard")]
@@ -23,6 +22,7 @@ use sspi::builders::ChangePasswordBuilder;
 use sspi::credssp::SspiContext;
 #[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp;
+#[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
 use sspi::kerberos::config::KerberosConfig;
 use sspi::ntlm::NtlmConfig;

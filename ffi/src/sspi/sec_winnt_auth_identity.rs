@@ -10,7 +10,9 @@ pub use ffi_types::sspi::{
 };
 use ffi_types::sspi::{SecWChar, SecurityStatus};
 use libc::c_void;
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretSlice};
+#[cfg(any(target_os = "windows", feature = "tsssp"))]
+use secrecy::ExposeSecretMut;
+use secrecy::{ExposeSecret, SecretBox, SecretSlice};
 use sspi::utf16string::ZeroizedUtf16String;
 use sspi::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Utf16String, Utf16StringExt};
 #[cfg(feature = "scard")]

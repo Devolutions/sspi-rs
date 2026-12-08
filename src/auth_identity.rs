@@ -1183,6 +1183,9 @@ mod tests {
         let certificate: picky_asn1_x509::Certificate = certificate_from_pem(include_str!("../test_assets/pw11.cer"));
         let private_key_pem = include_str!("../test_assets/rsa_2048.key");
         let private_key = picky::key::PrivateKey::from_pem_str(private_key_pem).unwrap();
+        let private_key_debug = format!("{private_key:?}");
+        let pin = b"super-secret-pin";
+        let scard_pin = b"emulated-secret-pin";
         let identity = SmartCardIdentity {
             username: "user@example.com".into(),
             certificate,
@@ -1191,10 +1194,10 @@ mod tests {
             card_name: None,
             container_name: None,
             csp_name: "csp".into(),
-            pin: b"super-secret-pin".to_vec().into(),
+            pin: pin.to_vec().into(),
             private_key: Some(private_key),
             scard_type: SmartCardType::Emulated {
-                scard_pin: b"emulated-secret-pin".to_vec().into(),
+                scard_pin: scard_pin.to_vec().into(),
             },
         };
 
@@ -1202,8 +1205,11 @@ mod tests {
 
         // oracle: mutant formatting `pin`, `scard_pin`, or `private_key` without redaction in `SmartCardIdentity`'s `Debug` impl
         assert!(!debug.contains("super-secret-pin"), "{debug}");
+        assert!(!debug.contains(&format!("{pin:?}")), "{debug}");
         assert!(!debug.contains("emulated-secret-pin"), "{debug}");
+        assert!(!debug.contains(&format!("{scard_pin:?}")), "{debug}");
         assert!(!debug.contains("PRIVATE KEY"), "{debug}");
+        assert!(!debug.contains(&private_key_debug), "{debug}");
         assert!(debug.contains(r#"private_key: Some("[REDACTED]")"#), "{debug}");
     }
 }
