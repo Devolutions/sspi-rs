@@ -1,5 +1,5 @@
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::PaData;
+use picky_krb::data_types::{KerberosStringAsn1, PaData};
 use picky_krb::messages::AsRep;
 use time::OffsetDateTime;
 
@@ -143,7 +143,7 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
 
 impl AsRepSessionKeyExtractor<'_> {
     #[instrument(level = "trace", ret, skip(self))]
-    pub(super) fn session_key(&mut self, as_rep: &AsRep) -> Result<SessionKey> {
+    pub(super) fn session_key(&mut self, as_rep: &AsRep) -> Result<(SessionKey, KerberosStringAsn1)> {
         match self {
             AsRepSessionKeyExtractor::AuthIdentity {
                 salt,

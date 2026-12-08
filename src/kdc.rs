@@ -64,16 +64,14 @@ fn krb5_kdc_values_to_hosts(kdcs: &[&str]) -> Vec<String> {
     kdcs.iter().map(|host| format!("tcp://{host}")).collect()
 }
 
+fn kdc_url_override(domain: &str) -> Option<String> {
+    env::var(format!("SSPI_KDC_URL_{domain}"))
+        .or_else(|_| env::var("SSPI_KDC_URL"))
+        .ok()
+}
+
 #[instrument(ret, level = "debug")]
-pub(crate) fn detect_kdc_hosts(domain: &str) -> Vec<String> {
-    if let Ok(kdc_url) = env::var(format!("SSPI_KDC_URL_{domain}")) {
-        return vec![kdc_url];
-    }
-
-    if let Ok(kdc_url) = env::var("SSPI_KDC_URL") {
-        return vec![kdc_url];
-    }
-
+fn discover_kdc_hosts(domain: &str) -> Vec<String> {
     let kdc_hosts = detect_kdc_hosts_from_system(domain);
 
     if !kdc_hosts.is_empty() {
@@ -84,12 +82,7 @@ pub(crate) fn detect_kdc_hosts(domain: &str) -> Vec<String> {
 }
 
 pub fn detect_kdc_host(domain: &str) -> Option<String> {
-    let kdc_hosts = detect_kdc_hosts(domain);
-    if !kdc_hosts.is_empty() {
-        Some(kdc_hosts.first().unwrap().to_string())
-    } else {
-        None
-    }
+    kdc_url_override(domain).or_else(|| discover_kdc_hosts(domain).into_iter().next())
 }
 
 pub fn detect_kdc_url(domain: &str) -> Option<Url> {
@@ -101,21 +94,41 @@ pub fn detect_kdc_url(domain: &str) -> Option<Url> {
 /// Same resolution order as [`detect_kdc_host`] (`SSPI_KDC_URL_<DOMAIN>`, then the system store, then DNS SRV), but
 /// returns every candidate rather than just the first, so callers can fail over to the next KDC when one is unreachable.
 pub fn detect_kdc_urls(domain: &str) -> Vec<Url> {
-    detect_kdc_hosts(domain)
-        .iter()
-        .filter_map(|host| Url::from_str(host).ok())
-        .collect()
+    match detect_kdc_candidates(domain) {
+        KdcCandidates::Explicit(url) => vec![url],
+        KdcCandidates::Discovered(urls) => urls,
+    }
+}
+
+pub(crate) enum KdcCandidates {
+    Explicit(Url),
+    Discovered(Vec<Url>),
+}
+
+pub(crate) fn detect_kdc_candidates(domain: &str) -> KdcCandidates {
+    if let Some(url) = kdc_url_override(domain) {
+        return match Url::from_str(&url) {
+            Ok(url) => KdcCandidates::Explicit(url),
+            Err(_) => KdcCandidates::Discovered(Vec::new()),
+        };
+    }
+
+    KdcCandidates::Discovered(
+        discover_kdc_hosts(domain)
+            .into_iter()
+            .filter_map(|host| Url::from_str(&host).ok())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::detect_kdc_hosts;
+    use super::detect_kdc_host;
     #[test]
     fn test_detect_kdc() {
         if let Ok(domain) = std::env::var("TEST_KERBEROS_REALM") {
             println!("Finding KDC for {} domain", domain);
-            let kdc_hosts = detect_kdc_hosts(&domain);
-            if let Some(kdc_host) = kdc_hosts.first() {
+            if let Some(kdc_host) = detect_kdc_host(&domain) {
                 println!("KDC server: {kdc_host}");
             } else {
                 println!("No KDC server found!");

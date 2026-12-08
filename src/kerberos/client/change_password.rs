@@ -74,19 +74,20 @@ pub async fn change_password<'a>(
 
     debug!("AS exchange finished successfully.");
 
-    client.realm = Some(as_rep.0.crealm.0.to_string());
-
     let (encryption_type, salt) = extract_encryption_params_from_as_rep_with_salt(&as_rep, &preauth_salt)?;
     debug!(?encryption_type, "Negotiated encryption type");
 
     client.encryption_params.encryption_type = Some(CipherSuite::try_from(usize::from(encryption_type))?);
 
-    let session_key = extract_checked_session_key(
+    let (session_key, service_realm) = extract_checked_session_key(
         &as_rep,
         &password_key(password.as_ref(), &salt, &client.encryption_params)?,
         &client.encryption_params,
         nonce,
     )?;
+    // UNTESTED: The password-service request must use the KDC that answered for the Negotiate alias.
+    // Check the canonical realm and the answering host on the password-service request after an expired-password logon.
+    client.finish_home_as_exchange(as_rep.0.crealm.0.0.as_utf8(), service_realm.0.as_utf8());
     // The long-term key encrypted the reply, the session key has its own type.
     // The AP-REQ authenticator and the KRB-PRIV are protected with it.
     client.encryption_params.encryption_type = Some(session_key.cipher_suite);

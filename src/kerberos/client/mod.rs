@@ -401,8 +401,6 @@ pub async fn initialize_security_context<'a>(
                     } => {
                         debug!("AS exchange finished successfully");
 
-                        client.realm = Some(as_rep.0.crealm.0.to_string());
-
                         let (encryption_type, salt) =
                             extract_encryption_params_from_as_rep_with_salt(&as_rep, &preauth_salt)?;
 
@@ -438,10 +436,15 @@ pub async fn initialize_security_context<'a>(
                                 nonces,
                             },
                         };
-                        let SessionKey {
-                            key: session_key,
-                            cipher_suite: session_key_type,
-                        } = session_key_extractor.session_key(&as_rep)?;
+                        let (
+                            SessionKey {
+                                key: session_key,
+                                cipher_suite: session_key_type,
+                            },
+                            service_realm,
+                        ) = session_key_extractor.session_key(&as_rep)?;
+                        let home_realm =
+                            client.finish_home_as_exchange(as_rep.0.crealm.0.0.as_utf8(), service_realm.0.as_utf8());
                         // The long-term key encrypted the reply, the TGT session key has its own type.
                         // The TGS-REQ authenticator is protected with that key.
                         client.encryption_params.encryption_type = Some(session_key_type.clone());
@@ -474,7 +477,7 @@ pub async fn initialize_security_context<'a>(
 
                         client.state = KerberosState::Client(Box::new(KerberosClientState::TgsExchange {
                             tgs_exchange: TgsExchange::new(
-                                as_rep.0.crealm.to_string(),
+                                home_realm,
                                 as_rep.0.ticket.0.clone(),
                                 session_key,
                                 // KDC-REP that the AP_REQ authenticator (cname/crealm) for the next hop is built from.

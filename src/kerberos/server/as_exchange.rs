@@ -176,7 +176,8 @@ pub(crate) async fn request_tgt(
             "Kerberos server properties are not initialized",
         )
     })?;
-    server_props.ticket_decryption_key = Some(session_key_extractor.session_key(&as_rep)?.key);
+    let (session_key, _) = session_key_extractor.session_key(&as_rep)?;
+    server_props.ticket_decryption_key = Some(session_key.key);
 
     Ok(as_rep.0.ticket.0)
 }

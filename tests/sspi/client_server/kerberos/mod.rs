@@ -872,6 +872,100 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
     assert_eq!(client_principal.realm(), "EXAMPLE.COM");
 }
 
+#[cfg(unix)]
+// oracle: regression RDMW-24975
+#[test]
+fn negotiate_retries_discovered_kdc_before_ntlm_fallback() {
+    use std::process::Command;
+
+    use sspi::Error;
+    use sspi::generator::NetworkRequest;
+    use sspi::ntlm::NtlmConfig;
+
+    const CHILD: &str = "SSPI_TEST_KDC_FAILOVER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Set discovery configuration in a child so concurrent tests keep their own environment.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client_server::kerberos::negotiate_retries_discovered_kdc_before_ntlm_fallback",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "KRB5_CONFIG",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/test_assets/krb5-kdc-failover.conf"),
+            )
+            .env_remove("SSPI_KDC_URL")
+            .env_remove("SSPI_KDC_URL_EXAMPLE")
+            .env("SSPI_KDC_URL_EXAMPLE.COM", "tcp://127.0.0.3:30088")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let KrbEnvironment {
+        realm,
+        keys,
+        users,
+        credentials,
+        target_name,
+        ..
+    } = init_krb_environment();
+    let mut network = FailoverNetwork {
+        reachable: NetworkClientMock {
+            kdc: KdcMock::new(realm, keys, users, Validators::default()),
+        },
+        first_kdc_attempts: AtomicUsize::new(0),
+    };
+    let negotiate = Negotiate::new_client(NegotiateConfig::new(
+        Box::new(NtlmConfig::new(CLIENT_COMPUTER_NAME.into())),
+        Some("kerberos,ntlm".into()),
+        CLIENT_COMPUTER_NAME.into(),
+    ))
+    .unwrap();
+    let mut client = SspiContext::Negotiate(negotiate);
+    let mut credentials = Some(credentials.try_into().unwrap());
+    let (status, _) = initialize_security_context(
+        &mut client,
+        &mut credentials,
+        ClientRequestFlags::empty(),
+        &target_name,
+        Vec::new(),
+        &mut network,
+    );
+    assert_eq!(status, SecurityStatus::ContinueNeeded);
+    assert_eq!(network.first_kdc_attempts.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(&client, SspiContext::Negotiate(negotiate)
+            if matches!(negotiate.negotiated_protocol(), NegotiatedProtocol::Kerberos(_))),
+        "Negotiate fell back to NTLM instead of authenticating with the second KDC"
+    );
+
+    struct FailoverNetwork {
+        reachable: NetworkClientMock,
+        first_kdc_attempts: AtomicUsize,
+    }
+
+    impl NetworkClient for FailoverNetwork {
+        fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+            if request.url.as_str() == "tcp://127.0.0.1:10088" {
+                self.first_kdc_attempts.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::new(ErrorKind::NoAuthenticatingAuthority, "first KDC timed out"));
+            }
+
+            assert_eq!(self.first_kdc_attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(request.url.as_str(), "tcp://127.0.0.2:20088");
+            self.reachable.send(request)
+        }
+    }
+}
+
 fn run_spnego(
     client_flags: ClientRequestFlags,
     server_flags: ServerRequestFlags,

@@ -81,6 +81,7 @@ fn secbuffer_readonly_with_checksum() {
         iakerb_gss_transcript: Vec::new(),
         remote_guard: None,
         kdc_cache: std::collections::HashMap::new(),
+        discovered_kdcs: None,
     };
 
     // RPC header
@@ -264,6 +265,7 @@ fn integrity_only_wrap_decryption() {
         iakerb_gss_transcript: Vec::new(),
         remote_guard: None,
         kdc_cache: std::collections::HashMap::new(),
+        discovered_kdcs: None,
     };
 
     let mut buffer = token_bytes;
