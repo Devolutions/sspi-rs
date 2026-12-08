@@ -11,13 +11,15 @@ use crate::kerberos::client::generators::{
 use crate::kerberos::client::kdc::decode_kdc_reply;
 use crate::kerberos::client::referral_target_realm;
 use crate::rcg::CapturedTgt;
-use crate::{ClientRequestFlags, Error, ErrorKind, Kerberos, Result, Secret};
+use secrecy::SecretSlice;
+
+use crate::{ClientRequestFlags, Error, ErrorKind, Kerberos, Result};
 
 const MAX_REFERRAL_HOPS: usize = 10;
 
 pub(crate) enum TgsExchangeOutput<'a> {
     SendRequest((TgsReq, &'a str)),
-    Done((TgsRep, Secret<Vec<u8>>)),
+    Done((TgsRep, SecretSlice<u8>)),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,12 +28,12 @@ enum TgsExchangeState {
     TgsResponse,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TgsExchange {
     state: TgsExchangeState,
     realm: String,
     ticket: Option<Ticket>,
-    tgt_session_key: Secret<Vec<u8>>,
+    tgt_session_key: SecretSlice<u8>,
     auth_rep: KdcRep,
     additional_tickets: Option<Vec<Ticket>>,
     hops: usize,
@@ -44,7 +46,7 @@ impl TgsExchange {
     pub(crate) fn new(
         realm: String,
         ticket: Ticket,
-        tgt_session_key: Secret<Vec<u8>>,
+        tgt_session_key: SecretSlice<u8>,
         auth_rep: KdcRep,
         additional_tickets: Option<Vec<Ticket>>,
         context_requirements: ClientRequestFlags,
@@ -298,7 +300,7 @@ mod tests {
             panic!("the service ticket must complete the exchange");
         };
 
-        assert_eq!(session_key.as_ref().len(), 16);
+        assert_eq!(secrecy::ExposeSecret::expose_secret(&session_key).len(), 16);
         assert_eq!(
             client.encryption_params.encryption_type,
             Some(CipherSuite::Aes128CtsHmacSha196)

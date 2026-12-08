@@ -8,11 +8,12 @@ use dpapi_pdu::rpc::{
 use dpapi_transport::{ConnectOptions, ProxyOptions, Transport};
 use picky_asn1_x509::enveloped_data::{ContentEncryptionAlgorithmIdentifier, KeyEncryptionAlgorithmIdentifier};
 use picky_asn1_x509::{AesMode, AesParameters};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use sspi::credssp::SspiContext;
 use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::AsyncNetworkClient;
 use sspi::ntlm::NtlmConfig;
-use sspi::{AuthIdentity, Credentials, KerberosConfig, Negotiate, NegotiateConfig, Secret, Username};
+use sspi::{AuthIdentity, Credentials, KerberosConfig, Negotiate, NegotiateConfig, Username};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -197,7 +198,7 @@ struct GetKeyArgs<'server, 'a> {
     l1: i32,
     l2: i32,
     username: Username,
-    password: Secret<String>,
+    password: SecretString,
     negotiate_config: NegotiateConfig,
     network_client: &'a mut dyn AsyncNetworkClient,
 }
@@ -333,7 +334,7 @@ pub struct CryptUnprotectSecretArgs<'server, 'blob, 'username, 'a> {
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
-    pub password: Secret<String>,
+    pub password: SecretString,
     /// Client's computer name.
     pub client_computer_name: Option<String>,
     /// Network client for communicating with the KDC.
@@ -361,7 +362,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
         kerberos_config,
         network_client,
     }: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     let dpapi_blob = DpapiBlob::decode(blob)?;
     let target_sd = dpapi_blob.protection_descriptor.get_target_sd()?;
     let username = Username::parse(username)
@@ -391,7 +392,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
 /// Arguments for `n_crypt_protect_secret` function.
 pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
     /// Secret to encrypt.
-    pub data: Secret<Vec<u8>>,
+    pub data: SecretSlice<u8>,
     /// User's SID.
     pub sid: String,
     /// Root key id.
@@ -403,7 +404,7 @@ pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
-    pub password: Secret<String>,
+    pub password: SecretString,
     /// Client's computer name.
     pub client_computer_name: Option<String>,
     /// Network client for communicating with the KDC.
@@ -461,5 +462,5 @@ pub async fn n_crypt_protect_secret<T: Transport>(
 
     debug!("Successfully requested root key");
 
-    encrypt_blob(data.as_ref(), &root_key, descriptor)
+    encrypt_blob(data.expose_secret(), &root_key, descriptor)
 }

@@ -191,7 +191,7 @@ enum NegotiateState {
     Ok,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum NegotiateMode {
     Client,
     Server(Vec<AuthIdentity>),
@@ -200,7 +200,7 @@ enum NegotiateMode {
 impl NegotiateMode {
     /// Returns true if the mode is [NegotiateMode::Client].
     fn is_client(&self) -> bool {
-        self == &NegotiateMode::Client
+        matches!(self, NegotiateMode::Client)
     }
 }
 
@@ -1094,10 +1094,11 @@ mod u2u_tests {
     use picky_krb::constants::types::NT_PRINCIPAL;
     use picky_krb::crypto::CipherSuite;
     use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
+    use secrecy::SecretSlice;
 
     use super::*;
     use crate::kerberos::test_data::fake_server;
-    use crate::{AuthIdentityBuffers, KeytabIdentity, Secret, Username};
+    use crate::{AuthIdentityBuffers, KeytabIdentity, Username};
 
     fn kerberos_acceptor(identities: Vec<AuthIdentity>, user: Option<CredentialsBuffers>) -> Negotiate {
         let mut protocol = fake_server();
@@ -1128,7 +1129,7 @@ mod u2u_tests {
     fn keytab() -> Option<CredentialsBuffers> {
         Some(CredentialsBuffers::Keytab(KeytabIdentity {
             principal: Username::new_upn("host", "EXAMPLE.COM").unwrap(),
-            key: Secret::from(vec![0; 32]),
+            key: SecretSlice::from(vec![0; 32]),
             key_enctype: CipherSuite::Aes256CtsHmacSha196,
         }))
     }

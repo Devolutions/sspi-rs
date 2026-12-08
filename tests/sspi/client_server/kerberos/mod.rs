@@ -19,6 +19,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{Authenticator, EncTicketPart, KerberosStringAsn1, PrincipalName};
 use picky_krb::gss_api::{KrbMessage, MechTypeList};
 use picky_krb::messages::ApReq;
+use secrecy::{ExposeSecret, SecretSlice};
 use sspi::credssp::SspiContext;
 use sspi::kerberos::ServerProperties;
 use sspi::log_capture::LogCapture;
@@ -26,7 +27,7 @@ use sspi::network_client::NetworkClient;
 use sspi::{
     AuthIdentity, BufferType, ClientRequestFlags, Credentials, CredentialsBuffers, DataRepresentation, ErrorKind,
     KdcResolution, Kerberos, KerberosConfig, KerberosServerConfig, KeytabIdentity, Negotiate, NegotiateConfig,
-    NegotiatedProtocol, Secret, SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi, SspiImpl, Username,
+    NegotiatedProtocol, SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi, SspiImpl, Username,
 };
 use time::OffsetDateTime;
 use url::Url;
@@ -246,7 +247,7 @@ fn run_kerberos(
 
             LogCapture::record_secret(
                 "Kerberos session key",
-                client.query_context_session_key().unwrap().session_key.as_ref(),
+                client.query_context_session_key().unwrap().session_key.expose_secret(),
             );
             test_encryption(client, server);
             test_stream_buffer_encryption(client, server);
@@ -309,7 +310,12 @@ fn kerberos_auth() {
     let capture = LogCapture::start(tracing::Level::DEBUG);
     LogCapture::record_secret(
         "password",
-        credentials.to_auth_identity().unwrap().password.as_ref().as_bytes(),
+        credentials
+            .to_auth_identity()
+            .unwrap()
+            .password
+            .expose_secret()
+            .as_bytes(),
     );
 
     let ticket_decryption_key = keys[&UserName(target_service_name.clone())].clone();
@@ -417,7 +423,12 @@ fn kerberos_auth_with_environment_and_kdc(environment: KrbEnvironment, configure
     let capture = LogCapture::start(tracing::Level::DEBUG);
     LogCapture::record_secret(
         "password",
-        credentials.to_auth_identity().unwrap().password.as_ref().as_bytes(),
+        credentials
+            .to_auth_identity()
+            .unwrap()
+            .password
+            .expose_secret()
+            .as_bytes(),
     );
 
     let ticket_decryption_key = keys[&UserName(target_service_name.clone())].clone();
@@ -785,7 +796,7 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
         AcceptorCredentials::Keytab => (
             CredentialsBuffers::Keytab(KeytabIdentity {
                 principal: identity_1.username.clone(),
-                key: Secret::from(user_key),
+                key: SecretSlice::from(user_key),
                 key_enctype: CipherSuite::Aes256CtsHmacSha196,
             }),
             Vec::new(),

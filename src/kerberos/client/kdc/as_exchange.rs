@@ -13,7 +13,9 @@ use crate::kerberos::client::kdc::decode_kdc_reply;
 use crate::kerberos::pa_datas::{AsReqPaDataOptions, AsRequestNonces};
 #[cfg(feature = "scard")]
 use crate::pk_init::KeyAgreement;
-use crate::{CredentialsBuffers, Error, ErrorKind, Kerberos, Result, Secret};
+use secrecy::SecretString;
+
+use crate::{CredentialsBuffers, Error, ErrorKind, Kerberos, Result};
 
 pub(crate) enum AsExchangeOutput {
     SendRequest(AsReq),
@@ -33,7 +35,7 @@ enum AsExchangeState {
 /// On a KDC clock-skew error, retries pre-authentication once using the server
 /// time in the error. The offset is kept on the client context for subsequent
 /// TGS and AP authenticators; other errors are returned without retrying.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AsExchange {
     state: AsExchangeState,
     kdc_req_body: KdcReqBody,
@@ -44,7 +46,7 @@ pub struct AsExchange {
     // Instead of storing the `AsReqPaDataOptions` directly, we store its individual components (fields below).
     // This design avoids introducing lifetime requirement that would require huge refactoring.
     // The `AsReqPaDataOptions` is cheaply reconstructed at each step using the `build_pa_data_options` method.
-    password: Secret<String>,
+    password: SecretString,
     salt: Vec<u8>,
     #[cfg(feature = "scard")]
     key_agreement: KeyAgreement,
@@ -54,7 +56,7 @@ impl AsExchange {
     pub(crate) fn new(
         kdc_req_body: KdcReqBody,
         nonces: AsRequestNonces,
-        password: Secret<String>,
+        password: SecretString,
         salt: Vec<u8>,
         #[cfg(feature = "scard")] key_agreement: KeyAgreement,
     ) -> Self {
@@ -275,7 +277,9 @@ mod tests {
     use crate::kerberos::client::kdc::tests::as_rep_raw;
     use crate::kerberos::pa_datas::AsRequestNonces;
     use crate::kerberos::test_data::fake_client;
-    use crate::{ClientRequestFlags, Secret};
+    use secrecy::SecretString;
+
+    use crate::ClientRequestFlags;
 
     /// The exchange of `myuser@EXAMPLE.COM` with the request nonce 1.
     fn as_exchange() -> AsExchange {
@@ -302,7 +306,7 @@ mod tests {
                 #[cfg(feature = "scard")]
                 pk_authenticator: 2,
             },
-            Secret::new("password".to_owned()),
+            SecretString::from("password"),
             salt.to_vec(),
             #[cfg(feature = "scard")]
             crate::pk_init::KeyAgreement::Dh(crate::pku2u::generate_client_dh_parameters(

@@ -136,7 +136,7 @@ use crate::builders::{
     EmptyAcceptSecurityContext, EmptyAcquireCredentialsHandle, EmptyInitializeSecurityContext,
     InitializeSecurityContext,
 };
-pub use secret::{Secret, SecretPrivateKey};
+use secrecy::SecretSlice;
 
 /// Representation of SSPI-related result operation. Makes it easier to return a `Result` with SSPI-related `Error`.
 pub type Result<T> = result::Result<T, Error>;
@@ -2104,7 +2104,7 @@ pub struct ContextNames {
 /// * [SecPkgContext_SessionKey structure](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-secpkgcontext_sessionkey)
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
-    pub session_key: Secret<Vec<u8>>,
+    pub session_key: SecretSlice<u8>,
 }
 
 /// The kind of an SSPI related error. Enables to specify an error based on its type.

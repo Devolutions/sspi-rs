@@ -11,10 +11,12 @@ use picky_krb::messages::{ApRep, ApRepInner, TgtRep};
 
 use crate::kerberos::client::generators::u32_to_asn1;
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams};
-use crate::{KERBEROS_VERSION, Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{KERBEROS_VERSION, Result};
 
 pub(super) fn generate_ap_rep(
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     ctime: KerberosTime,
     cusec: Microseconds,
     seq_number: u32,
@@ -28,14 +30,18 @@ pub(super) fn generate_ap_rep(
         subkey: Optional::from(enc_params.sub_session_key.as_ref().map(|sub_key| {
             ExplicitContextTag2::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![encryption_type.into()])),
-                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(sub_key.as_ref().to_vec())),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(sub_key.expose_secret().to_vec())),
             })
         })),
         seq_number: Optional::from(Some(ExplicitContextTag3::from(u32_to_asn1(seq_number)))),
     });
 
     let cipher = encryption_type.cipher();
-    let enc_data = cipher.encrypt(session_key.as_ref(), AP_REP_ENC, &picky_asn1_der::to_vec(&enc_part)?)?;
+    let enc_data = cipher.encrypt(
+        session_key.expose_secret(),
+        AP_REP_ENC,
+        &picky_asn1_der::to_vec(&enc_part)?,
+    )?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),

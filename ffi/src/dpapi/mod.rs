@@ -12,6 +12,7 @@ use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
 use dpapi_transport::ProxyOptions;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
+use secrecy::ExposeSecret;
 use tokio::runtime::Builder;
 use url::Url;
 use uuid::Uuid;
@@ -385,13 +386,13 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             }
         };
 
-        if secret_data.as_ref().is_empty() {
+        if secret_data.expose_secret().is_empty() {
             error!("Decrypted secret is empty.");
             return NTE_INTERNAL_ERROR;
         }
 
         // SAFETY: Memory allocation is safe.
-        let secret_buf = unsafe { libc::malloc(secret_data.as_ref().len()).cast::<u8>() };
+        let secret_buf = unsafe { libc::malloc(secret_data.expose_secret().len()).cast::<u8>() };
         if secret_buf.is_null() {
             error!("Failed to allocate memory for the output DPAPI blob: blob buf pointer is NULL.");
             return NTE_NO_MEMORY;
@@ -400,8 +401,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         // SAFETY:
         // - `secret_buf` is guaranteed to be non-null due to the prior check.
         // - `secret_buf` points to allocated, properly aligned, not-empty bytes range.
-        let buf = unsafe { from_raw_parts_mut(secret_buf, secret_data.as_ref().len()) };
-        buf.copy_from_slice(secret_data.as_ref());
+        let buf = unsafe { from_raw_parts_mut(secret_buf, secret_data.expose_secret().len()) };
+        buf.copy_from_slice(secret_data.expose_secret());
 
         // SAFETY: `secret` is guaranteed to be non-null due to the prior check.
         unsafe {
@@ -410,7 +411,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
         // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *secret_len = try_execute!(secret_data.as_ref().len().try_into(), NTE_INTERNAL_ERROR);
+            *secret_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
         }
 
         ERROR_SUCCESS

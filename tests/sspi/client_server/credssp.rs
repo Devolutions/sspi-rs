@@ -9,6 +9,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncTicketPart, KerberosStringAsn1, PrincipalName};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenTarg1};
 use picky_krb::messages::TgsReq;
+use secrecy::{ExposeSecret, SecretString};
 use sspi::credssp::{
     ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, ServerMode, ServerState, TsRequest,
 };
@@ -19,7 +20,7 @@ use sspi::ntlm::NtlmConfig;
 use sspi::rcg::NtlmRedirectionNames;
 use sspi::{
     AuthIdentity, Credentials, CredentialsBuffers, ErrorKind, KdcResolution, KerberosConfig, KerberosServerConfig,
-    NegotiateConfig, Secret, Username,
+    NegotiateConfig, Username,
 };
 use url::Url;
 
@@ -62,7 +63,7 @@ fn run_credssp(
     network_client: &mut dyn NetworkClient,
 ) {
     let capture = LogCapture::start(tracing::Level::DEBUG);
-    LogCapture::record_secret("password", auth_identity.password.as_ref().as_bytes());
+    LogCapture::record_secret("password", auth_identity.password.expose_secret().as_bytes());
 
     let mut ts_request = TsRequest::default();
 
@@ -79,7 +80,11 @@ fn run_credssp(
         match server.process(ts_request).resolve_with_client(network_client).unwrap() {
             ServerState::ReplyNeeded(server_ts_request) => ts_request = server_ts_request,
             ServerState::Finished(received_auth_identity) => {
-                assert_eq!(*auth_identity, received_auth_identity);
+                assert_eq!(auth_identity.username, received_auth_identity.username);
+                assert_eq!(
+                    auth_identity.password.expose_secret(),
+                    received_auth_identity.password.expose_secret()
+                );
 
                 capture.assert_no_secrets();
                 return;
@@ -94,7 +99,7 @@ fn run_credssp(
 fn credssp_ntlm() {
     let auth_identity = AuthIdentity {
         username: Username::parse("test_user").unwrap(),
-        password: Secret::from("test_password".to_owned()),
+        password: SecretString::from("test_password"),
     };
     let credentials = Credentials::AuthIdentity(auth_identity.clone());
 
@@ -700,7 +705,7 @@ fn credssp_remote_guard_ntlm_requires_a_user_name() {
 fn credssp_negotiate_ntlm() {
     let auth_identity = AuthIdentity {
         username: Username::parse("test_user").unwrap(),
-        password: Secret::from("test_password".to_owned()),
+        password: SecretString::from("test_password"),
     };
     let credentials = Credentials::AuthIdentity(auth_identity.clone());
 
@@ -1344,12 +1349,12 @@ fn check_ntlm_redirection_names(
     assert_eq!(&response.ntlm3_response[24..32], &[1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(&response.ntlm3_response[32..40], &response.challenge_from_client);
     assert_eq!(&response.ntlm3_response[44..60], &server_name);
-    assert_eq!(response.lm_session_key.as_ref(), &[0; 8]);
+    assert_eq!(response.lm_session_key.expose_secret(), &[0; 8]);
 
     let identity = peer.credentials.to_auth_identity().unwrap();
     let password = identity
         .password
-        .as_ref()
+        .expose_secret()
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
@@ -1364,7 +1369,7 @@ fn check_ntlm_redirection_names(
     let mut session_key = hmac::Hmac::<md5::Md5>::new_from_slice(&response_key).unwrap();
     session_key.update(&expected_proof);
     assert_eq!(
-        response.user_session_key.as_ref().as_slice(),
+        response.user_session_key.expose_secret(),
         session_key.finalize().into_bytes().as_slice()
     );
     assert!(session.ntlm_available());
@@ -1378,7 +1383,7 @@ fn check_live_handoff(peer: &mut InspectingPeer, session: &mut sspi::rcg::Remote
     assert_eq!(peer.decrypt(&request), b"rdpear request");
     let response = peer.encrypt(b"rdpear response");
     assert_eq!(u64::from_be_bytes(response[8..16].try_into().unwrap()), received + 1);
-    assert_eq!(session.unwrap(&response).unwrap().as_ref(), b"rdpear response");
+    assert_eq!(session.unwrap(&response).unwrap().expose_secret(), b"rdpear response");
     let next = session.wrap(b"next rdpear request").unwrap();
     assert_eq!(u64::from_be_bytes(next[8..16].try_into().unwrap()), sent + 2);
     assert_eq!(peer.decrypt(&next), b"next rdpear request");
@@ -1594,7 +1599,7 @@ mod sspi_exchange {
             picky_asn1_der::from_bytes(&encoded.credentials.0.0).unwrap();
         assert_eq!(password.domain_name.0.0, expected.domain.to_bytes_le());
         assert_eq!(password.user_name.0.0, expected.user.to_bytes_le());
-        assert_eq!(password.password.0.0, expected.password.as_ref().0.to_bytes_le());
+        assert_eq!(password.password.0.0, expected.password.expose_secret().0.to_bytes_le());
         assert!(exchange.peer.binding_verified);
         // Kerberos clears unsupported GSS ticket delegation; CredSSP delegates the password above.
         assert_eq!(exchange.peer.gss_flags, Some(0x02));
@@ -1647,7 +1652,7 @@ mod sspi_exchange {
                     picky_asn1_der::from_bytes(&encoded.credentials.0.0).unwrap();
                 assert_eq!(password.domain_name.0.0, expected.domain.to_bytes_le());
                 assert_eq!(password.user_name.0.0, expected.user.to_bytes_le());
-                assert_eq!(password.password.0.0, expected.password.as_ref().0.to_bytes_le());
+                assert_eq!(password.password.0.0, expected.password.expose_secret().0.to_bytes_le());
             }
             assert!(exchange.requests.lock().unwrap().is_empty());
             assert_eq!(
@@ -1725,7 +1730,15 @@ mod sspi_exchange {
                 .execute(&mut exchange.client)
                 .unwrap()
                 .credentials_handle;
-            assert_ne!(exchange.credentials, other_handle);
+            assert_ne!(
+                exchange
+                    .credentials
+                    .as_ref()
+                    .unwrap()
+                    .extract_password()
+                    .expose_secret(),
+                other_handle.as_ref().unwrap().extract_password().expose_secret()
+            );
 
             exchange.client.enable_remote_guard_ntlm(names.clone()).unwrap();
             exchange.finish(false);

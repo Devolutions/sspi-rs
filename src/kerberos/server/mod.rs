@@ -34,12 +34,14 @@ use crate::kerberos::client::extractors::{decrypt_ap_rep, extract_seq_number_fro
 use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
+use secrecy::SecretSlice;
+
 use crate::kerberos::server::extractors::client_upn;
 use crate::kerberos::server::generators::generate_tgt_rep;
 use crate::utils::trim_leading_zeros;
 use crate::{
     AcceptSecurityContextResult, BufferType, CredentialsBuffers, Error, ErrorKind, Kerberos, KerberosState, Result,
-    Secret, SecurityBuffer, SecurityStatus, ServerRequestFlags, ServerResponseFlags, SspiImpl, Username,
+    SecurityBuffer, SecurityStatus, ServerRequestFlags, ServerResponseFlags, SspiImpl, Username,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -61,7 +63,7 @@ pub struct ServerProperties {
     /// Key that is used for TGS tickets decryption.
     /// It should be provided by the user during regular Kerberos auth. Or
     /// it will be established during AS exchange in the case of Kerberos U2U auth.
-    pub ticket_decryption_key: Option<Secret<Vec<u8>>>,
+    pub ticket_decryption_key: Option<SecretSlice<u8>>,
     /// Name of the Kerberos service.
     pub service_name: PrincipalName,
     /// Additional service principals this acceptor will honor, each paired
@@ -71,7 +73,7 @@ pub struct ServerProperties {
     /// AP-REQ against whichever SPN the client's ticket actually names — not
     /// just one pinned name — matching the behavior of MIT/Heimdal GSSAPI
     /// acceptors that key off the whole keytab.
-    pub additional_service_keys: Vec<(PrincipalName, Secret<Vec<u8>>)>,
+    pub additional_service_keys: Vec<(PrincipalName, SecretSlice<u8>)>,
     /// User credentials on whose behalf the TGT ticket will be requested.
     ///
     /// Keytab credentials let a keytab-only acceptor complete Kerberos user-to-user authentication.
@@ -109,7 +111,7 @@ impl ServerProperties {
         sname: &[&str],
         user: Option<CredentialsBuffers>,
         max_time_skew: Duration,
-        ticket_decryption_key: Option<Secret<Vec<u8>>>,
+        ticket_decryption_key: Option<SecretSlice<u8>>,
         authenticators_cache: Arc<Mutex<AuthenticatorsCache>>,
     ) -> Result<Self> {
         let service_names = sname
@@ -136,7 +138,7 @@ impl ServerProperties {
     /// realm) and its ticket-decryption key. The acceptor will accept an
     /// AP-REQ whose ticket names this principal in addition to the primary
     /// [`service_name`](Self::service_name).
-    pub fn add_service_key(&mut self, sname: &[&str], key: Secret<Vec<u8>>) -> Result<()> {
+    pub fn add_service_key(&mut self, sname: &[&str], key: SecretSlice<u8>) -> Result<()> {
         let service_names = sname
             .iter()
             .map(|sname| Ok(KerberosStringAsn1::from(IA5String::from_string((*sname).to_owned())?)))
@@ -156,7 +158,7 @@ impl ServerProperties {
     /// name components only (ignoring the PrincipalName `name-type`, per
     /// RFC 4120 §6.2). Returns the matching key, or `None` if no configured
     /// service principal matches.
-    pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&Secret<Vec<u8>>> {
+    pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&SecretSlice<u8>> {
         if self.service_name.name_string.0 == ticket_sname.name_string.0
             && let Some(key) = self.ticket_decryption_key.as_ref()
         {
@@ -409,7 +411,7 @@ pub async fn accept_security_context(
                     })?;
 
             let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
-            let session_key = Secret::new(ticket_enc_part.0.key.0.key_value.0.0.clone());
+            let session_key = SecretSlice::from(ticket_enc_part.0.key.0.key_value.0.0.clone());
 
             // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
             // If the INVALID flag is set in the ticket, the problem is reported as the KRB_AP_ERR_TKT_NYV error.
@@ -451,8 +453,10 @@ pub async fn accept_security_context(
             // Stock Java/Kafka GSSAPI clients always send an Authenticator subkey,
             // so dropping it makes the security-layer wrap fail the client's checksum.
             // Capture it here; the non-mutual branch below installs it as the sub-session key.
-            let authenticator_subkey: Option<Secret<Vec<u8>>> =
-                subkey.0.as_ref().map(|key| Secret::new(key.0.key_value.0.0.clone()));
+            let authenticator_subkey: Option<SecretSlice<u8>> = subkey
+                .0
+                .as_ref()
+                .map(|key| SecretSlice::from(key.0.key_value.0.0.clone()));
 
             // The ticket, not the acceptor configuration, tells the encryption type of the session key.
             // The AP-REP and the acceptor subkey follow it, and a subkey of the initiator brings its own type.
@@ -901,7 +905,7 @@ mod tests {
     fn a_keytab_service_principal_is_sent_to_the_kdc_as_an_nt_principal_with_two_components() {
         let keytab = CredentialsBuffers::Keytab(KeytabIdentity {
             principal: Username::new_down_level_logon_name("TERMSRV/host.example.com", "EXAMPLE.COM").unwrap(),
-            key: Secret::from(vec![0; 32]),
+            key: SecretSlice::from(vec![0; 32]),
             key_enctype: CipherSuite::Aes256CtsHmacSha196,
         });
         let request =
@@ -935,7 +939,7 @@ mod tests {
     fn a_keytab_principal_without_a_realm_is_rejected() {
         let keytab = CredentialsBuffers::Keytab(KeytabIdentity {
             principal: Username::parse("host").unwrap(),
-            key: Secret::from(vec![0; 32]),
+            key: SecretSlice::from(vec![0; 32]),
             key_enctype: CipherSuite::Aes256CtsHmacSha196,
         });
         let error =
@@ -1117,7 +1121,7 @@ mod tests {
 
             let mut ap_req = generate_ap_req(
                 ticket,
-                &Secret::new(key(&SESSION_KEY, &spec.cipher_suite)),
+                &SecretSlice::from(key(&SESSION_KEY, &spec.cipher_suite)),
                 &authenticator,
                 &EncryptionParams {
                     encryption_type: Some(spec.cipher_suite.clone()),
@@ -1148,7 +1152,7 @@ mod tests {
             kerberos.encryption_params.session_key = None;
             kerberos.encryption_params.sub_session_key = None;
             kerberos.server.as_mut().unwrap().ticket_decryption_key =
-                Some(Secret::new(key(&SERVICE_KEY, cipher_suite)));
+                Some(SecretSlice::from(key(&SERVICE_KEY, cipher_suite)));
 
             kerberos
         }
@@ -1241,7 +1245,7 @@ mod tests {
             assert_eq!(ap_rep.0.enc_part.0.etype.0.0, [17]);
             let enc_part = decrypt_ap_rep(
                 &ap_rep,
-                &Secret::new(key(&SESSION_KEY, &spec.cipher_suite)),
+                &SecretSlice::from(key(&SESSION_KEY, &spec.cipher_suite)),
                 &EncryptionParams {
                     encryption_type: Some(spec.cipher_suite),
                     ..EncryptionParams::default_for_client()
@@ -1343,7 +1347,7 @@ mod tests {
             let ap_rep: ApRep = picky_asn1_der::from_bytes(&ap_rep).unwrap();
             let enc_part = decrypt_ap_rep(
                 &ap_rep,
-                &Secret::new(SESSION_KEY.to_vec()),
+                &SecretSlice::from(SESSION_KEY.to_vec()),
                 &EncryptionParams::default_for_client(),
             )
             .unwrap();

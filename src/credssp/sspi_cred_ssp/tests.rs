@@ -1,6 +1,19 @@
+use secrecy::ExposeSecret;
+
 use super::*;
 use crate::ntlm::{Ntlm, NtlmConfig};
 use crate::{AuthIdentity, Kerberos, KerberosConfig, Negotiate, NegotiateConfig, Username};
+
+fn assert_auth_identity_buffers_eq(actual: Option<&CredentialsBuffers>, expected: &CredentialsBuffers) {
+    let (Some(CredentialsBuffers::AuthIdentity(actual)), CredentialsBuffers::AuthIdentity(expected)) =
+        (actual, expected)
+    else {
+        panic!("expected AuthIdentity variants");
+    };
+    assert_eq!(actual.user, expected.user);
+    assert_eq!(actual.domain, expected.domain);
+    assert_eq!(actual.password.expose_secret().0, expected.password.expose_secret().0);
+}
 
 const COMPUTER: &str = "synthetic.example.com";
 const TARGET: &str = "TERMSRV/server.example.com";
@@ -357,7 +370,7 @@ fn sspi_credssp_identity_changes_are_pre_start_only_for_remote_guard() {
                 client.target_name = captured_target.then(|| TARGET.to_owned());
                 let policy = client.remote_guard_ntlm.as_ref().map(|policy| policy.names.clone());
                 let nonce = client.nonce;
-                assert_eq!(client.auth_identity.as_ref(), Some(&original_buffers));
+                assert_auth_identity_buffers_eq(client.auth_identity.as_ref(), &original_buffers);
 
                 let result = if acquire {
                     client
@@ -376,14 +389,14 @@ fn sspi_credssp_identity_changes_are_pre_start_only_for_remote_guard() {
                     result.unwrap();
                     &replacement_buffers
                 };
-                assert_eq!(client.auth_identity.as_ref(), Some(expected));
+                assert_auth_identity_buffers_eq(client.auth_identity.as_ref(), expected);
                 let SspiContext::Negotiate(negotiate) = &client.cred_ssp_context.sspi_context else {
                     panic!("expected Negotiate")
                 };
                 let negotiate::NegotiatedProtocol::Kerberos(kerberos) = negotiate.negotiated_protocol() else {
                     panic!("expected Kerberos")
                 };
-                assert_eq!(kerberos.auth_identity.as_ref(), Some(expected));
+                assert_auth_identity_buffers_eq(kerberos.auth_identity.as_ref(), expected);
                 assert_eq!(negotiate.is_remote_guard(), mode == CredSspMode::RemoteGuard);
                 assert_eq!(client.cred_ssp_mode, mode);
                 assert_eq!(client.state, state);

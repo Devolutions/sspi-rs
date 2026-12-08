@@ -3,10 +3,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
+use core::fmt;
 
 use picky::key::{KeyKind, PrivateKey};
 use picky_asn1_x509::{PublicKey, SubjectPublicKeyInfo};
-use secret::{Secret, SecretPrivateKey};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use uuid::Uuid;
 
 use crate::cache::Cache;
@@ -84,20 +85,33 @@ pub struct Reader<'a> {
 }
 
 /// Describes smart card info used for the smart card creation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmartCardInfo<'a> {
     /// Container name which stores the certificate along with its private key.
     pub container_name: Cow<'a, str>,
     /// Smart card PIN code.
-    pub pin: Secret<Vec<u8>>,
+    pub pin: SecretSlice<u8>,
     /// DER-encoded smart card certificate.
     pub auth_cert_der: Vec<u8>,
     /// Encoded private key (pem).
-    pub auth_pk_pem: Secret<String>,
+    pub auth_pk_pem: SecretString,
     /// Private key.
-    pub auth_pk: SecretPrivateKey,
+    pub auth_pk: PrivateKey,
     /// Information about smart card reader.
     pub reader: Reader<'a>,
+}
+
+impl fmt::Debug for SmartCardInfo<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmartCardInfo")
+            .field("container_name", &self.container_name)
+            .field("pin", &self.pin)
+            .field("auth_cert_der", &self.auth_cert_der)
+            .field("auth_pk_pem", &self.auth_pk_pem)
+            .field("auth_pk", &"[REDACTED]")
+            .field("reader", &self.reader)
+            .finish()
+    }
 }
 
 impl<'a> SmartCardInfo<'a> {
@@ -134,7 +148,7 @@ impl<'a> SmartCardInfo<'a> {
             pin: pin.into(),
             auth_cert_der,
             auth_pk_pem: raw_private_key.to_string().into(),
-            auth_pk: private_key.into(),
+            auth_pk: private_key,
             reader,
         })
     }
@@ -160,7 +174,7 @@ impl<'a> SmartCardInfo<'a> {
             pin: pin.into(),
             auth_cert_der,
             auth_pk_pem: auth_pk_pem.into_owned().into(),
-            auth_pk: auth_pk.into(),
+            auth_pk,
             reader,
         }
     }
@@ -188,7 +202,7 @@ impl<'a> ScardContext<'a> {
     /// On the first call, the provided [Cache] is filled with the items that describe the emulated
     /// smart card. The subsequent calls leave the cache as is: see [CARD_CACHE_INITIALIZED].
     pub fn new(smart_card_info: SmartCardInfo<'a>, card_id: Uuid, mut cache: Box<dyn Cache>) -> WinScardResult<Self> {
-        let identity = card_identity(smart_card_info.auth_pk.as_ref())?;
+        let identity = card_identity(&smart_card_info.auth_pk)?;
         let container = encode_container_name(smart_card_info.container_name.as_ref())?;
 
         // The zero freshness counter means that any cached item revision suits us.
@@ -269,7 +283,7 @@ impl<'a> ScardContext<'a> {
         );
         // The key exchange key size in bits. The emulated smart card key is registered as the key exchange key,
         // the same as the Windows PIV minidriver does for the PIV authentication key.
-        let key_exchange_key_size_bits: [u8; 2] = match smart_card_info.auth_pk.as_ref().kind() {
+        let key_exchange_key_size_bits: [u8; 2] = match smart_card_info.auth_pk.kind() {
             // 2048 bits.
             KeyKind::Rsa => [0, 8],
             // 256 bits: the P-256 curve.
@@ -331,7 +345,6 @@ impl<'a> ScardContext<'a> {
 
             let public_key = smart_card_info
                 .auth_pk
-                .as_ref()
                 .to_public_key()
                 .expect("private key to public key");
             let public_key: &SubjectPublicKeyInfo = public_key.as_ref();
@@ -551,9 +564,9 @@ impl WinScardContext for ScardContext<'_> {
                 SmartCard::new(
                     Cow::Owned(reader_name.to_owned()),
                     self.card_id,
-                    self.smart_card_info.pin.as_ref().clone(),
+                    self.smart_card_info.pin.expose_secret().to_vec(),
                     self.smart_card_info.auth_cert_der.clone(),
-                    self.smart_card_info.auth_pk.as_ref().clone(),
+                    self.smart_card_info.auth_pk.clone(),
                 )?
                 .with_container_name(self.smart_card_info.container_name.as_ref())?,
             ),
@@ -821,5 +834,36 @@ mod tests {
         let error = init_cache(EC_P384_PRIVATE_KEY).unwrap_err();
 
         assert_eq!(ErrorKind::UnsupportedFeature, error.error_kind);
+    }
+
+    // oracle: mutant SmartCardInfo or SmartCard Debug output prints PIN or private key material
+    #[test]
+    fn smart_card_debug_output_does_not_contain_secrets() {
+        let private_key = PrivateKey::from_pem_str(EC_P256_PRIVATE_KEY).unwrap();
+        let private_key_debug = format!("{private_key:?}");
+        let info = SmartCardInfo::new(
+            "test-container".into(),
+            "Reader 0".into(),
+            b"654321".to_vec(),
+            vec![0xff; 16],
+            EC_P256_PRIVATE_KEY.into(),
+            private_key.clone(),
+        );
+        let card = SmartCard::new(
+            "Reader 0".into(),
+            Uuid::from_u128(1),
+            b"654321".to_vec(),
+            vec![0xff; 16],
+            private_key,
+        )
+        .unwrap();
+
+        for debug in [format!("{info:?}"), format!("{card:?}")] {
+            assert!(!debug.contains("654321"), "{debug}");
+            assert!(!debug.contains("54, 53, 52, 51, 50, 49"), "{debug}");
+            assert!(!debug.contains(EC_P256_PRIVATE_KEY.trim()), "{debug}");
+            assert!(!debug.contains(&private_key_debug), "{debug}");
+            assert!(debug.contains(r#"auth_pk: "[REDACTED]""#), "{debug}");
+        }
     }
 }

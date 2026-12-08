@@ -117,7 +117,9 @@ mod tests {
     };
     use crate::kerberos::EncryptionParams;
     use crate::kerberos::client::generators::generate_ap_rep;
-    use crate::{ErrorKind, Secret};
+    use secrecy::SecretSlice;
+
+    use crate::ErrorKind;
 
     fn krb_error(error_code: u32) -> KrbError {
         let string = |value: &str| KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap());
@@ -147,7 +149,7 @@ mod tests {
 
     fn ap_rep() -> picky_krb::messages::ApRep {
         generate_ap_rep(
-            &Secret::new(vec![0x22; 32]),
+            &SecretSlice::from(vec![0x22; 32]),
             vec![1],
             &EncryptionParams::default_for_client(),
         )

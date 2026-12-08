@@ -62,12 +62,14 @@ use crate::builders::FilledAcceptSecurityContext;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::generator::YieldPointLocal;
 use crate::pk_init::{DH_NONCE_LEN, Wrapper, generate_signer_info};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::pku2u::cert_utils::validation::{
     extract_signing_certificate, validate_peer_p2p_certificate, validate_server_p2p_certificate,
 };
 use crate::utils::generate_random_symmetric_key;
 use crate::{
-    AcceptSecurityContextResult, BufferType, Error, ErrorKind, KERBEROS_VERSION, Result, Secret, SecurityBuffer,
+    AcceptSecurityContextResult, BufferType, Error, ErrorKind, KERBEROS_VERSION, Result, SecurityBuffer,
     SecurityStatus, ServerResponseFlags, SspiImpl, Username,
 };
 
@@ -302,7 +304,7 @@ pub(crate) async fn accept_security_context(
                 ));
             }
             let expected_initiator_checksum = checksum_suite.hasher().checksum(
-                validated.authenticator_subkey.as_ref(),
+                validated.authenticator_subkey.expose_secret(),
                 INITIATOR_SIGN,
                 &server.negoex_messages,
             )?;
@@ -327,7 +329,7 @@ pub(crate) async fn accept_security_context(
             )
             .clone();
             let mut rng = StdRng::try_from_rng(&mut SysRng)?;
-            let acceptor_subkey: Secret<Vec<u8>> = generate_random_symmetric_key(&encryption_type, &mut rng).into();
+            let acceptor_subkey: SecretSlice<u8> = generate_random_symmetric_key(&encryption_type, &mut rng).into();
             server.encryption_params.sub_session_key = Some(acceptor_subkey.clone());
 
             let exchange_seq_number = server.next_seq_number();
@@ -355,10 +357,11 @@ pub(crate) async fn accept_security_context(
             ap_rep_exchange.encode(&mut mech_token_out)?;
             ap_rep_exchange.encode(&mut server.negoex_messages)?;
 
-            let acceptor_checksum =
-                checksum_suite
-                    .hasher()
-                    .checksum(acceptor_subkey.as_ref(), ACCEPTOR_SIGN, &server.negoex_messages)?;
+            let acceptor_checksum = checksum_suite.hasher().checksum(
+                acceptor_subkey.expose_secret(),
+                ACCEPTOR_SIGN,
+                &server.negoex_messages,
+            )?;
             let verify = Verify::new(
                 MessageType::Verify,
                 server.conversation_id,
@@ -588,7 +591,7 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
     server.dh_parameters.base = g;
     server.dh_parameters.modulus = p.clone();
     server.dh_parameters.q = q;
-    server.dh_parameters.private_key = Secret::new(server_private_key.clone());
+    server.dh_parameters.private_key = SecretSlice::from(server_private_key.clone());
     server.dh_parameters.other_public_key = Some(client_public_value.clone());
     server.dh_parameters.client_nonce = Some(
         client_nonce
@@ -777,7 +780,7 @@ struct ValidatedApReq {
     ctime: KerberosTime,
     cusec: Microseconds,
     client_time: OffsetDateTime,
-    authenticator_subkey: Secret<Vec<u8>>,
+    authenticator_subkey: SecretSlice<u8>,
     remote_seq_number: u32,
     peer_name: Username,
 }
@@ -794,14 +797,14 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
     let ticket_enc_part = &ap_req.0.ticket.0.0.enc_part.0;
     let ticket_cipher = CipherSuite::try_from(ticket_enc_part.etype.0.0.as_slice())?.cipher();
     let decoded_enc_ticket_part =
-        ticket_cipher.decrypt(ticket_key.as_ref(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
+        ticket_cipher.decrypt(ticket_key.expose_secret(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
     let enc_ticket_part: EncTicketPart = picky_asn1_der::from_bytes(&decoded_enc_ticket_part)?;
 
     let session_key = check_if_empty!(server.encryption_params.session_key.as_ref(), "session key is not set");
     let authenticator_enc_part = &ap_req.0.authenticator.0;
     let authenticator_cipher = CipherSuite::try_from(authenticator_enc_part.etype.0.0.as_slice())?.cipher();
     let decoded_authenticator = authenticator_cipher.decrypt(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         AP_REQ_AUTHENTICATOR,
         &authenticator_enc_part.cipher.0.0,
     )?;
@@ -902,7 +905,7 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
         ));
     }
 
-    let authenticator_subkey: Secret<Vec<u8>> = subkey
+    let authenticator_subkey: SecretSlice<u8> = subkey
         .0
         .as_ref()
         .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "authenticator has no subkey"))?
@@ -930,7 +933,7 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
     .cipher()
     .checksum_type();
     let expected_finished_checksum = checksum_suite.hasher().checksum(
-        authenticator_subkey.as_ref(),
+        authenticator_subkey.expose_secret(),
         KEY_USAGE_FINISHED,
         &server.gss_api_messages,
     )?;

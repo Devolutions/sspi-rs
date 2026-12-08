@@ -14,6 +14,7 @@ use picky_krb::constants::types::{
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncryptedData, EtypeInfo2Entry, KerberosStringAsn1, PaData, PaEncTsEnc};
 use picky_krb::messages::{AsRep, AsReq, KdcRep, KdcReq, KdcReqBody};
+use secrecy::ExposeSecret;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
@@ -32,7 +33,10 @@ use crate::{
 fn derive_user_key(domain_user: &DomainUser, etype: &CipherSuite) -> Result<Zeroizing<Vec<u8>>, KdcError> {
     etype
         .cipher()
-        .generate_key_from_password(domain_user.password.as_ref().as_bytes(), domain_user.salt.as_bytes())
+        .generate_key_from_password(
+            domain_user.password.expose_secret().as_bytes(),
+            domain_user.salt.as_bytes(),
+        )
         .map(Zeroizing::new)
         .map_err(|_| KdcError::InternalError("failed to generate user's key"))
 }
@@ -225,7 +229,7 @@ pub(super) fn handle_as_req(as_req: &AsReq, kdc_config: &KerberosServer) -> Resu
             client_realm: realm.clone(),
             realm,
             session_key,
-            ticket_encryption_key: kdc_config.krbtgt_key.as_ref(),
+            ticket_encryption_key: kdc_config.krbtgt_key.expose_secret(),
             ticket_encryption_etype: CipherSuite::Aes256CtsHmacSha196,
             flags: ticket_flags(&[TICKET_FLAG_INITIAL, TICKET_FLAG_PRE_AUTHENT]),
             sname,
@@ -250,15 +254,15 @@ mod tests {
     use picky_krb::data_types::KerberosTime;
 
     use super::{
-        CipherSuite, DomainUser, EncryptedData, ExplicitContextTag1, ExplicitContextTag2, IntegerAsn1, KdcError,
-        OctetStringAsn1, OffsetDateTime, Optional, PA_ENC_TIMESTAMP, PA_ENC_TIMESTAMP_KEY_USAGE, PaData, PaEncTsEnc,
-        validate_pa_data_timestamp,
+        CipherSuite, DomainUser, EncryptedData, ExplicitContextTag1, ExplicitContextTag2, ExposeSecret, IntegerAsn1,
+        KdcError, OctetStringAsn1, OffsetDateTime, Optional, PA_ENC_TIMESTAMP, PA_ENC_TIMESTAMP_KEY_USAGE, PaData,
+        PaEncTsEnc, validate_pa_data_timestamp,
     };
 
     fn encrypted_timestamp(user: &DomainUser, client_time: OffsetDateTime) -> PaData {
         let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
         let key = cipher
-            .generate_key_from_password(user.password.as_ref().as_bytes(), user.salt.as_bytes())
+            .generate_key_from_password(user.password.expose_secret().as_bytes(), user.salt.as_bytes())
             .unwrap();
         let timestamp = PaEncTsEnc {
             patimestamp: ExplicitContextTag0::from(KerberosTime::from(GeneralizedTime::from(client_time))),

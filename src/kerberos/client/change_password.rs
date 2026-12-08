@@ -20,6 +20,8 @@ use crate::kerberos::utils::serialize_message;
 use crate::kerberos::{CHANGE_PASSWORD_SERVICE_NAME, DEFAULT_ENCRYPTION_TYPE, KADMIN, server};
 use crate::network_client::NetworkProtocol;
 use crate::utils::generate_random_symmetric_key;
+use secrecy::ExposeSecret;
+
 use crate::{ClientRequestFlags, Error, ErrorKind, Kerberos, Result};
 
 /// [Kerberos Change Password and Set Password Protocols](https://datatracker.ietf.org/doc/html/rfc3244#section-2)
@@ -83,7 +85,7 @@ pub async fn change_password<'a>(
 
     let session_key = extract_checked_session_key(
         &as_rep,
-        &password_key(password.as_ref(), &salt, &client.encryption_params)?,
+        &password_key(password.expose_secret(), &salt, &client.encryption_params)?,
         &client.encryption_params,
         nonce,
     )?;
@@ -120,7 +122,7 @@ pub async fn change_password<'a>(
     let krb_priv = generate_krb_priv_request(
         as_rep.0.ticket.0,
         &session_key,
-        change_password.new_password.as_ref().as_bytes(),
+        change_password.new_password.expose_secret().as_bytes(),
         &authenticator,
         &client.encryption_params,
         seq_num,

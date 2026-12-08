@@ -54,7 +54,7 @@ fn encrypt_message_correct_computes_digest() {
     let mut context = Ntlm::new();
     context.flags.set(NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH, true);
     context.our_seq_number = TEST_SEQ_NUM;
-    context.send_signing_key = SIGNING_KEY.into();
+    context.send_signing_key = SIGNING_KEY.to_vec().into();
     context.send_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut token = [0; 100];
@@ -79,7 +79,7 @@ fn encrypt_message_correct_computes_unencrypted_digest() {
 
     let mut context = Ntlm::new();
     context.our_seq_number = TEST_SEQ_NUM;
-    context.send_signing_key = SIGNING_KEY.into();
+    context.send_signing_key = SIGNING_KEY.to_vec().into();
     context.send_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut token = [0; 100];
@@ -100,7 +100,7 @@ fn encrypt_message_correct_computes_unencrypted_digest() {
 fn encrypt_message_writes_seq_num_to_signature() {
     let mut context = Ntlm::new();
     context.our_seq_number = TEST_SEQ_NUM;
-    context.send_signing_key = SIGNING_KEY.into();
+    context.send_signing_key = SIGNING_KEY.to_vec().into();
     context.send_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut token = [0; 100];
@@ -123,7 +123,7 @@ fn decrypt_message_decrypts_data() {
     let mut context = Ntlm::new();
     context.flags.set(NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH, true);
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -148,7 +148,7 @@ fn decrypt_message_does_not_fail_on_unencrypted_signature() {
 
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -167,7 +167,7 @@ fn decrypt_message_does_not_fail_on_correct_signature() {
     let mut context = Ntlm::new();
     context.flags.set(NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH, true);
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -185,7 +185,7 @@ fn decrypt_message_does_not_fail_on_correct_signature() {
 fn decrypt_message_fails_on_incorrect_version() {
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -205,7 +205,7 @@ fn decrypt_message_fails_on_incorrect_version() {
 fn decrypt_message_fails_on_incorrect_checksum() {
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -225,7 +225,7 @@ fn decrypt_message_fails_on_incorrect_checksum() {
 fn decrypt_message_fails_on_incorrect_seq_num() {
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -245,7 +245,7 @@ fn decrypt_message_fails_on_incorrect_seq_num() {
 fn decrypt_message_fails_on_incorrect_signing_key() {
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SEALING_KEY.into();
+    context.recv_signing_key = SEALING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -263,7 +263,7 @@ fn decrypt_message_fails_on_incorrect_signing_key() {
 fn decrypt_message_fails_on_incorrect_sealing_key() {
     let mut context = Ntlm::new();
     context.remote_seq_number = TEST_SEQ_NUM;
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SIGNING_KEY));
 
     let mut encrypted_test_data = ENCRYPTED_TEST_DATA.to_vec();
@@ -282,10 +282,10 @@ fn make_signature_verified_by_verify_signature() {
     let mut sender = Ntlm::new();
     let mut reciever = Ntlm::new();
 
-    sender.send_signing_key = SIGNING_KEY.into();
+    sender.send_signing_key = SIGNING_KEY.to_vec().into();
     sender.send_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
-    reciever.recv_signing_key = SIGNING_KEY.into();
+    reciever.recv_signing_key = SIGNING_KEY.to_vec().into();
     reciever.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut plain_test_data = TEST_DATA.to_vec();
@@ -315,7 +315,7 @@ fn make_signature_verified_by_verify_signature() {
 fn verify_signature_fails_on_invalid_signature() {
     let mut context = Ntlm::new();
 
-    context.recv_signing_key = SIGNING_KEY.into();
+    context.recv_signing_key = SIGNING_KEY.to_vec().into();
     context.recv_sealing_key = Some(Rc4::new(&SEALING_KEY));
 
     let mut test_data = TEST_DATA.to_vec();
@@ -335,21 +335,27 @@ fn verify_signature_fails_on_invalid_signature() {
 }
 
 fn mic_test_pair() -> (Ntlm, Ntlm) {
+    use secrecy::{ExposeSecret, SecretSlice};
+
     let mut client = Ntlm::new();
     let mut server = Ntlm::new();
     client.flags = NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH;
     server.flags = NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH;
-    client.session_key = Some(SEALING_KEY.into());
-    server.session_key = Some(SEALING_KEY.into());
+    client.session_key = Some(SecretSlice::from(SEALING_KEY.to_vec()));
+    server.session_key = Some(SecretSlice::from(SEALING_KEY.to_vec()));
 
     client.send_signing_key = generate_signing_key(&SEALING_KEY, CLIENT_SIGN_MAGIC);
     server.recv_signing_key = client.send_signing_key.clone();
     server.send_signing_key = generate_signing_key(&SEALING_KEY, SERVER_SIGN_MAGIC);
     client.recv_signing_key = server.send_signing_key.clone();
 
-    client.send_sealing_key = Some(Rc4::new(generate_signing_key(&SEALING_KEY, CLIENT_SEAL_MAGIC).as_ref()));
+    client.send_sealing_key = Some(Rc4::new(
+        generate_signing_key(&SEALING_KEY, CLIENT_SEAL_MAGIC).expose_secret(),
+    ));
     server.recv_sealing_key = client.send_sealing_key.clone();
-    server.send_sealing_key = Some(Rc4::new(generate_signing_key(&SEALING_KEY, SERVER_SEAL_MAGIC).as_ref()));
+    server.send_sealing_key = Some(Rc4::new(
+        generate_signing_key(&SEALING_KEY, SERVER_SEAL_MAGIC).expose_secret(),
+    ));
     client.recv_sealing_key = server.send_sealing_key.clone();
 
     (client, server)
@@ -964,11 +970,13 @@ fn complete_auth_token_changes_state() {
 
 #[test]
 fn debug_output_does_not_contain_keys() {
+    use secrecy::{ExposeSecret, SecretSlice};
+
     let mut ntlm = Ntlm::new();
-    ntlm.session_key = Some(SEALING_KEY.into());
+    ntlm.session_key = Some(SecretSlice::from(SEALING_KEY.to_vec()));
     ntlm.send_signing_key = generate_signing_key(&SEALING_KEY, CLIENT_SIGN_MAGIC);
     ntlm.send_sealing_key = Some(Rc4::new(&SEALING_KEY));
-    let signing_key = ntlm.send_signing_key.as_ref().to_vec();
+    let signing_key = ntlm.send_signing_key.expose_secret().to_vec();
 
     let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret("NTLM session key", &SEALING_KEY);

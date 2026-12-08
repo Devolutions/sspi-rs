@@ -2,13 +2,14 @@ use std::fmt;
 
 use rand::rngs::StdRng;
 use time::Duration;
-use zeroize::Zeroize as _;
 
 use super::kerberos::ServerSubkeys;
 use super::key_store::KeyStore;
 use super::ntlm::NtlmCredential;
 use super::{ClientBinding, ProtectionContext, wrap};
-use crate::{Error, ErrorKind, Secret};
+use secrecy::SecretSlice;
+
+use crate::{Error, ErrorKind};
 
 /// The authenticated Remote Credential Guard session of a completed CredSSP exchange.
 ///
@@ -87,7 +88,7 @@ impl RemoteGuardSession {
 
     fn poison(&mut self) {
         self.poisoned = true;
-        self.context.key.zeroize();
+        self.context.key = SecretSlice::default();
         self.key_store = KeyStore::default();
         self.server_subkeys = ServerSubkeys::default();
         self.ntlm = None;
@@ -117,11 +118,11 @@ impl RemoteGuardSession {
     ///
     /// The token must be sealed, carry the acceptor flags, use the expected next acceptor sequence number,
     /// and pass the integrity check. Any rotation count is accepted. On failure the session is disabled.
-    pub fn unwrap(&mut self, token: &[u8]) -> crate::Result<Secret<Vec<u8>>> {
+    pub fn unwrap(&mut self, token: &[u8]) -> crate::Result<SecretSlice<u8>> {
         self.check_usable()?;
 
         match self.context.unseal(token) {
-            Ok(mut plaintext) => Ok(Secret::new(std::mem::take(&mut *plaintext))),
+            Ok(mut plaintext) => Ok(SecretSlice::from(std::mem::take(&mut *plaintext))),
             Err(error) => {
                 self.poison();
                 Err(error)
@@ -141,6 +142,6 @@ impl RemoteGuardSession {
 
     #[cfg(test)]
     pub(super) fn has_protection_key(&self) -> bool {
-        !self.context.key.as_ref().is_empty()
+        !secrecy::ExposeSecret::expose_secret(&self.context.key).is_empty()
     }
 }

@@ -7,6 +7,7 @@ use ffi_types::sspi::{
 };
 use libc::{c_ulonglong, c_void};
 use num_traits::ToPrimitive;
+use secrecy::ExposeSecret;
 use sspi::SecurityStatus::ContinueNeeded;
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
@@ -1150,7 +1151,7 @@ fn acquiring_same_user_with_different_password_does_not_replace_credentials_or_a
             .as_auth_identity()
             .unwrap()
             .password
-            .as_ref()
+            .expose_secret()
             .0,
         Utf16String::from_str("badpass")
     );
@@ -1160,7 +1161,7 @@ fn acquiring_same_user_with_different_password_does_not_replace_credentials_or_a
             .as_auth_identity()
             .unwrap()
             .password
-            .as_ref()
+            .expose_secret()
             .0,
         Utf16String::from_str("goodpass")
     );

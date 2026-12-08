@@ -4,7 +4,7 @@ use std::str;
 
 use dpapi_transport::GetSessionTokenFn;
 use ffi_types::Uuid as CUuid;
-use sspi::Secret;
+use secrecy::SecretString;
 use url::Url;
 use uuid::Uuid;
 
@@ -63,14 +63,12 @@ pub(super) unsafe fn session_token_fn(get_session_token: CGetSessionTokenFn) -> 
                 ));
             };
 
-            str::from_utf8(token_bytes)
-                .map(|token| Secret::from(token.to_owned()))
-                .map_err(|err| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        format!("session token must be UTF-8 valid data but it is not: {err:?}"),
-                    )
-                })
+            str::from_utf8(token_bytes).map(SecretString::from).map_err(|err| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("session token must be UTF-8 valid data but it is not: {err:?}"),
+                )
+            })
         })
     })
 }

@@ -186,21 +186,22 @@ impl DpapiConfig {
                 },
             ))
             .await?),
-            Command::Decrypt { blob } => Ok(Box::pin(dpapi::n_crypt_unprotect_secret::<WasmTransport>(
-                CryptUnprotectSecretArgs {
-                    blob: &blob,
-                    server: &server,
-                    proxy,
-                    username: &username,
-                    password: password.into(),
-                    client_computer_name: Some(computer_name),
-                    network_client: &mut network_client,
-                    kerberos_config,
-                },
-            ))
-            .await?
-            .as_ref()
-            .to_owned()),
+            Command::Decrypt { blob } => Ok(secrecy::ExposeSecret::expose_secret(
+                &Box::pin(dpapi::n_crypt_unprotect_secret::<WasmTransport>(
+                    CryptUnprotectSecretArgs {
+                        blob: &blob,
+                        server: &server,
+                        proxy,
+                        username: &username,
+                        password: password.into(),
+                        client_computer_name: Some(computer_name),
+                        network_client: &mut network_client,
+                        kerberos_config,
+                    },
+                ))
+                .await?,
+            )
+            .to_vec()),
         }
     }
 }

@@ -10,10 +10,9 @@ pub use ffi_types::sspi::{
 };
 use ffi_types::sspi::{SecWChar, SecurityStatus};
 use libc::c_void;
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretSlice};
 use sspi::utf16string::ZeroizedUtf16String;
-use sspi::{
-    AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Secret, Utf16String, Utf16StringExt,
-};
+use sspi::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Utf16String, Utf16StringExt};
 #[cfg(feature = "scard")]
 use sspi::{SmartCardIdentityBuffers, SmartCardType};
 #[cfg(windows)]
@@ -277,20 +276,20 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let username_data = unsafe { credentials_str_into_bytes(auth_data.user, user_length) };
-        let user = Utf16String::from_utf8_bytes(username_data.as_ref())?.to_bytes_le();
+        let user = Utf16String::from_utf8_bytes(username_data.expose_secret())?.to_bytes_le();
 
         let domain_length = auth_data.domain_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let domain_data = unsafe { credentials_str_into_bytes(auth_data.domain, domain_length) };
-        let domain = Utf16String::from_utf8_bytes(domain_data.as_ref())?.to_bytes_le();
+        let domain = Utf16String::from_utf8_bytes(domain_data.expose_secret())?.to_bytes_le();
 
         let password_length = auth_data.password_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
-        let password_data: Secret<Vec<u8>> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
+        let password_data: SecretSlice<u8> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
         let password = password_to_utf16le(&password_data)?;
 
         // Try to collect credentials for the emulated/system-provided smart card.
@@ -302,7 +301,7 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         }))
     } else {
         let auth_data = p_auth_data.cast::<SecWinntAuthIdentityA>();
@@ -316,20 +315,20 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let username_data = unsafe { credentials_str_into_bytes(auth_data.user, user_length) };
-        let user = Utf16String::from_utf8_bytes(username_data.as_ref())?.to_bytes_le();
+        let user = Utf16String::from_utf8_bytes(username_data.expose_secret())?.to_bytes_le();
 
         let domain_length = auth_data.domain_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let domain_data = unsafe { credentials_str_into_bytes(auth_data.domain, domain_length) };
-        let domain = Utf16String::from_utf8_bytes(domain_data.as_ref())?.to_bytes_le();
+        let domain = Utf16String::from_utf8_bytes(domain_data.expose_secret())?.to_bytes_le();
 
         let password_length = auth_data.password_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
-        let password_data: Secret<Vec<u8>> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
+        let password_data: SecretSlice<u8> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
         let password = password_to_utf16le(&password_data)?;
 
         // Try to collect credentials for the emulated/system-provided smart card.
@@ -341,7 +340,7 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         }))
     }
 }
@@ -408,14 +407,16 @@ pub unsafe fn auth_data_to_identity_buffers_w(
     // SAFETY:
     // - Credentials pointers can be NULL.
     // - If credentials are not NULL, then the caller is responsible for the data validity.
-    let mut user = unsafe { credentials_str_into_bytes(user.cast(), usize::try_from(user_len)? * 2) };
-    let user = core::mem::take(user.as_mut());
+    let user = unsafe { credentials_str_into_bytes(user.cast(), usize::try_from(user_len)? * 2) }
+        .expose_secret()
+        .to_vec();
     // SAFETY:
     // - Credentials pointers can be NULL.
     // - If credentials are not NULL, then the caller is responsible for the data validity.
-    let mut domain = unsafe { credentials_str_into_bytes(domain.cast(), usize::try_from(domain_len)? * 2) };
-    let domain = core::mem::take(domain.as_mut());
-    let password: Secret<Vec<u8>> =
+    let domain = unsafe { credentials_str_into_bytes(domain.cast(), usize::try_from(domain_len)? * 2) }
+        .expose_secret()
+        .to_vec();
+    let password: SecretSlice<u8> =
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
@@ -440,7 +441,7 @@ pub unsafe fn auth_data_to_identity_buffers_w(
     Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user)?,
         domain: Utf16String::from_bytes_le(domain)?,
-        password: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
     }))
 }
 
@@ -449,10 +450,12 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
 
 /// Converts a UTF-8 password to UTF-16LE. The intermediate UTF-16 string is zeroized on drop.
-fn password_to_utf16le(password: &Secret<Vec<u8>>) -> Result<Secret<Vec<u8>>> {
-    let utf16 = Secret::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(password.as_ref())?));
+fn password_to_utf16le(password: &SecretSlice<u8>) -> Result<SecretSlice<u8>> {
+    let utf16 = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(
+        password.expose_secret(),
+    )?)));
 
-    Ok(utf16.as_ref().0.to_bytes_le().into())
+    Ok(utf16.expose_secret().0.to_bytes_le().into())
 }
 
 /// Collects smart card credentials only if the smart card type is selected explicitly.
@@ -464,7 +467,7 @@ fn password_to_utf16le(password: &Secret<Vec<u8>>) -> Result<Secret<Vec<u8>>> {
 fn try_collect_smart_card_creds(
     username: Vec<u8>,
     domain: Vec<u8>,
-    pin: Secret<Vec<u8>>,
+    pin: SecretSlice<u8>,
 ) -> Result<Option<SmartCardIdentityBuffers>> {
     if std::env::var_os(SCARD_TYPE_ENV).is_none() {
         return Ok(None);
@@ -482,7 +485,7 @@ fn try_collect_smart_card_creds(
 fn collect_smart_card_creds(
     username: Vec<u8>,
     domain: Vec<u8>,
-    pin: Secret<Vec<u8>>,
+    pin: SecretSlice<u8>,
 ) -> Result<SmartCardIdentityBuffers> {
     let mut credentials = collect_smart_card_logon_creds(username, domain, pin)?;
     credentials.ca_cert = ca_cert_from_env()?;
@@ -635,7 +638,7 @@ mod ca_cert_tests {
 fn collect_smart_card_logon_creds(
     mut username: Vec<u8>,
     mut domain: Vec<u8>,
-    pin: Secret<Vec<u8>>,
+    pin: SecretSlice<u8>,
 ) -> Result<SmartCardIdentityBuffers> {
     use std::env;
 
@@ -646,7 +649,9 @@ fn collect_smart_card_logon_creds(
 
     username = U16CString::from_bytes_le_truncate(&username)?.to_bytes();
     // The PIN is truncated at the first NUL terminator and is zeroized on drop on every path.
-    let pin: Secret<ZeroizedUtf16String> = ZeroizedUtf16String::from_bytes_le_truncate(pin.as_ref())?.into();
+    let pin: SecretBox<ZeroizedUtf16String> = SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le_truncate(
+        pin.expose_secret(),
+    )?));
 
     if !username.contains(&b'@') {
         username.extend_from_slice(&[b'@', 0]);
@@ -681,7 +686,7 @@ fn collect_smart_card_logon_creds(
 
             // `card_identity` fails for the keys the emulated smart card cannot work with, so such credentials are
             // rejected here instead of during the logon.
-            let identity = card_identity(auth_pk.as_ref())?;
+            let identity = card_identity(&auth_pk)?;
 
             info!("Emulated smart card credentials have been collected. Process with scard-based logon.");
 
@@ -694,8 +699,8 @@ fn collect_smart_card_logon_creds(
                 container_name: NonEmpty::new(container_name.as_ref().into()),
                 csp_name: identity.provider_name.into(),
                 pin,
-                private_key_pem: NonEmpty::new(ZeroizedUtf16String(auth_pk_pem.as_ref().as_str().into()))
-                    .map(Secret::new),
+                private_key_pem: NonEmpty::new(ZeroizedUtf16String(auth_pk_pem.expose_secret().into()))
+                    .map(|v| SecretBox::new(Box::new(v))),
                 scard_type: SmartCardType::Emulated { scard_pin },
             })
         }
@@ -874,7 +879,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
 
     let mut username = vec![0_u8; username_len.try_into()?];
     let mut domain = vec![0_u8; domain_len.try_into()?];
-    let mut password = Secret::new(vec![0_u8; password_len.try_into()?]);
+    let mut password = SecretBox::new(Box::new(vec![0_u8; password_len.try_into()?]));
 
     // Knowing the actual sizes, we can unpack credentials into prepared buffers.
     //
@@ -888,7 +893,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
             &mut username_len,
             Some(PSTR::from_raw(domain.as_mut_ptr().cast())),
             Some(&mut domain_len),
-            Some(PSTR::from_raw(password.as_mut().as_mut_ptr().cast())),
+            Some(PSTR::from_raw(password.expose_secret_mut().as_mut_ptr().cast())),
             &mut password_len,
         )
     };
@@ -929,9 +934,9 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
     // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
     // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
     // So, password data is a C string and we need to delete the NULL terminator.
-    password.as_mut().pop();
-    let password = str::from_utf8(password.as_ref())?;
-    auth_identity_buffers.password = ZeroizedUtf16String(Utf16String::from_str(password)).into();
+    password.expose_secret_mut().pop();
+    let password = str::from_utf8(password.expose_secret())?;
+    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str(password))));
 
     Ok(CredentialsBuffers::AuthIdentity(auth_identity_buffers))
 }
@@ -946,7 +951,7 @@ pub fn unpack_sec_winnt_auth_identity_ex2_w(_p_auth_data: *const c_void) -> Resu
 
 #[cfg(all(feature = "scard", target_os = "windows"))]
 #[instrument(level = "trace", ret)]
-fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> Result<CredentialsBuffers> {
+fn handle_smart_card_creds(mut username: Vec<u8>, password: SecretSlice<u8>) -> Result<CredentialsBuffers> {
     use std::ptr::null_mut;
 
     use sspi::credssp::NStatusCode;
@@ -1011,7 +1016,7 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> 
         certificate: raw_certificate.try_into()?,
         ca_cert: ca_cert_from_env()?,
         reader_name: reader_name.into(),
-        pin: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+        pin: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         username: Utf16String::from_bytes_le(username)?,
         card_name: None,
         container_name: NonEmpty::new(key_container_name.into()),
@@ -1117,7 +1122,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
 
     let mut username = vec![0_u8; usize::try_from(username_len)? * 2];
     let mut domain = vec![0_u8; usize::try_from(domain_len)? * 2];
-    let mut password = Secret::new(vec![0_u8; usize::try_from(password_len)? * 2]);
+    let mut password = SecretBox::new(Box::new(vec![0_u8; usize::try_from(password_len)? * 2]));
 
     // SAFETY: `p_auth_data` is guaranteed to be non-null due to the prior check.
     let result = unsafe {
@@ -1129,7 +1134,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
             &mut username_len,
             Some(PWSTR::from_raw(domain.as_mut_ptr().cast())),
             Some(&mut domain_len),
-            Some(PWSTR::from_raw(password.as_mut().as_mut_ptr().cast())),
+            Some(PWSTR::from_raw(password.expose_secret_mut().as_mut_ptr().cast())),
             &mut password_len,
         )
     };
@@ -1150,10 +1155,10 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
         // The `handle_smart_card_creds` function expects credentials in a form of raw wide strings without NULL-terminator bytes.
         // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
         // So, password data is a wide C string and we need to delete the NULL terminator.
-        let new_len = password.as_ref().len() - 2;
-        password.as_mut().truncate(new_len);
+        let new_len = password.expose_secret().len().saturating_sub(2);
+        let truncated = SecretSlice::from(password.expose_secret().get(..new_len).unwrap_or_default().to_vec());
 
-        return handle_smart_card_creds(username, password);
+        return handle_smart_card_creds(username, truncated);
     }
 
     let mut auth_identity_buffers = AuthIdentityBuffers::default();
@@ -1183,7 +1188,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
     if let Some(scard_creds) = try_collect_smart_card_creds(
         auth_identity_buffers.user.to_bytes_le(),
         auth_identity_buffers.domain.to_bytes_le(),
-        password.clone(),
+        SecretSlice::from(password.expose_secret().clone()),
     )? {
         return Ok(CredentialsBuffers::SmartCard(scard_creds));
     }
@@ -1191,7 +1196,9 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
     // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
     // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
     // So, password data is a wide C string and we need to delete the NULL terminator.
-    auth_identity_buffers.password = ZeroizedUtf16String::from_bytes_le_truncate(password.as_ref())?.into();
+    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le_truncate(
+        password.expose_secret(),
+    )?));
 
     Ok(CredentialsBuffers::AuthIdentity(auth_identity_buffers))
 }

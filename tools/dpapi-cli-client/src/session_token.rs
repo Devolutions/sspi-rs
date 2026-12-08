@@ -4,8 +4,8 @@ use std::io::{Error, Result};
 use std::pin::Pin;
 
 use reqwest::Client;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use sspi::Secret;
 use url::Url;
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ struct TokenResponse {
 /// Parameters:
 /// * `session_id` - connection session id.
 /// * `destination` - target RPC server address.
-pub fn get_session_token(session_id: Uuid, destination: Url) -> Pin<Box<dyn Future<Output = Result<Secret<String>>>>> {
+pub fn get_session_token(session_id: Uuid, destination: Url) -> Pin<Box<dyn Future<Output = Result<SecretString>>>> {
     let connection_url = Url::parse(&env::var("DG_CONNECTION_URL").unwrap()).unwrap();
 
     Box::pin(async move {
@@ -50,6 +50,6 @@ pub fn get_session_token(session_id: Uuid, destination: Url) -> Pin<Box<dyn Futu
             .await
             .map_err(Error::other)?;
 
-        Ok(Secret::from(token))
+        Ok(SecretString::from(token))
     })
 }

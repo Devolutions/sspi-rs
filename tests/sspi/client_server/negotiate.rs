@@ -1,11 +1,12 @@
+use secrecy::SecretString;
 use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
-    DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, Secret, SecurityBuffer,
-    SecurityStatus, ServerRequestFlags, Sspi, Username,
+    DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, SecurityBuffer, SecurityStatus,
+    ServerRequestFlags, Sspi, Username,
 };
 
 use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
@@ -23,7 +24,7 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
     };
     let credentials = Credentials::AuthIdentity(AuthIdentity {
         username: Username::parse(username).unwrap(),
-        password: Secret::from(password.to_owned()),
+        password: SecretString::from(password),
     });
 
     let mut client = SspiContext::Negotiate(

@@ -14,6 +14,8 @@ use std::sync::{LazyLock, Mutex};
 
 use libc::c_void;
 use num_traits::{FromPrimitive, ToPrimitive};
+#[cfg(feature = "tsssp")]
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "scard")]
 use sspi::SmartCardType;
@@ -21,13 +23,12 @@ use sspi::builders::ChangePasswordBuilder;
 use sspi::credssp::SspiContext;
 #[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp;
-#[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
 use sspi::kerberos::config::KerberosConfig;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     CertContext, ClientRequestFlags, ConnectionInfo, Credentials, CredentialsBuffers, DataRepresentation, Error,
-    ErrorKind, KdcResolution, Kerberos, Negotiate, NegotiateConfig, Ntlm, PackageInfo, Result, Secret, Sspi, SspiImpl,
+    ErrorKind, KdcResolution, Kerberos, Negotiate, NegotiateConfig, Ntlm, PackageInfo, Result, Sspi, SspiImpl,
     StreamSizes, U16CString, Utf16String, Utf16StringExt, kerberos, negotiate, ntlm, pku2u,
 };
 #[cfg(target_os = "windows")]
@@ -296,7 +297,7 @@ impl CredentialsHandle {
                 hasher.update([0]);
                 add_bytes(&mut hasher, identity.user.as_bytes_le());
                 add_bytes(&mut hasher, identity.domain.as_bytes_le());
-                add_bytes(&mut hasher, identity.password.as_ref().0.as_bytes_le());
+                add_bytes(&mut hasher, identity.password.expose_secret().0.as_bytes_le());
             }
             #[cfg(feature = "scard")]
             CredentialsBuffers::SmartCard(identity) => {
@@ -314,17 +315,17 @@ impl CredentialsHandle {
                 }
                 add_bytes(&mut hasher, identity.reader_name.as_bytes_le());
                 add_bytes(&mut hasher, identity.csp_name.as_bytes_le());
-                add_bytes(&mut hasher, identity.pin.as_ref().0.as_bytes_le());
+                add_bytes(&mut hasher, identity.pin.expose_secret().0.as_bytes_le());
                 if let Some(key) = &identity.private_key_pem {
                     hasher.update([1]);
-                    add_bytes(&mut hasher, key.as_ref().as_ref().0.as_bytes_le());
+                    add_bytes(&mut hasher, key.expose_secret().as_ref().0.as_bytes_le());
                 } else {
                     hasher.update([0]);
                 }
                 match &identity.scard_type {
                     SmartCardType::Emulated { scard_pin } => {
                         hasher.update([0]);
-                        add_bytes(&mut hasher, scard_pin.as_ref());
+                        add_bytes(&mut hasher, scard_pin.expose_secret());
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     SmartCardType::SystemProvided { pkcs11_module_path } => {
@@ -338,7 +339,7 @@ impl CredentialsHandle {
             CredentialsBuffers::Keytab(identity) => {
                 hasher.update([2]);
                 add_bytes(&mut hasher, identity.principal.inner().as_bytes());
-                add_bytes(&mut hasher, identity.key.as_ref());
+                add_bytes(&mut hasher, identity.key.expose_secret());
                 add_bytes(&mut hasher, format!("{:?}", identity.key_enctype).as_bytes());
             }
         }
@@ -1226,7 +1227,7 @@ unsafe fn query_context_attributes_common(
             }
             SECPKG_ATTR_SESSION_KEY => {
                 let session_key = try_execute!(sspi_context.query_context_session_key()).session_key;
-                let session_key_len = session_key.as_ref().len();
+                let session_key_len = session_key.expose_secret().len();
 
                 let sec_pkg_context_session_key = p_buffer.cast::<SecPkgContextSessionKey>();
 
@@ -1245,14 +1246,14 @@ unsafe fn query_context_attributes_common(
                 }
 
                 // SAFETY:
-                // - `session_key.as_ref().as_ptr()` pointer is valid for reads of `session_key_len` bytes,
-                //   because it is Rust-allocated vector of u8 values with size of `session_key_len`.
+                // - `session_key.expose_secret().as_ptr()` pointer is valid for reads of `session_key_len` bytes,
+                //   because it is Rust-allocated slice of u8 values with size of `session_key_len`.
                 // - `sec_pkg_context_session_key_ptr` is valid for writes of `session_key_len` bytes.
                 // - `session_key` and memory behind `sec_pkg_context_session_key_ptr` are properly-aligned.
                 // - `session_key` and memory behind `sec_pkg_context_session_key_ptr` do not overlap,
                 //   because they are allocated separately.
                 unsafe {
-                    copy_nonoverlapping(session_key.as_ref().as_ptr(), buf, session_key_len);
+                    copy_nonoverlapping(session_key.expose_secret().as_ptr(), buf, session_key_len);
                 }
 
                 // SAFETY:
@@ -1892,22 +1893,22 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_account_name` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_account_name) }.to_string().map_err(Error::from)
         );
-        let mut password = Secret::new(try_execute!(
+        let mut password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_old_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_old_password` contains a valid null-terminator at the end of string.
             // - The memory region `psz_old_password` points to is valid for reads of `u16` code units up to and including null-terminator.
             // - `psz_old_password` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_old_password) }.to_string().map_err(Error::from)
-        ));
-        let mut new_password = Secret::new(try_execute!(
+        )));
+        let mut new_password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_new_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_new_password` contains a valid null-terminator at the end of string.
             // - The memory region `psz_new_password` points to is valid for reads of `u16` code units up to and including null-terminator.
             // - `psz_new_password` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_new_password) }.to_string().map_err(Error::from)
-        ));
+        )));
 
         // SAFETY:
         // * `security_package_name' is a `String`.
@@ -1921,8 +1922,8 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
                 security_package_name.as_mut_ptr().cast(),
                 domain.as_mut_ptr().cast(),
                 username.as_mut_ptr().cast(),
-                password.as_mut().as_mut_ptr().cast(),
-                new_password.as_mut().as_mut_ptr().cast(),
+                password.expose_secret_mut().as_mut_ptr().cast(),
+                new_password.expose_secret_mut().as_mut_ptr().cast(),
                 b_impersonating,
                 dw_reserved,
                 p_output,

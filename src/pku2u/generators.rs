@@ -37,7 +37,9 @@ use crate::kerberos::client::generators::{
     AuthenticatorChecksumExtension, ChecksumOptions, EncKey, GenerateAuthenticatorOptions, MAX_MICROSECONDS,
 };
 use crate::pk_init::DhParameters;
-use crate::{Error, ErrorKind, KERBEROS_VERSION, Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind, KERBEROS_VERSION, Result};
 
 /// [The PKU2U Realm Name](https://datatracker.ietf.org/doc/html/draft-zhu-pku2u-09#section-3)
 /// The PKU2U realm name is defined as a reserved Kerberos realm name, and it has the value of "WELLKNOWN:PKU2U".
@@ -202,7 +204,7 @@ pub(super) fn generate_server_dh_parameters(rng: &mut StdRng) -> Result<DhParame
         base: Vec::new(),
         modulus: Vec::new(),
         q: Vec::new(),
-        private_key: Secret::new(Vec::new()),
+        private_key: SecretSlice::default(),
         other_public_key: None,
         server_nonce: Some(server_nonce),
         client_nonce: None,
@@ -212,7 +214,7 @@ pub(super) fn generate_server_dh_parameters(rng: &mut StdRng) -> Result<DhParame
 pub fn generate_client_dh_parameters(rng: &mut StdRng) -> DhParameters {
     let (p, g, q) = get_default_parameters();
 
-    let private_key = Secret::new(generate_private_key(&q, rng).expect("infallible"));
+    let private_key = SecretSlice::from(generate_private_key(&q, rng).expect("infallible"));
 
     let mut client_nonce = [0; RANDOM_ARRAY_SIZE];
     rng.fill_bytes(&mut client_nonce);
@@ -364,7 +366,7 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
         subkey: Optional::from(sub_key.map(|EncKey { key_type, key_value }| {
             ExplicitContextTag6::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![key_type.into()])),
-                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value.as_ref().clone())),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value.expose_secret().to_vec())),
             })
         })),
         seq_number: Optional::from(seq_num.map(|seq_num| {
@@ -379,11 +381,11 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
 /// as the acceptor's starting GSS sequence number and `subkey` as the negotiated acceptor sub-session key.
 #[instrument(level = "trace", skip(session_key, subkey), ret)]
 pub(super) fn generate_ap_rep(
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     ctime: KerberosTime,
     cusec: Microseconds,
     seq_number: u32,
-    subkey: &Secret<Vec<u8>>,
+    subkey: &SecretSlice<u8>,
     encryption_type: &CipherSuite,
 ) -> Result<ApRep> {
     let enc_ap_rep_part = EncApRepPart::from(EncApRepPartInner {
@@ -391,7 +393,7 @@ pub(super) fn generate_ap_rep(
         cusec: ExplicitContextTag1::from(cusec),
         subkey: Optional::from(Some(ExplicitContextTag2::from(EncryptionKey {
             key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![encryption_type.into()])),
-            key_value: ExplicitContextTag1::from(OctetStringAsn1::from(subkey.as_ref().clone())),
+            key_value: ExplicitContextTag1::from(OctetStringAsn1::from(subkey.expose_secret().to_vec())),
         }))),
         // Older clients' `extract_seq_number_from_ap_rep` required exactly 4 bytes (`u32::from_be_bytes`),
         // so this stays the full-width, non-minimized encoding — not `from_bytes_be_unsigned`,
@@ -403,7 +405,8 @@ pub(super) fn generate_ap_rep(
 
     let cipher = encryption_type.cipher();
     let encoded_enc_ap_rep_part = picky_asn1_der::to_vec(&enc_ap_rep_part)?;
-    let encrypted_enc_ap_rep_part = cipher.encrypt(session_key.as_ref(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
+    let encrypted_enc_ap_rep_part =
+        cipher.encrypt(session_key.expose_secret(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),

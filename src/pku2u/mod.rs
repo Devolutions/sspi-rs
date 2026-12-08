@@ -58,6 +58,8 @@ use crate::pk_init::{
 };
 use crate::pku2u::cert_utils::validation::validate_peer_p2p_certificate;
 use crate::pku2u::extractors::{extract_krb_rep, extract_krb_result, extract_session_key_and_nonce_from_as_rep};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::pku2u::generators::generate_as_req_username_from_certificate;
 use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{generate_random_symmetric_key, get_encryption_key, save_decrypted_data};
@@ -65,8 +67,8 @@ use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, AuthIdentityBuffers, BufferType,
     CertContext, CertEncodingType, CertTrustErrorStatus, CertTrustInfoStatus, CertTrustStatus, ClientResponseFlags,
     ContextNames, ContextSizes, CredentialUse, DecryptionFlags, EncryptionFlags, Error, ErrorKind,
-    InitializeSecurityContextResult, PackageCapabilities, PackageInfo, Result, Secret, SecurityBuffer,
-    SecurityBufferRef, SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
+    InitializeSecurityContextResult, PackageCapabilities, PackageInfo, Result, SecurityBuffer, SecurityBufferRef,
+    SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
 };
 
 pub const PKG_NAME: &str = "pku2u";
@@ -154,7 +156,7 @@ pub struct Pku2u {
     // the AS-REP. Generated fresh when the acceptor builds the AS-REP and kept only so the acceptor
     // can later decrypt that same Ticket out of the initiator's AP-REQ. Never set for the client role
     // and never shared with the initiator (the Ticket is opaque to it).
-    ticket_encryption_key: Option<Secret<Vec<u8>>>,
+    ticket_encryption_key: Option<SecretSlice<u8>>,
 }
 
 impl Pku2u {
@@ -760,7 +762,7 @@ impl Sspi for Pku2u {
                 });
             to_sign.extend_from_slice(&wrap_token.header());
 
-            let checksum = checksum_sha_aes(key.as_ref(), key_usage, &to_sign, &aes_size)?;
+            let checksum = checksum_sha_aes(key.expose_secret(), key_usage, &to_sign, &aes_size)?;
             let checksum_len = u16::try_from(checksum.len())?;
             let mut payload = plaintext;
             payload.extend_from_slice(&checksum);
@@ -784,7 +786,7 @@ impl Sspi for Pku2u {
                 mut encrypted,
                 confounder,
                 ki: _,
-            } = cipher.encrypt_no_checksum(key.as_ref(), key_usage, &payload)?;
+            } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
 
             let mut to_sign =
                 SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut data, buffer| {
@@ -794,7 +796,7 @@ impl Sspi for Pku2u {
             to_sign.resize(to_sign.len() + usize::from(wrap_token.ec), 0);
             to_sign.extend_from_slice(&wrap_token.header());
 
-            encrypted.extend_from_slice(&cipher.encryption_checksum(key.as_ref(), key_usage, &to_sign)?);
+            encrypted.extend_from_slice(&cipher.encryption_checksum(key.expose_secret(), key_usage, &to_sign)?);
             encrypted.rotate_right(usize::from(RRC + wrap_token.ec));
             wrap_token.rrc = RRC;
             wrap_token.set_checksum(encrypted);
@@ -854,9 +856,9 @@ impl Sspi for Pku2u {
                     "PKU2U integrity-only Wrap tokens require an AES session key",
                 )
             })?;
-            decrypt_integrity_only_wrap(&wrap_token, key.as_ref(), &aes_size, key_usage, message)?
+            decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message)?
         } else {
-            decrypt_sealed_wrap(&wrap_token, key.as_ref(), key_usage, message, cipher.as_ref())?
+            decrypt_sealed_wrap(&wrap_token, key.expose_secret(), key_usage, message, cipher.as_ref())?
         };
         self.remote_gss_seq_number = self.remote_gss_seq_number.wrapping_add(1);
 
@@ -1275,7 +1277,7 @@ impl Pku2u {
 
                 let session_key = generate_key(
                     check_if_empty!(self.dh_parameters.other_public_key.as_ref(), "dh public key is not set"),
-                    self.dh_parameters.private_key.as_ref(),
+                    self.dh_parameters.private_key.expose_secret(),
                     &self.dh_parameters.modulus,
                     Some(DhNonce {
                         client_nonce: check_if_empty!(
@@ -1463,7 +1465,7 @@ impl Pku2u {
                         self.encryption_params.sub_session_key.as_ref(),
                         "sub-session key is not set"
                     )
-                    .as_ref(),
+                    .expose_secret(),
                     ACCEPTOR_SIGN,
                     &self.negoex_messages,
                 )?;
@@ -1568,6 +1570,7 @@ mod tests {
     use picky_krb::negoex::{NegoexMessage, RANDOM_ARRAY_SIZE};
     use rand::rngs::{StdRng, SysRng};
     use rand_core::{Rng as _, SeedableRng as _};
+    use secrecy::ExposeSecret;
     use uuid::Uuid;
 
     use super::generators::{
@@ -2218,12 +2221,22 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
 
         // Both sides now agree on the same session key and sub-session key.
         assert_eq!(
-            client.encryption_params.session_key.as_ref().unwrap().as_ref(),
-            server.encryption_params.session_key.as_ref().unwrap().as_ref()
+            client.encryption_params.session_key.as_ref().unwrap().expose_secret(),
+            server.encryption_params.session_key.as_ref().unwrap().expose_secret()
         );
         assert_eq!(
-            client.encryption_params.sub_session_key.as_ref().unwrap().as_ref(),
-            server.encryption_params.sub_session_key.as_ref().unwrap().as_ref()
+            client
+                .encryption_params
+                .sub_session_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            server
+                .encryption_params
+                .sub_session_key
+                .as_ref()
+                .unwrap()
+                .expose_secret()
         );
 
         // Sealed Wrap, initiator -> acceptor.

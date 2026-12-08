@@ -1,11 +1,12 @@
+use secrecy::{ExposeSecret, SecretString};
 use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
-    DataRepresentation, EncryptionFlags, InitializeSecurityContextResult, Ntlm, Secret, SecurityBuffer,
-    SecurityBufferFlags, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, Username,
+    DataRepresentation, EncryptionFlags, InitializeSecurityContextResult, Ntlm, SecurityBuffer, SecurityBufferFlags,
+    SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, Username,
 };
 
 use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
@@ -50,7 +51,7 @@ fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, passw
 
     let credentials = Credentials::AuthIdentity(AuthIdentity {
         username: Username::parse(username).unwrap(),
-        password: Secret::from(password.to_owned()),
+        password: SecretString::from(password),
     });
 
     let mut client = SspiContext::Ntlm(Ntlm::with_config(config.clone()));
@@ -112,7 +113,7 @@ fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, passw
         if status == SecurityStatus::Ok {
             LogCapture::record_secret(
                 "NTLM session key",
-                client.query_context_session_key().unwrap().session_key.as_ref(),
+                client.query_context_session_key().unwrap().session_key.expose_secret(),
             );
             test_encryption(&mut client, &mut server);
             test_stream_buffer_encryption(&mut client, &mut server);

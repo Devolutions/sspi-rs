@@ -15,7 +15,9 @@ use crate::kerberos::encryption_params::EncryptionParams;
 use crate::pk_init::{
     GenerateAsPaDataOptions as SmartCardPaDataOptions, generate_pa_datas_for_as_req_at as generate_private_key_based_at,
 };
-use crate::{Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+
+use crate::Result;
 
 // PA-DATAs are very different for the Kerberos logon using username+password and smart card.
 // This enum provides a unified way to generate PA-DATAs based on the provided options.
@@ -117,12 +119,12 @@ pub struct AsRequestNonces {
 pub(super) enum AsRepSessionKeyExtractor<'a> {
     AuthIdentity {
         salt: &'a str,
-        password: &'a Secret<String>,
+        password: &'a SecretString,
         enc_params: &'a EncryptionParams,
         nonces: AsRequestNonces,
     },
     Keytab {
-        key: &'a Secret<Vec<u8>>,
+        key: &'a SecretSlice<u8>,
         enc_params: &'a EncryptionParams,
         nonces: AsRequestNonces,
     },
@@ -151,7 +153,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 enc_params,
                 nonces,
             } => {
-                let key = password_key(password.as_ref(), salt, enc_params)?;
+                let key = password_key(password.expose_secret(), salt, enc_params)?;
 
                 extract_checked_session_key(as_rep, &key, enc_params, nonces.kdc_req)
             }
@@ -159,7 +161,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 key,
                 enc_params,
                 nonces,
-            } => extract_checked_session_key(as_rep, key.as_ref(), enc_params, nonces.kdc_req),
+            } => extract_checked_session_key(as_rep, key.expose_secret(), enc_params, nonces.kdc_req),
             #[cfg(feature = "scard")]
             AsRepSessionKeyExtractor::SmartCard {
                 key_agreement,
@@ -215,7 +217,7 @@ impl AsRepSessionKeyExtractor<'_> {
 
                         generate_key(
                             check_if_empty!(dh_parameters.other_public_key.as_ref(), "dh public key is not set"),
-                            dh_parameters.private_key.as_ref(),
+                            dh_parameters.private_key.expose_secret(),
                             &dh_parameters.modulus,
                             Some(DhNonce {
                                 client_nonce: check_if_empty!(

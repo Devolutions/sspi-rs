@@ -11,7 +11,7 @@ use dpapi_core::{
     OtherErr, ReadCursor, StaticName, WriteCursor, cast_int, cast_length, compute_padding, decode_uuid, encode_uuid,
     ensure_size, read_padding, write_padding,
 };
-use secret::Secret;
+use secrecy::{ExposeSecret, SecretSlice};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -838,10 +838,15 @@ impl DecodeOwned for KeyIdentifier {
     }
 }
 
+#[cfg(feature = "arbitrary")]
+fn arbitrary_secret_slice(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<SecretSlice<u8>> {
+    u.arbitrary::<Vec<u8>>().map(SecretSlice::from)
+}
+
 /// [Group Key Envelope](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/192c061c-e740-4aa0-ab1d-6954fb3e58f7)
 ///
 /// The following specifies the format and field descriptions for the Group Key Envelope structure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct GroupKeyEnvelope {
     /// A 32-bit unsigned integer. Bit 31 (LSB) MUST be set to 1 when this structure is being used to
@@ -882,10 +887,34 @@ pub struct GroupKeyEnvelope {
     /// This field MUST be the forest name of the server in DNS format.
     pub forest_name: String,
     /// An L1 seed key ADM element in binary form.
-    pub l1_key: Secret<Vec<u8>>,
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = arbitrary_secret_slice))]
+    pub l1_key: SecretSlice<u8>,
     /// The L2 seed key ADM element or the group public key ADM element with group key identifier in binary form.
-    pub l2_key: Secret<Vec<u8>>,
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = arbitrary_secret_slice))]
+    pub l2_key: SecretSlice<u8>,
 }
+
+impl PartialEq for GroupKeyEnvelope {
+    fn eq(&self, other: &Self) -> bool {
+        self.flags == other.flags
+            && self.l0 == other.l0
+            && self.l1 == other.l1
+            && self.l2 == other.l2
+            && self.root_key_identifier == other.root_key_identifier
+            && self.kdf_alg == other.kdf_alg
+            && self.kdf_parameters == other.kdf_parameters
+            && self.secret_algorithm == other.secret_algorithm
+            && self.secret_parameters == other.secret_parameters
+            && self.private_key_length == other.private_key_length
+            && self.public_key_length == other.public_key_length
+            && self.domain_name == other.domain_name
+            && self.forest_name == other.forest_name
+            && self.l1_key.expose_secret() == other.l1_key.expose_secret()
+            && self.l2_key.expose_secret() == other.l2_key.expose_secret()
+    }
+}
+
+impl Eq for GroupKeyEnvelope {}
 
 impl GroupKeyEnvelope {
     // The following magic value is defined in the Microsoft documentation:
@@ -938,8 +967,8 @@ impl Encode for GroupKeyEnvelope {
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.secret_parameters.len())?);
         dst.write_u32(self.private_key_length);
         dst.write_u32(self.public_key_length);
-        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l1_key.as_ref().len())?);
-        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l2_key.as_ref().len())?);
+        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l1_key.expose_secret().len())?);
+        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l2_key.expose_secret().len())?);
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", encoded_domain_name_len)?);
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", encoded_forest_name_len)?);
 
@@ -949,8 +978,8 @@ impl Encode for GroupKeyEnvelope {
         dst.write_slice(&self.secret_parameters);
         encode_utf16_le(&self.domain_name, dst);
         encode_utf16_le(&self.forest_name, dst);
-        dst.write_slice(self.l1_key.as_ref());
-        dst.write_slice(self.l2_key.as_ref());
+        dst.write_slice(self.l1_key.expose_secret());
+        dst.write_slice(self.l2_key.expose_secret());
 
         Ok(())
     }
@@ -972,8 +1001,8 @@ impl Encode for GroupKeyEnvelope {
             + self.secret_parameters.len()
             + encoded_domain_name_len
             + encoded_forest_name_len
-            + self.l1_key.as_ref().len()
-            + self.l2_key.as_ref().len()
+            + self.l1_key.expose_secret().len()
+            + self.l2_key.expose_secret().len()
     }
 }
 
@@ -1041,10 +1070,10 @@ impl DecodeOwned for GroupKeyEnvelope {
         let forest_name = read_c_str_utf16_le(forest_len, src)?;
 
         ensure_size!(in: src, size: l1_key_len);
-        let l1_key = Secret::new(src.read_slice(l1_key_len).to_vec());
+        let l1_key = SecretSlice::from(src.read_slice(l1_key_len).to_vec());
 
         ensure_size!(in: src, size: l2_key_len);
-        let l2_key = Secret::new(src.read_slice(l2_key_len).to_vec());
+        let l2_key = SecretSlice::from(src.read_slice(l2_key_len).to_vec());
 
         Ok(Self {
             flags,

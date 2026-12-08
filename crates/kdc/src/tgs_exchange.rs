@@ -16,6 +16,7 @@ use picky_krb::data_types::{
     TicketInner,
 };
 use picky_krb::messages::{ApReq, ApReqInner, KdcRep, KdcReq, KdcReqBody, TgsRep, TgsReq};
+use secrecy::ExposeSecret;
 use time::OffsetDateTime;
 
 use crate::config::KerberosServer;
@@ -377,7 +378,7 @@ pub(super) fn handle_tgs_req(
     } = tgs_preauth(
         &kdc_config.realm,
         pa_datas,
-        kdc_config.krbtgt_key.as_ref(),
+        kdc_config.krbtgt_key.expose_secret(),
         kdc_config.max_time_skew,
         &req_body.0,
     )?;
@@ -401,7 +402,7 @@ pub(super) fn handle_tgs_req(
         let (additional_tgt, _) = open_tgt(
             additional_ticket,
             realm,
-            kdc_config.krbtgt_key.as_ref(),
+            kdc_config.krbtgt_key.expose_secret(),
             kdc_config.max_time_skew,
         )?;
 
@@ -430,7 +431,7 @@ pub(super) fn handle_tgs_req(
         let key = kdc_config
             .ticket_decryption_key
             .as_ref()
-            .map(|key| key.as_ref().clone())
+            .map(|key| key.expose_secret().to_vec())
             .ok_or(KdcError::InternalError("TGS ticket encryption key is not specified"))?;
 
         (key, CipherSuite::Aes256CtsHmacSha196)

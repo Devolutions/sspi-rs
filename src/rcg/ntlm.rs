@@ -41,10 +41,12 @@ use zeroize::Zeroizing;
 
 use super::FILETIME_UNIX_EPOCH_OFFSET_SECONDS;
 use super::session::RemoteGuardSession;
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
+
 use super::wrap::constant_time_eq;
 use crate::crypto::{compute_hmac_md5, compute_md4};
 use crate::ntlm::NTLM_HASH_PREFIX;
-use crate::{CredentialsBuffers, Error, ErrorKind, Secret, Utf16String, Utf16StringExt};
+use crate::{CredentialsBuffers, Error, ErrorKind, Utf16String, Utf16StringExt};
 
 /// Name of the security package in the NTLM `TSRemoteGuardPackageCred` (MS-CSSP 2.2.1.2.3.1).
 pub(crate) const NTLM_PACKAGE_NAME: &str = "NTLM";
@@ -114,7 +116,7 @@ impl NtlmRedirectionPolicy {
 
 /// The NTLM credential owned by a Remote Credential Guard session.
 pub(crate) struct NtlmCredential {
-    nt_owf: Secret<[u8; NT_OWF_LEN]>,
+    nt_owf: SecretBox<[u8; NT_OWF_LEN]>,
     /// Upper-cased bound user name.
     user: Utf16String,
     /// Upper-cased bound domain name.
@@ -141,7 +143,7 @@ impl NtlmCredential {
             return Ok(None);
         };
 
-        let password = identity.password.as_ref().0.as_slice();
+        let password = identity.password.expose_secret().0.as_slice();
         if password.is_empty() || identity.user.is_empty() {
             return Ok(None);
         }
@@ -157,7 +159,7 @@ impl NtlmCredential {
     }
 
     pub(super) fn new(
-        nt_owf: Secret<[u8; NT_OWF_LEN]>,
+        nt_owf: SecretBox<[u8; NT_OWF_LEN]>,
         user: &Utf16String,
         domain: &Utf16String,
         rng: &mut StdRng,
@@ -223,7 +225,7 @@ impl NtlmCredential {
 /// [`NTLM_HASH_PREFIX`].
 ///
 /// [MS-NLMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/
-pub(super) fn nt_owf(password: &[u16]) -> crate::Result<Secret<[u8; NT_OWF_LEN]>> {
+pub(super) fn nt_owf(password: &[u16]) -> crate::Result<SecretBox<[u8; NT_OWF_LEN]>> {
     let prefix = NTLM_HASH_PREFIX.encode_utf16();
     let prefix_len = prefix.clone().count();
 
@@ -235,8 +237,8 @@ pub(super) fn nt_owf(password: &[u16]) -> crate::Result<Secret<[u8; NT_OWF_LEN]>
             return Err(invalid_hash());
         }
 
-        let mut hash = Secret::new([0; NT_OWF_LEN]);
-        for (byte, digits) in hash.as_mut().iter_mut().zip(hex.chunks_exact(2)) {
+        let mut hash = SecretBox::new(Box::new([0; NT_OWF_LEN]));
+        for (byte, digits) in hash.expose_secret_mut().iter_mut().zip(hex.chunks_exact(2)) {
             let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|c| c.to_digit(16));
             let (Some(high), Some(low)) = (
                 digits.first().and_then(|&u| digit(u)),
@@ -252,7 +254,7 @@ pub(super) fn nt_owf(password: &[u16]) -> crate::Result<Secret<[u8; NT_OWF_LEN]>
 
     let password_bytes = Zeroizing::new(password.iter().flat_map(|unit| unit.to_le_bytes()).collect::<Vec<_>>());
 
-    Ok(Secret::new(compute_md4(&password_bytes)))
+    Ok(SecretBox::new(Box::new(compute_md4(&password_bytes))))
 }
 
 /// Reference to the NTLM credential of a session, as found in an RDPEAR `MSV1_0_REMOTE_ENCRYPTED_SECRETS`.
@@ -332,14 +334,14 @@ pub struct Ntlm3ChallengeResponse {
     /// `Lm3Response.ChallengeFromClient`, the client challenge used by both responses.
     pub challenge_from_client: [u8; CHALLENGE_LEN],
     /// `UserSessionKey`, the NTLMv2 `SessionBaseKey`.
-    pub user_session_key: Secret<[u8; NT_OWF_LEN]>,
+    pub user_session_key: SecretBox<[u8; NT_OWF_LEN]>,
     /// `LmSessionKey`.
     ///
     /// Intentionally zero: no LM credential is held, and NTLMv2 derives the key exchange key from the full
     /// `SessionBaseKey`. The inspected native helper copies its first eight bytes here, but this client
     /// does not implement that convention. The zero value was accepted in the bounded Windows NTLMv2
     /// integration run described in [`crate::rcg`]; this does not establish equivalence for other consumers.
-    pub lm_session_key: Secret<[u8; CHALLENGE_LEN]>,
+    pub lm_session_key: SecretBox<[u8; CHALLENGE_LEN]>,
 }
 
 impl fmt::Debug for Ntlm3ChallengeResponse {
@@ -451,8 +453,8 @@ pub(super) fn compute_ntlm3_response(
         ntlm3_response,
         lm3_response,
         challenge_from_client: *client_challenge,
-        user_session_key: Secret::new(session_base_key),
-        lm_session_key: Secret::new([0; CHALLENGE_LEN]),
+        user_session_key: SecretBox::new(Box::new(session_base_key)),
+        lm_session_key: SecretBox::new(Box::new([0; CHALLENGE_LEN])),
     })
 }
 
@@ -520,7 +522,7 @@ impl RemoteGuardSession {
 
         let credential = self.ntlm_credential()?;
         compute_ntlm3_response(
-            credential.nt_owf.as_ref(),
+            credential.nt_owf.expose_secret(),
             &user,
             &domain,
             request.server_name,

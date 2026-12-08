@@ -5,13 +5,14 @@
 //! the exact ATR value and expects several YubiKey extensions of the PIV card edge on top of the
 //! standard PIV commands. All values in this module are taken from the APDU traffic of a real YubiKey.
 
+use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use des::TdesEde3;
 use des::cipher::{Array, BlockCipherEncrypt, KeyInit};
-use secret::Secret;
+use secrecy::{ExposeSecret, SecretBox};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -69,7 +70,7 @@ const MANAGEMENT_KEY_METADATA: [u8; 10] = [0x01, 0x01, 0x03, 0x02, 0x02, 0x00, 0
 const ADMIN_DATA: [u8; 7] = [tlv_tags::DATA, 0x05, 0x80, 0x03, 0x81, 0x01, 0x03];
 
 /// State of the YubiKey extensions of the emulated smart card.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct YubiKey {
     serial: [u8; 4],
     /// The encoded container name: see [encode_container_name].
@@ -80,10 +81,29 @@ pub(crate) struct YubiKey {
     /// It only gates card modifications, which the emulated smart card does not support.
     /// It is derived from the card ID, which anyone can read from the CHUID object without the PIN.
     /// So, unlike the card private key, it does not protect anything.
-    management_key: Secret<[u8; MANAGEMENT_KEY_SIZE]>,
+    management_key: SecretBox<[u8; MANAGEMENT_KEY_SIZE]>,
     challenge_counter: u64,
     /// The plain value of the challenge the card is waiting the response for.
-    pending_challenge: Option<Secret<[u8; MANAGEMENT_CHALLENGE_SIZE]>>,
+    pending_challenge: Option<SecretBox<[u8; MANAGEMENT_CHALLENGE_SIZE]>>,
+}
+
+impl Clone for YubiKey {
+    fn clone(&self) -> Self {
+        Self {
+            serial: self.serial,
+            container_name: self.container_name.clone(),
+            cert_fingerprint: self.cert_fingerprint,
+            management_key: SecretBox::init_with_mut(|dst: &mut [u8; MANAGEMENT_KEY_SIZE]| {
+                dst.copy_from_slice(self.management_key.expose_secret())
+            }),
+            challenge_counter: self.challenge_counter,
+            pending_challenge: self.pending_challenge.as_ref().map(|challenge| {
+                SecretBox::init_with_mut(|dst: &mut [u8; MANAGEMENT_CHALLENGE_SIZE]| {
+                    dst.copy_from_slice(challenge.expose_secret())
+                })
+            }),
+        }
+    }
 }
 
 impl YubiKey {
@@ -103,7 +123,7 @@ impl YubiKey {
             serial,
             container_name: encode_container_name(&card_id.to_string())?,
             cert_fingerprint,
-            management_key: Secret::new(management_key),
+            management_key: SecretBox::new(Box::new(management_key)),
             challenge_counter: 0,
             pending_challenge: None,
         })
@@ -136,7 +156,7 @@ impl YubiKey {
     }
 
     /// Returns the Printed Information object that contains the protected management key.
-    pub(crate) fn printed_information(&self) -> Secret<[u8; PRINTED_INFORMATION_SIZE]> {
+    pub(crate) fn printed_information(&self) -> SecretBox<[u8; PRINTED_INFORMATION_SIZE]> {
         const MANAGEMENT_KEY_TAG: u8 = 0x89;
         const PROTECTED_DATA_TAG: u8 = 0x88;
 
@@ -151,9 +171,9 @@ impl YubiKey {
             MANAGEMENT_KEY_TAG,
             key_size,
         ]);
-        object[6..].copy_from_slice(self.management_key.as_ref());
+        object[6..].copy_from_slice(self.management_key.expose_secret());
 
-        Secret::new(object)
+        SecretBox::new(Box::new(object))
     }
 
     /// Returns the object with the container map: the only record describes the PIV Authentication key.
@@ -189,12 +209,12 @@ impl YubiKey {
 
         let mut challenge = [0; MANAGEMENT_CHALLENGE_SIZE];
         let digest = Sha256::new()
-            .chain_update(self.management_key.as_ref())
+            .chain_update(self.management_key.expose_secret())
             .chain_update(self.challenge_counter.to_le_bytes())
             .finalize();
         challenge.copy_from_slice(&digest[..MANAGEMENT_CHALLENGE_SIZE]);
 
-        self.pending_challenge = Some(Secret::new(challenge));
+        self.pending_challenge = Some(SecretBox::new(Box::new(challenge)));
 
         self.encrypt_block(challenge)
     }
@@ -209,7 +229,7 @@ impl YubiKey {
         caller_challenge: &[u8],
     ) -> Option<[u8; MANAGEMENT_CHALLENGE_SIZE]> {
         let expected_challenge = self.pending_challenge.take()?;
-        if decrypted_challenge != expected_challenge.as_ref() {
+        if decrypted_challenge != expected_challenge.expose_secret() {
             return None;
         }
 
@@ -219,7 +239,7 @@ impl YubiKey {
     }
 
     fn encrypt_block(&self, block: [u8; MANAGEMENT_CHALLENGE_SIZE]) -> [u8; MANAGEMENT_CHALLENGE_SIZE] {
-        let cipher = TdesEde3::new(&Array::from(*self.management_key.as_ref()));
+        let cipher = TdesEde3::new(&Array::from(*self.management_key.expose_secret()));
 
         let mut block = Array::from(block);
         cipher.encrypt_block(&mut block);
@@ -241,7 +261,7 @@ mod tests {
         yubikey.start_management_authentication();
 
         let printed_information = yubikey.printed_information();
-        let management_key = &printed_information.as_ref()[6..];
+        let management_key = &printed_information.expose_secret()[6..];
         let challenge = yubikey
             .pending_challenge
             .as_ref()
@@ -249,6 +269,6 @@ mod tests {
         let debug = format!("{yubikey:?}");
 
         assert!(!debug.contains(&format!("{management_key:?}")), "{debug}");
-        assert!(!debug.contains(&format!("{:?}", challenge.as_ref())), "{debug}");
+        assert!(!debug.contains(&format!("{:?}", challenge.expose_secret())), "{debug}");
     }
 }
