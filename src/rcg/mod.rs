@@ -67,6 +67,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncryptionKey, PrincipalName, Realm, Ticket};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::SeedableRng as _;
+use secrecy::{ExposeSecret, SecretSlice};
 use time::Duration;
 use zeroize::Zeroizing;
 
@@ -83,8 +84,6 @@ pub use self::ntlm::{
     NtlmCredentialReference, NtlmRedirectionNames,
 };
 pub use self::session::RemoteGuardSession;
-use secrecy::{ExposeSecret, SecretSlice};
-
 pub use self::wrap::MAX_TOKEN_LEN as MAX_WRAP_TOKEN_LEN;
 use crate::kerberos::client::KerberosClientState;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};

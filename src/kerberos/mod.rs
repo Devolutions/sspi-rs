@@ -23,6 +23,7 @@ use picky_krb::gss_api::WrapToken;
 use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use secrecy::ExposeSecret;
 use time::{Duration, OffsetDateTime};
 use url::Url;
 
@@ -43,8 +44,6 @@ use crate::network_client::NetworkProtocol;
 use crate::pk_init::KeyAgreement;
 /// Compatibility re-export; prefer the package-neutral [`crate::rcg`] module.
 #[doc(no_inline)]
-use secrecy::ExposeSecret;
-
 pub use crate::rcg as remote_guard;
 use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{extract_encrypted_data, get_encryption_key, save_decrypted_data};
