@@ -2,12 +2,12 @@ use std::convert::TryInto;
 use std::mem::size_of;
 
 use picky_asn1_der::Asn1RawDer;
-use picky_asn1_der::application_tag::ApplicationTag;
 use picky_krb::constants::types::PA_PK_AS_REP;
 use picky_krb::data_types::{KrbResult, ResultExt};
+use picky_krb::gss_api::KrbMessage;
 use picky_krb::messages::AsRep;
 use picky_krb::pkinit::{DhRepInfo, PaPkAsRep};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::kerberos::EncryptionParams;
 use crate::kerberos::client::extractors::decrypt_as_rep;
@@ -16,20 +16,15 @@ use secrecy::SecretSlice;
 
 use crate::{Error, ErrorKind, Result};
 
-pub(super) fn extract_krb_rep<'a, T: Deserialize<'a>>(mut data: &'a [u8]) -> Result<(T, &'a [u8])> {
-    let _oid: ApplicationTag<Asn1RawDer, 0> = picky_asn1_der::from_reader(&mut data)?;
-
-    Ok((picky_asn1_der::from_bytes(data)?, data))
+pub(super) fn extract_krb_rep<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    Ok(KrbMessage::<T>::decode_application_krb_message(data)?.0.krb_msg)
 }
 
-pub(super) fn extract_krb_result<'a, T: Deserialize<'a>>(mut data: &'a [u8]) -> Result<(KrbResult<T>, &'a [u8])> {
-    let _oid: ApplicationTag<Asn1RawDer, 0> = picky_asn1_der::from_reader(&mut data)?;
-    let mut deserializer = picky_asn1_der::Deserializer::new_from_bytes(data);
+pub(super) fn extract_krb_result<T: DeserializeOwned>(data: &[u8]) -> Result<KrbResult<T>> {
+    let body = extract_krb_rep::<Asn1RawDer>(data)?;
+    let mut deserializer = picky_asn1_der::Deserializer::new_from_bytes(&body.0);
 
-    Ok((
-        <KrbResult<T> as ResultExt<'a, T>>::deserialize(&mut deserializer)?,
-        data,
-    ))
+    Ok(<KrbResult<T> as ResultExt<T>>::deserialize(&mut deserializer)?)
 }
 
 #[instrument(level = "trace", ret)]
@@ -131,6 +126,7 @@ mod tests {
     /// (RFC 2743 `IMPLICIT` tagging) so that everything this module encodes round-trips through what it decodes.
     #[test]
     fn generate_neg_round_trips_through_extract_krb_rep() {
+        // oracle: property round-trip
         let kdc_req_body = generate_as_req_kdc_body(&GenerateAsReqOptions {
             realm: "WELLKNOWN:PKU2U",
             username: "AzureAD\\issuer\\subject",
@@ -144,17 +140,18 @@ mod tests {
         let as_req = generate_as_req(Vec::new(), kdc_req_body);
 
         let encoded = picky_asn1_der::to_vec(&generate_neg(as_req.clone(), AS_REQ_TOKEN_ID)).unwrap();
-        let (decoded, _): (picky_krb::messages::AsReq, _) = extract_krb_rep(&encoded).unwrap();
+        let decoded: picky_krb::messages::AsReq = extract_krb_rep(&encoded).unwrap();
         assert_eq!(decoded, as_req);
 
         // Any token id round-trips the same way (e.g. AP-REQ/AP-REP use a different one than AS-REQ/AS-REP).
         let encoded = picky_asn1_der::to_vec(&generate_neg(as_req.clone(), AP_REQ_TOKEN_ID)).unwrap();
-        let (decoded, _): (picky_krb::messages::AsReq, _) = extract_krb_rep(&encoded).unwrap();
+        let decoded: picky_krb::messages::AsReq = extract_krb_rep(&encoded).unwrap();
         assert_eq!(decoded, as_req);
     }
 
     #[test]
     fn bare_application_tagged_value_decodes_as_krb_result_ok() {
+        // oracle: spec RFC 4120 §5.9.1
         use picky_krb::constants::gss_api::AS_REP_TOKEN_ID;
         use picky_krb::data_types::KrbResult;
 
@@ -179,7 +176,7 @@ mod tests {
         // is a *natural* choice between two distinctly Application-tagged alternatives (no extra
         // wrapper tag), a bare, directly-encoded `T` must already parse back as `KrbResult::Ok`.
         let encoded = picky_asn1_der::to_vec(&generate_neg(as_req.clone(), AS_REP_TOKEN_ID)).unwrap();
-        let (decoded, _): (KrbResult<picky_krb::messages::AsReq>, _) = extract_krb_result(&encoded).unwrap();
+        let decoded: KrbResult<picky_krb::messages::AsReq> = extract_krb_result(&encoded).unwrap();
         assert_eq!(decoded.unwrap(), as_req);
     }
 }

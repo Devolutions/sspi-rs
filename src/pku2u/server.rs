@@ -218,7 +218,7 @@ pub(crate) async fn accept_security_context(
             server.negoex_messages.extend_from_slice(&mech_token);
             server.gss_api_messages.extend_from_slice(&as_req_exchange.exchange);
 
-            let (as_req, _): (AsReq, _) = extract_krb_rep(&as_req_exchange.exchange)?;
+            let as_req: AsReq = extract_krb_rep(&as_req_exchange.exchange)?;
             let as_rep = build_as_rep(server, &as_req)?;
 
             let exchange_data = picky_asn1_der::to_vec(&generate_neg(as_rep, AS_REP_TOKEN_ID))?;
@@ -276,7 +276,7 @@ pub(crate) async fn accept_security_context(
             check_sequence_number!(initiator_verify.header.sequence_num, server.next_seq_number());
             check_auth_scheme!(initiator_verify.auth_scheme, server.auth_scheme);
 
-            let (ap_req, _): (ApReq, _) = extract_krb_rep(&ap_req_exchange.exchange)?;
+            let ap_req: ApReq = extract_krb_rep(&ap_req_exchange.exchange)?;
             let validated = validate_ap_req(server, &ap_req)?;
 
             // Validate the initiator's transcript signature (NEGOEX `Verify`, RFC-4121-style GSS
