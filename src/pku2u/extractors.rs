@@ -17,7 +17,9 @@ use secrecy::SecretSlice;
 use crate::{Error, ErrorKind, Result};
 
 pub(super) fn extract_krb_rep<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
-    Ok(KrbMessage::<T>::decode_application_krb_message(data)?.0.krb_msg)
+    let message = KrbMessage::<T>::decode_application_krb_message(data)
+        .map_err(|error| Error::new(ErrorKind::InvalidToken, error))?;
+    Ok(message.0.krb_msg)
 }
 
 pub(super) fn extract_krb_result<T: DeserializeOwned>(data: &[u8]) -> Result<KrbResult<T>> {
@@ -198,6 +200,16 @@ mod tests {
 
         let error = extract_krb_result::<AsRep>(token).unwrap().unwrap_err();
         assert_eq!(error.0.error_code.0, 24); // KDC_ERR_PREAUTH_FAILED
+    }
+
+    #[test]
+    fn pku2u_token_without_token_id_is_invalid() {
+        // oracle: spec draft-zhu-pku2u-09 §6
+        use super::{AsRep, ErrorKind, extract_krb_result};
+
+        let token = b"\x60\x08\x06\x06\x2b\x06\x01\x05\x02\x07";
+        let error = extract_krb_result::<AsRep>(token).unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 }
 
