@@ -856,8 +856,14 @@ mod tests {
     // oracle: mutant SmartCardInfo, SmartCard, or SecretPrivateKey Debug output prints PIN or private key material
     #[test]
     fn smart_card_debug_output_does_not_contain_secrets() {
+        use p256::pkcs8::DecodePrivateKey as _;
+
         let private_key = PrivateKey::from_pem_str(EC_P256_PRIVATE_KEY).unwrap();
         let private_key_debug = format!("{private_key:?}");
+        let scalar_bytes = p256::SecretKey::from_pkcs8_der(&private_key.to_pkcs8().unwrap())
+            .unwrap()
+            .to_bytes();
+        let scalar_debug = format!("{:?}", scalar_bytes.as_slice());
         let info = SmartCardInfo::new(
             "test-container".into(),
             "Reader 0".into(),
@@ -879,7 +885,9 @@ mod tests {
         for debug in [format!("{info:?}"), format!("{card:?}")] {
             assert!(!debug.contains("654321"), "{debug}");
             assert!(!debug.contains("54, 53, 52, 51, 50, 49"), "{debug}");
-            assert!(!debug.contains(EC_P256_PRIVATE_KEY.trim()), "{debug}");
+            assert!(!debug.contains("PRIVATE KEY"), "{debug}");
+            assert!(!debug.contains(&format!("{EC_P256_PRIVATE_KEY:?}")), "{debug}");
+            assert!(!debug.contains(&scalar_debug[1..scalar_debug.len() - 1]), "{debug}");
             assert!(!debug.contains(&private_key_debug), "{debug}");
             assert!(debug.contains("auth_pk: SecretPrivateKey([REDACTED])"), "{debug}");
         }
