@@ -688,7 +688,7 @@ fn collect_smart_card_logon_creds(
 
             // `card_identity` fails for the keys the emulated smart card cannot work with, so such credentials are
             // rejected here instead of during the logon.
-            let identity = card_identity(&auth_pk)?;
+            let identity = card_identity(auth_pk.expose_secret())?;
 
             info!("Emulated smart card credentials have been collected. Process with scard-based logon.");
 

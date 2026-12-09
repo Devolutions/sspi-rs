@@ -3,7 +3,6 @@ use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use alloc::{format, vec};
-use core::fmt;
 
 use crypto_bigint::BoxedUint;
 use iso7816::{Aid, Command, Instruction};
@@ -22,7 +21,7 @@ use crate::card_capability_container::build_ccc;
 use crate::chuid::{CHUID_LENGTH, build_chuid};
 use crate::piv_cert::{build_auth_cert, build_yubikey_auth_cert};
 use crate::scard_context::{
-    DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP, MICROSOFT_SCARD_DRIVER_LOCATION,
+    DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP, MICROSOFT_SCARD_DRIVER_LOCATION, SecretPrivateKey,
     YUBIKEY_CARD_NAME, YUBIKEY_SCARD_DRIVER_LOCATION,
 };
 use crate::winscard::{AttributeId, ControlCode, Protocol, ReaderAction, ShareMode, TransmitOutData, WinScard};
@@ -259,14 +258,14 @@ impl CardKey {
 /// Emulated smart card.
 ///
 /// Currently, we support one key container per smart card.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SmartCard<'a> {
     reader_name: Cow<'a, str>,
     chuid: [u8; CHUID_LENGTH],
     ccc: Vec<u8>,
     pin: SecretSlice<u8>,
     auth_cert: Vec<u8>,
-    auth_pk: PrivateKey,
+    auth_pk: SecretPrivateKey,
     key: CardKey,
     state: SCardState,
     // We don't need to track actual transactions for the emulated smart card.
@@ -277,25 +276,6 @@ pub struct SmartCard<'a> {
     // We keep it just for compatibility reasons with WinSCard API.
     // Usually, the mstsc.exe doesn't use scard attributes for connection establishing.
     attributes: BTreeMap<AttributeId, Cow<'a, [u8]>>,
-}
-
-impl fmt::Debug for SmartCard<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmartCard")
-            .field("reader_name", &self.reader_name)
-            .field("chuid", &self.chuid)
-            .field("ccc", &self.ccc)
-            .field("pin", &self.pin)
-            .field("auth_cert", &self.auth_cert)
-            .field("auth_pk", &"[REDACTED]")
-            .field("key", &self.key)
-            .field("state", &self.state)
-            .field("transaction", &self.transaction)
-            .field("pending_command", &self.pending_command)
-            .field("pending_response", &self.pending_response)
-            .field("attributes", &self.attributes)
-            .finish()
-    }
 }
 
 impl SmartCard<'_> {
@@ -320,7 +300,7 @@ impl SmartCard<'_> {
             ccc: build_ccc(),
             pin: SmartCard::validate_and_pad_pin(pin)?.into(),
             auth_cert,
-            auth_pk,
+            auth_pk: auth_pk.into(),
             key,
             state: SCardState::Ready,
             transaction: false,
@@ -817,7 +797,7 @@ impl SmartCard<'_> {
     }
 
     fn sign_padded(&self, data: impl AsRef<[u8]>) -> WinScardResult<Vec<u8>> {
-        let rsa_private_key = RsaPrivateKey::try_from(&self.auth_pk)?;
+        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.expose_secret())?;
         // According to the specification, the PIV smart card accepts already padded digest.
         // So, it's safe to use the `rsa_decrypt_and_check` function here.
         let signature = rsa::hazmat::rsa_decrypt_and_check(
@@ -838,7 +818,7 @@ impl SmartCard<'_> {
     /// Signs the provided data using the smart card private key.
     /// *Warning 1*. The input data should be a *SHA1* hash of the actually you want to sign.
     pub fn sign_hashed(&self, data: impl AsRef<[u8]>) -> WinScardResult<Vec<u8>> {
-        let rsa_private_key = RsaPrivateKey::try_from(&self.auth_pk)?;
+        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.expose_secret())?;
         let signature = rsa_private_key.sign(Pkcs1v15Sign::new::<Sha1>(), data.as_ref())?;
 
         Ok(signature)
@@ -1347,11 +1327,11 @@ mod tests {
 
         let data = "My message".as_bytes();
 
-        let rsa_pk = RsaPrivateKey::try_from(&scard.auth_pk).expect("Can't convert the private key");
+        let rsa_pk = RsaPrivateKey::try_from(scard.auth_pk.expose_secret()).expect("Can't convert the private key");
         // sign the data using the PKCS1-v1.5 padding scheme
         let signature_algorithm = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA3_512);
         let signed_data = signature_algorithm
-            .sign(data, &scard.auth_pk)
+            .sign(data, scard.auth_pk.expose_secret())
             .expect("Error while signing the data");
         // extract the padded hash by decrypting the signature using the public key
         // we need to extract the padded hash to calculate the signature ourselves
@@ -1415,6 +1395,7 @@ mod tests {
                 .verify(
                     &scard
                         .auth_pk
+                        .expose_secret()
                         .to_public_key()
                         .expect("Error while creating public key from a private key"),
                     data,

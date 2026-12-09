@@ -106,6 +106,7 @@ impl SmartCard {
                         ErrorKind::IncompleteCredentials,
                         "emulated smart card private key is missing",
                     ))?
+                    .expose_secret()
                     .clone();
 
                 Self::new_emulated(

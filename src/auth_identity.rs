@@ -502,7 +502,6 @@ impl TryFrom<AuthIdentityBuffers> for AuthIdentity {
 
 #[cfg(feature = "scard")]
 mod scard_credentials {
-    use std::fmt;
     #[cfg(not(target_arch = "wasm32"))]
     use std::path::PathBuf;
 
@@ -513,7 +512,7 @@ mod scard_credentials {
     use zeroize::Zeroizing;
 
     use crate::utf16string::ZeroizedUtf16String;
-    use crate::{Error, ErrorKind, NonEmpty, Utf16String};
+    use crate::{Error, ErrorKind, NonEmpty, SecretPrivateKey, Utf16String};
 
     /// DER-encoded x509 certificate.
     #[derive(Clone, Eq, PartialEq, Debug)]
@@ -629,7 +628,7 @@ mod scard_credentials {
     }
 
     /// Represents data needed for smart card authentication
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     pub struct SmartCardIdentity {
         /// Username
         pub username: String,
@@ -656,26 +655,9 @@ mod scard_credentials {
         /// ASCII encoded mart card PIN code
         pub pin: SecretSlice<u8>,
         /// Private key (RSA 2048-bit or EC P-256) of the emulated smart card
-        pub private_key: Option<PrivateKey>,
+        pub private_key: Option<SecretPrivateKey>,
         /// Smart card type.
         pub scard_type: SmartCardType,
-    }
-
-    impl fmt::Debug for SmartCardIdentity {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("SmartCardIdentity")
-                .field("username", &self.username)
-                .field("certificate", &self.certificate)
-                .field("ca_cert", &self.ca_cert)
-                .field("reader_name", &self.reader_name)
-                .field("card_name", &self.card_name)
-                .field("container_name", &self.container_name)
-                .field("csp_name", &self.csp_name)
-                .field("pin", &self.pin)
-                .field("private_key", &self.private_key.as_ref().map(|_| "[REDACTED]"))
-                .field("scard_type", &self.scard_type)
-                .finish()
-        }
     }
 
     impl TryFrom<SmartCardIdentity> for SmartCardIdentityBuffers {
@@ -683,7 +665,7 @@ mod scard_credentials {
 
         fn try_from(value: SmartCardIdentity) -> Result<Self, Self::Error> {
             let private_key = if let Some(key) = value.private_key {
-                let pem = Zeroizing::new(key.to_pem_str().map_err(|e| {
+                let pem = Zeroizing::new(key.expose_secret().to_pem_str().map_err(|e| {
                     Error::new(
                         ErrorKind::InternalError,
                         format!("Unable to serialize a smart card private key: {e}"),
@@ -719,12 +701,16 @@ mod scard_credentials {
             let private_key = if let Some(key) = &value.private_key_pem {
                 let pem_string = Zeroizing::new(key.expose_secret().as_ref().0.to_string());
 
-                Some(PrivateKey::from_pem_str(&pem_string).map_err(|e| {
-                    Error::new(
-                        ErrorKind::InternalError,
-                        format!("Unable to create a PrivateKey from a PEM string: {e}"),
-                    )
-                })?)
+                Some(
+                    PrivateKey::from_pem_str(&pem_string)
+                        .map(SecretPrivateKey::from)
+                        .map_err(|e| {
+                            Error::new(
+                                ErrorKind::InternalError,
+                                format!("Unable to create a PrivateKey from a PEM string: {e}"),
+                            )
+                        })?,
+                )
             } else {
                 None
             };
@@ -1195,7 +1181,7 @@ mod tests {
             container_name: None,
             csp_name: "csp".into(),
             pin: pin.to_vec().into(),
-            private_key: Some(private_key),
+            private_key: Some(private_key.into()),
             scard_type: SmartCardType::Emulated {
                 scard_pin: scard_pin.to_vec().into(),
             },
@@ -1203,13 +1189,20 @@ mod tests {
 
         let debug = format!("{identity:?}");
 
-        // oracle: mutant formatting `pin`, `scard_pin`, or `private_key` without redaction in `SmartCardIdentity`'s `Debug` impl
+        // oracle: mutant formatting `pin`, `scard_pin`, or `private_key` without redaction in `SmartCardIdentity` or `SecretPrivateKey`
+        assert_eq!(
+            format!("{:?}", identity.private_key),
+            "Some(SecretPrivateKey([REDACTED]))"
+        );
         assert!(!debug.contains("super-secret-pin"), "{debug}");
         assert!(!debug.contains(&format!("{pin:?}")), "{debug}");
         assert!(!debug.contains("emulated-secret-pin"), "{debug}");
         assert!(!debug.contains(&format!("{scard_pin:?}")), "{debug}");
         assert!(!debug.contains("PRIVATE KEY"), "{debug}");
         assert!(!debug.contains(&private_key_debug), "{debug}");
-        assert!(debug.contains(r#"private_key: Some("[REDACTED]")"#), "{debug}");
+        assert!(
+            debug.contains("private_key: Some(SecretPrivateKey([REDACTED]))"),
+            "{debug}"
+        );
     }
 }
