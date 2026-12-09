@@ -19,12 +19,14 @@ use crate::crypto::{HASH_SIZE, Rc4, compute_hmac_md5};
 use crate::generator::{GeneratorAcceptSecurityContext, GeneratorInitSecurityContext};
 use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, AuthIdentityBuffers, BufferType,
     CertTrustStatus, ClientRequestFlags, ClientResponseFlags, ContextNames, ContextSizes, CredentialUse,
     DecryptionFlags, EncryptionFlags, Error, ErrorKind, FilledAcceptSecurityContext, FilledAcquireCredentialsHandle,
     FilledInitializeSecurityContext, InitializeSecurityContextResult, PACKAGE_ID_NONE, PackageCapabilities,
-    PackageInfo, Secret, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityPackageType, SecurityStatus,
+    PackageInfo, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityPackageType, SecurityStatus,
     ServerResponseFlags, Sspi, SspiEx, SspiImpl,
 };
 
@@ -91,8 +93,8 @@ pub struct Ntlm {
 
     signing: bool, // integrity
     sealing: bool, // confidentiality
-    send_signing_key: Secret<[u8; HASH_SIZE]>,
-    recv_signing_key: Secret<[u8; HASH_SIZE]>,
+    send_signing_key: SecretSlice<u8>,
+    recv_signing_key: SecretSlice<u8>,
     send_sealing_key: Option<Rc4>,
     recv_sealing_key: Option<Rc4>,
 
@@ -101,7 +103,7 @@ pub struct Ntlm {
     our_seq_number: u32,
     remote_seq_number: u32,
 
-    session_key: Option<Secret<[u8; SESSION_KEY_SIZE]>>,
+    session_key: Option<SecretSlice<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,8 +160,8 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
@@ -189,8 +191,8 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
@@ -220,8 +222,8 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
@@ -537,7 +539,7 @@ impl Sspi for Ntlm {
 
         let sequence_number = self.our_seq_num();
 
-        let digest = compute_digest(self.send_signing_key.as_ref(), sequence_number, &data_to_sign)?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), sequence_number, &data_to_sign)?;
 
         // Encrypt writable Data buffers in-place. If all data buffers are SECBUFFER_READONLY,
         // skip encryption (sign-only mode). The RC4 state is not advanced for skipped buffers,
@@ -609,7 +611,7 @@ impl Sspi for Ntlm {
                 acc
             });
 
-        let digest = compute_digest(self.recv_signing_key.as_ref(), sequence_number, &data_to_sign)?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), sequence_number, &data_to_sign)?;
         self.check_signature(sequence_number, &digest, signature)?;
 
         Ok(DecryptionFlags::empty())
@@ -659,7 +661,7 @@ impl Sspi for Ntlm {
     fn query_context_session_key(&self) -> crate::Result<crate::SessionKeys> {
         if let Some(session_key) = self.session_key.as_ref() {
             Ok(crate::SessionKeys {
-                session_key: session_key.as_ref().to_vec().into(),
+                session_key: session_key.clone(),
             })
         } else {
             Err(Error::new(
@@ -692,7 +694,7 @@ impl Sspi for Ntlm {
         SecurityBufferRef::find_buffer(message, BufferType::Token)?; // check if exists
 
         let data = SecurityBufferRef::find_buffer_mut(message, BufferType::Data)?;
-        let digest = compute_digest(self.send_signing_key.as_ref(), sequence_number, data.data())?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), sequence_number, data.data())?;
 
         self.compute_checksum(message, sequence_number, &digest)?;
 
@@ -707,7 +709,7 @@ impl Sspi for Ntlm {
         SecurityBufferRef::find_buffer(message, BufferType::Token)?; // check if exists
 
         let data = SecurityBufferRef::find_buffer(message, BufferType::Data)?;
-        let digest = compute_digest(self.recv_signing_key.as_ref(), sequence_number, data.data())?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), sequence_number, data.data())?;
 
         let signature = SecurityBufferRef::find_buffer(message, BufferType::Token)?;
         self.check_signature(sequence_number, &digest, signature.data())?;
@@ -722,7 +724,7 @@ impl SspiEx for Ntlm {
         // If `self.identity` is already set, it means that the NTLM has accepted the final authentication message,
         // and read username/domain from it. In this case, we only update the password.
         if let Some(credentials) = &mut self.identity {
-            if credentials.password.as_ref().as_ref().is_empty() {
+            if credentials.password.expose_secret().as_ref().is_empty() {
                 let identity: AuthIdentityBuffers = identity.into();
                 credentials.password = identity.password;
             }
@@ -745,7 +747,7 @@ impl SspiEx for Ntlm {
         // during complete_authenticate), without going through
         // custom_set_auth_identity which would also set allowed_identities.
         if let Some(credentials) = &mut self.identity {
-            if credentials.password.as_ref().as_ref().is_empty() {
+            if credentials.password.expose_secret().as_ref().is_empty() {
                 let identity: AuthIdentityBuffers = first_identity.clone().into();
                 credentials.password = identity.password;
             }
@@ -765,7 +767,7 @@ impl SspiEx for Ntlm {
 
         let seq_number = self.remote_seq_num();
 
-        let digest = compute_digest(self.recv_signing_key.as_ref(), seq_number, data)?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), seq_number, data)?;
 
         // MS-SPNG 3.2.5.1 / 3.3.5.1: the MIC must not advance the application's RC4 handle.
         let original_recv_sealing_key = self.recv_sealing_key.clone();
@@ -781,7 +783,7 @@ impl SspiEx for Ntlm {
 
         let seq_number = self.our_seq_num();
 
-        let digest = compute_digest(self.send_signing_key.as_ref(), seq_number, data)?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), seq_number, data)?;
 
         let mut mic_token = vec![0; SIGNATURE_SIZE];
         let mut message = [SecurityBufferRef::token_buf(&mut mic_token)];

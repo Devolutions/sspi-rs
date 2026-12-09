@@ -48,7 +48,7 @@ pub use scard::{
 };
 pub use scard_context::{
     DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP, MICROSOFT_SCARD_DRIVER_LOCATION, Reader,
-    ScardContext, SmartCardInfo, YUBIKEY_CARD_NAME, YUBIKEY_SCARD_DRIVER_LOCATION,
+    ScardContext, SecretPrivateKey, SmartCardInfo, YUBIKEY_CARD_NAME, YUBIKEY_SCARD_DRIVER_LOCATION,
 };
 
 /// The [WinScardResult] type.

@@ -10,6 +10,8 @@ use crate::ntlm::messages::{
     CLIENT_SEAL_MAGIC, CLIENT_SIGN_MAGIC, MessageFields, MessageTypes, NTLM_SIGNATURE, SERVER_SEAL_MAGIC,
     SERVER_SIGN_MAGIC,
 };
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::ntlm::{
     AuthIdentityBuffers, AuthenticateMessage, ENCRYPTED_RANDOM_SESSION_KEY_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE, Mic,
     NegotiateFlags, Ntlm, NtlmState, SESSION_KEY_SIZE,
@@ -174,12 +176,12 @@ pub(crate) fn write_authenticate(
     context.send_signing_key = generate_signing_key(session_key.as_ref(), CLIENT_SIGN_MAGIC);
     context.recv_signing_key = generate_signing_key(session_key.as_ref(), SERVER_SIGN_MAGIC);
     context.send_sealing_key = Some(Rc4::new(
-        generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).as_ref(),
+        generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).expose_secret(),
     ));
     context.recv_sealing_key = Some(Rc4::new(
-        generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).as_ref(),
+        generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).expose_secret(),
     ));
-    context.session_key = Some(session_key.into());
+    context.session_key = Some(SecretSlice::from(session_key.to_vec()));
 
     context.authenticate_message = Some(AuthenticateMessage::new(
         message,

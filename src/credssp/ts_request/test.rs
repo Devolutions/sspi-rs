@@ -498,13 +498,23 @@ fn ntlm_encode_with_error_code() {
     assert_eq!(buffer.as_slice(), expected_buffer.as_ref());
 }
 
+fn assert_auth_identity_eq(expected: &CredentialsBuffers, actual: &CredentialsBuffers) {
+    let (CredentialsBuffers::AuthIdentity(expected), CredentialsBuffers::AuthIdentity(actual)) = (expected, actual)
+    else {
+        panic!("expected AuthIdentity variants");
+    };
+    assert_eq!(expected.user, actual.user);
+    assert_eq!(expected.domain, actual.domain);
+    assert_eq!(expected.password.expose_secret().0, actual.password.expose_secret().0);
+}
+
 #[test]
 fn decode_ts_credentials_with_one_symbol_user_and_password() {
     let buffer = TS_CREDENTIALS_ONE_SYMBOL_USERNAME_AND_PASSWORD;
 
     let identity = read_ts_credentials(buffer.as_ref()).unwrap();
 
-    assert_eq!(*AUTH_IDENTITY_ONE_SYMBOL_USER_AND_PASSWORD, identity);
+    assert_auth_identity_eq(&AUTH_IDENTITY_ONE_SYMBOL_USER_AND_PASSWORD, &identity);
 }
 
 #[test]
@@ -524,7 +534,7 @@ fn decode_ts_credentials_with_strong_user_and_password() {
 
     let identity = read_ts_credentials(buffer.as_ref()).unwrap();
 
-    assert_eq!(*AUTH_IDENTITY_STRONG_USERNAME_AND_PASSWORD, identity);
+    assert_auth_identity_eq(&AUTH_IDENTITY_STRONG_USERNAME_AND_PASSWORD, &identity);
 }
 
 #[test]
@@ -544,7 +554,7 @@ fn decode_ts_credentials_with_simple_username_and_domain_and_password() {
 
     let identity = read_ts_credentials(buffer.as_ref()).unwrap();
 
-    assert_eq!(*AUTH_IDENTITY_SIMPLE_WITH_USERNAME_AND_DOMAIN_AND_PASSWORD, identity);
+    assert_auth_identity_eq(&AUTH_IDENTITY_SIMPLE_WITH_USERNAME_AND_DOMAIN_AND_PASSWORD, &identity);
 }
 
 #[test]
@@ -564,7 +574,7 @@ fn decode_ts_credentials_with_restricted_admin_mode_required() {
 
     let identity = read_ts_credentials(buffer.as_ref()).unwrap();
 
-    assert_eq!(*AUTH_IDENTITY_WITH_RESTRICTED_ADMIN_MODE_REQUIRED, identity);
+    assert_auth_identity_eq(&AUTH_IDENTITY_WITH_RESTRICTED_ADMIN_MODE_REQUIRED, &identity);
 }
 
 #[test]
@@ -642,11 +652,11 @@ fn smart_card_credentials() -> CredentialsBuffers {
         reader_name: "synthetic reader".into(),
         container_name: crate::NonEmpty::new("synthetic container".into()),
         csp_name: "synthetic provider".into(),
-        pin: ZeroizedUtf16String("12345678".into()).into(),
+        pin: SecretBox::new(Box::new(ZeroizedUtf16String("12345678".into()))),
         private_key_pem: crate::NonEmpty::new(ZeroizedUtf16String(
             format!("-----BEGIN PRIVATE KEY-----\n{SMART_CARD_PRIVATE_KEY_BODY}\n-----END PRIVATE KEY-----").into(),
         ))
-        .map(Secret::new),
+        .map(|v| SecretBox::new(Box::new(v))),
         scard_type: crate::SmartCardType::Emulated {
             scard_pin: b"87654321".to_vec().into(),
         },

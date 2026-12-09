@@ -39,6 +39,8 @@ use super::ntlm::{NtlmCredential, compute_ntlm3_response, current_filetime, nt_o
 use super::wrap::{MAX_SEQUENCE_NUMBER, SEAL_OVERHEAD, Sender};
 use super::*;
 use crate::generator::{Generator, GeneratorState, NetworkRequest};
+use secrecy::{ExposeSecret, SecretBox, SecretSlice};
+
 use crate::kerberos::client::generators::nonce_to_asn1;
 use crate::kerberos::test_data::{fake_client, fake_server};
 use crate::private::Sealed;
@@ -187,7 +189,7 @@ fn captured_tgt(key: [u8; 32], marker: u8) -> CapturedTgt {
         REALM.to_owned(),
         ticket(krbtgt(), marker),
         AES256_SUITE,
-        Secret::new(key.to_vec()),
+        SecretSlice::from(key.to_vec()),
     )
     .unwrap()
 }
@@ -240,7 +242,7 @@ fn session_with_keys_at(next_send_seq: u64, next_recv_seq: u64) -> KeyedSession 
         .key_store
         .insert(
             AES256_SUITE,
-            Secret::new(FORWARDED_TGT_KEY.to_vec()),
+            SecretSlice::from(FORWARDED_TGT_KEY.to_vec()),
             KeyRole::TicketGranting,
             &mut rng,
         )
@@ -249,7 +251,7 @@ fn session_with_keys_at(next_send_seq: u64, next_recv_seq: u64) -> KeyedSession 
         .key_store
         .insert(
             AES256_SUITE,
-            Secret::new(SERVICE_KEY.to_vec()),
+            SecretSlice::from(SERVICE_KEY.to_vec()),
             KeyRole::Service,
             &mut rng,
         )
@@ -479,7 +481,7 @@ fn context_continues_native_credssp_sequence_into_rdpear() {
         let request = format!("rdpear request {i}");
         let request_token = server_seal(39_321_548 + i, request.as_bytes());
         assert_eq!(
-            session.unwrap(&request_token).unwrap().as_ref().as_slice(),
+            session.unwrap(&request_token).unwrap().expose_secret(),
             request.as_bytes()
         );
 
@@ -532,10 +534,7 @@ fn session_unwrap_accepts_any_rotation_count() {
         rerotated[6..8].copy_from_slice(&rrc.to_be_bytes());
         rerotated.extend_from_slice(&unrotated);
 
-        assert_eq!(
-            session.unwrap(&rerotated).unwrap().as_ref().as_slice(),
-            b"rotated message"
-        );
+        assert_eq!(session.unwrap(&rerotated).unwrap().expose_secret(), b"rotated message");
     }
 }
 
@@ -618,7 +617,7 @@ fn session_rejects_replayed_token() {
     let mut session = session(10, 20);
     let token = server_seal(20, b"first");
 
-    assert_eq!(session.unwrap(&token).unwrap().as_ref().as_slice(), b"first");
+    assert_eq!(session.unwrap(&token).unwrap().expose_secret(), b"first");
     assert_eq!(kind(session.unwrap(&token)), ErrorKind::OutOfSequence);
     assert_session_poisoned(&mut session, (10, 21));
 }
@@ -1221,7 +1220,7 @@ fn captured_tgt_requires_an_aes_key_of_the_right_length() {
             REALM.to_owned(),
             ticket(krbtgt(), HOME_TGT_MARKER),
             CipherSuite::Aes128CtsHmacSha196,
-            Secret::new(vec![0x11; 16]),
+            SecretSlice::from(vec![0x11; 16]),
         )
         .is_ok()
     );
@@ -1230,7 +1229,7 @@ fn captured_tgt_requires_an_aes_key_of_the_right_length() {
             REALM.to_owned(),
             ticket(krbtgt(), HOME_TGT_MARKER),
             AES256_SUITE,
-            Secret::new(vec![0x11; 16]),
+            SecretSlice::from(vec![0x11; 16]),
         )),
         ErrorKind::AlgorithmMismatch
     );
@@ -1239,7 +1238,7 @@ fn captured_tgt_requires_an_aes_key_of_the_right_length() {
             REALM.to_owned(),
             ticket(krbtgt(), HOME_TGT_MARKER),
             CipherSuite::Des3CbcSha1Kd,
-            Secret::new(vec![0x11; 24]),
+            SecretSlice::from(vec![0x11; 24]),
         )
         .is_err()
     );
@@ -1311,7 +1310,7 @@ fn compute_tgs_checksum_supports_rsa_md5_with_aes_ticket_keys() {
         .key_store
         .insert(
             CipherSuite::Aes128CtsHmacSha196,
-            Secret::new(vec![0x99; 16]),
+            SecretSlice::from(vec![0x99; 16]),
             KeyRole::TicketGranting,
             &mut StdRng::seed_from_u64(8),
         )
@@ -2572,8 +2571,8 @@ fn check_service_operations(
                 key: reference,
             })
             .unwrap()
-            .as_ref(),
-        &body
+            .expose_secret(),
+        body
     );
 }
 
@@ -2623,7 +2622,7 @@ fn unpack_kdc_reply_body_hides_tgt_and_referral_keys_for_both_aes_sizes_and_tags
                         .key_store
                         .insert(
                             suite.clone(),
-                            Secret::new(input_key.clone()),
+                            SecretSlice::from(input_key.clone()),
                             KeyRole::TicketGranting,
                             &mut StdRng::seed_from_u64(56),
                         )
@@ -3066,7 +3065,7 @@ fn pack_and_decrypt_ap_reply_use_the_service_key() {
             key: key_ref(&service_handle),
         })
         .unwrap();
-    assert_eq!(decrypted.as_ref(), &body);
+    assert_eq!(decrypted.expose_secret(), body);
 
     let server_reply = encrypt_der(&SERVICE_KEY, USAGE_AP_REP, &body);
     let decrypted = session
@@ -3075,7 +3074,7 @@ fn pack_and_decrypt_ap_reply_use_the_service_key() {
             key: key_ref(&service_handle),
         })
         .unwrap();
-    assert_eq!(decrypted.as_ref(), &body);
+    assert_eq!(decrypted.expose_secret(), body);
     assert_protection_untouched(&mut session);
 }
 
@@ -3420,7 +3419,7 @@ fn process_tgs_rep_accepts_a_matching_reply() {
 
     assert_eq!(ticket_marker(&reply.ticket), COMPUTER_TICKET_MARKER);
     assert_eq!(reply.cipher_suite, AES256_SUITE);
-    assert_eq!(reply.session_key.as_ref(), &COMPUTER_TICKET_KEY);
+    assert_eq!(reply.session_key.expose_secret(), &COMPUTER_TICKET_KEY);
     assert!(reply.part.key.0.key_value.0.0.is_empty());
 
     // Names and realms are compared case-insensitively, and the EncASRepPart tag is accepted.
@@ -3434,7 +3433,7 @@ fn process_tgs_rep_accepts_a_matching_reply() {
     })
     .unwrap();
     assert_eq!(reply.cipher_suite, CipherSuite::Aes128CtsHmacSha196);
-    assert_eq!(reply.session_key.as_ref(), &[0x55; 16]);
+    assert_eq!(reply.session_key.expose_secret(), &[0x55; 16]);
 }
 
 #[test]
@@ -4056,8 +4055,14 @@ fn assert_response_eq(actual: &Ntlm3ChallengeResponse, expected: &Ntlm3Challenge
     assert_eq!(actual.ntlm3_response, expected.ntlm3_response);
     assert_eq!(actual.lm3_response, expected.lm3_response);
     assert_eq!(actual.challenge_from_client, expected.challenge_from_client);
-    assert_eq!(actual.user_session_key.as_ref(), expected.user_session_key.as_ref());
-    assert_eq!(actual.lm_session_key.as_ref(), expected.lm_session_key.as_ref());
+    assert_eq!(
+        actual.user_session_key.expose_secret(),
+        expected.user_session_key.expose_secret()
+    );
+    assert_eq!(
+        actual.lm_session_key.expose_secret(),
+        expected.lm_session_key.expose_secret()
+    );
 }
 
 /// Recomputes the response of a session from its own client challenge and time.
@@ -4083,11 +4088,11 @@ fn expected_ntlm_response(
 #[test]
 fn ntlm_v2_response_matches_the_ms_nlmp_example() {
     let nt_owf = nt_owf(&utf16(NTLM_PASSWORD)).unwrap();
-    assert_eq!(nt_owf.as_ref(), &NTLM_NT_OWF);
+    assert_eq!(nt_owf.expose_secret(), &NTLM_NT_OWF);
 
     let server_name = ms_nlmp_server_name();
     let response = compute_ntlm3_response(
-        nt_owf.as_ref(),
+        nt_owf.expose_secret(),
         &Utf16String::from_str(NTLM_USER),
         &Utf16String::from_str(NTLM_DOMAIN),
         &server_name,
@@ -4106,10 +4111,10 @@ fn ntlm_v2_response_matches_the_ms_nlmp_example() {
 
     assert_eq!(response.ntlm3_response[..16], NTLM_NT_PROOF_STR);
     assert_eq!(response.ntlm3_response[16..], temp);
-    assert_eq!(response.user_session_key.as_ref(), &NTLM_SESSION_BASE_KEY);
+    assert_eq!(response.user_session_key.expose_secret(), &NTLM_SESSION_BASE_KEY);
     assert_eq!(response.lm3_response, NTLM_LMV2_RESPONSE);
     assert_eq!(response.challenge_from_client, NTLM_CLIENT_CHALLENGE);
-    assert_eq!(response.lm_session_key.as_ref(), &[0; 8]);
+    assert_eq!(response.lm_session_key.expose_secret(), &[0; 8]);
 }
 
 #[test]
@@ -4118,7 +4123,7 @@ fn ntlm_owf_accepts_an_nt_hash_password() {
         "$NTLM$:a4f49c406510bdcab6824ee7c30fd852",
         "$NTLM$:A4F49C406510BDCAB6824EE7C30FD852",
     ] {
-        assert_eq!(nt_owf(&utf16(hash)).unwrap().as_ref(), &NTLM_NT_OWF);
+        assert_eq!(nt_owf(&utf16(hash)).unwrap().expose_secret(), &NTLM_NT_OWF);
     }
 
     for hash in [
@@ -4135,7 +4140,7 @@ fn ntlm_owf_accepts_an_nt_hash_password() {
     assert_ne!(
         nt_owf(&utf16("$ntlm$:a4f49c406510bdcab6824ee7c30fd852"))
             .unwrap()
-            .as_ref(),
+            .expose_secret(),
         &NTLM_NT_OWF
     );
 }
@@ -4204,7 +4209,7 @@ fn ntlm_response_uses_the_server_timestamp() {
     );
     // A new client challenge for each response.
     assert_ne!(first.challenge_from_client, second.challenge_from_client);
-    assert_eq!(first.lm_session_key.as_ref(), &[0; 8]);
+    assert_eq!(first.lm_session_key.expose_secret(), &[0; 8]);
 
     let debug = format!("{first:?}");
     assert!(debug.contains("ntlm3_response_len"));
@@ -4242,7 +4247,7 @@ fn ntlm_response_preserves_kdc_clock_offset_without_server_timestamp() {
             .key_store
             .insert(
                 AES256_SUITE,
-                Secret::new(SERVICE_KEY.to_vec()),
+                SecretSlice::from(SERVICE_KEY.to_vec()),
                 KeyRole::Service,
                 &mut StdRng::seed_from_u64(55),
             )
@@ -4646,7 +4651,7 @@ fn rcg_client_with_password(password: &str) -> Kerberos {
     kerberos.auth_identity = Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
         user: Utf16String::from_str("fake_user"),
         domain: Utf16String::from_str("FAKE_DOMAIN"),
-        password: Secret::new(ZeroizedUtf16String(Utf16String::from_str(password))),
+        password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str(password)))),
     }));
     kerberos
 }

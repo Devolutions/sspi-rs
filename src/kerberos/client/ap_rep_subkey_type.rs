@@ -19,6 +19,8 @@ use picky_krb::gss_api::MicToken;
 use picky_krb::messages::{ApRep, ApRepInner};
 use time::OffsetDateTime;
 
+use secrecy::ExposeSecret;
+
 use super::{KerberosClientState, generate_krb_message};
 use crate::kerberos::test_data::fake_client;
 use crate::{
@@ -50,7 +52,7 @@ fn ap_rep_with_aes128_subkey(client: &Kerberos) -> ApRep {
     let cipher = aes256
         .cipher()
         .encrypt(
-            session_key.as_ref(),
+            session_key.expose_secret(),
             AP_REP_ENC,
             &picky_asn1_der::to_vec(&enc_part).unwrap(),
         )

@@ -59,7 +59,9 @@ use crate::kerberos::flags::KdcOptions;
 use crate::kerberos::utils::serialize_message;
 use crate::kerberos::{KERBEROS_VERSION, TGT_SERVICE_NAME};
 use crate::utils::parse_target_name;
-use crate::{Error, ErrorKind, Kerberos, KerberosState, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind, Kerberos, KerberosState};
 
 /// `KerbTicketLogon` value of `KERB_LOGON_SUBMIT_TYPE`.
 pub(crate) const KERB_TICKET_LOGON_MESSAGE_TYPE: u32 = 10;
@@ -185,7 +187,7 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
     };
 
     let checksum = checksum_sha_aes(
-        tgt.session_key.as_ref(),
+        tgt.session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
         &picky_asn1_der::to_vec(&req_body)?,
         &aes_size,
@@ -209,7 +211,7 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
 
     let encoded_authenticator = Zeroizing::new(picky_asn1_der::to_vec(&authenticator)?);
     let encrypted_authenticator = tgt.cipher_suite.cipher().encrypt(
-        tgt.session_key.as_ref(),
+        tgt.session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
         &encoded_authenticator,
     )?;
@@ -245,7 +247,7 @@ pub(super) struct TgsReply {
     /// The decrypted reply. Its `key` value is emptied: the key is in `session_key`.
     pub(super) part: EncKdcRepPart,
     pub(super) cipher_suite: CipherSuite,
-    pub(super) session_key: Secret<Vec<u8>>,
+    pub(super) session_key: SecretSlice<u8>,
 }
 
 /// Decrypts and checks a TGS-REP obtained with `tgt` for a request with `nonce`.
@@ -286,7 +288,7 @@ pub(super) fn process_tgs_rep(
         tgt.cipher_suite
             .cipher()
             .decrypt(
-                tgt.session_key.as_ref(),
+                tgt.session_key.expose_secret(),
                 TGS_REP_ENC_SESSION_KEY,
                 &tgs_rep.enc_part.0.cipher.0.0,
             )
@@ -320,8 +322,8 @@ pub(super) fn process_tgs_rep(
     }
 
     let cipher_suite = super::aes_cipher_suite(integer_to_i32(&part.key.0.key_type.0)?)?;
-    let session_key = Secret::new(std::mem::take(&mut part.key.0.key_value.0.0));
-    if session_key.as_ref().len() != cipher_suite.cipher().key_size() {
+    let session_key = SecretSlice::from(std::mem::take(&mut part.key.0.key_value.0.0));
+    if session_key.expose_secret().len() != cipher_suite.cipher().key_size() {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             "the TGS-REP session key length does not match its encryption type",
@@ -380,7 +382,7 @@ pub(super) fn build_krb_cred(
 
     let encoded_enc_part = Zeroizing::new(picky_asn1_der::to_vec(&enc_part)?);
     let cipher = service_ticket.cipher_suite.cipher().encrypt(
-        service_ticket.session_key.as_ref(),
+        service_ticket.session_key.expose_secret(),
         KRB_CRED_ENC_PART,
         &encoded_enc_part,
     )?;
@@ -506,7 +508,7 @@ impl Kerberos {
         target_name: &str,
         ntlm: Option<&NtlmRedirectionPolicy>,
     ) -> crate::Result<Zeroizing<Vec<u8>>> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 "remote credential guard credentials require an established Kerberos context",

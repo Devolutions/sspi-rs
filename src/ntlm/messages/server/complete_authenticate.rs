@@ -1,3 +1,4 @@
+use secrecy::{ExposeSecret, SecretSlice};
 use tracing::debug;
 
 use crate::SecurityStatus;
@@ -108,10 +109,10 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
             context.send_signing_key = generate_signing_key(session_key.as_ref(), SERVER_SIGN_MAGIC);
             context.recv_signing_key = generate_signing_key(session_key.as_ref(), CLIENT_SIGN_MAGIC);
             context.send_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).as_ref(),
+                generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).expose_secret(),
             ));
             context.recv_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).as_ref(),
+                generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).expose_secret(),
             ));
 
             // Replace identity with the matched candidate (wire user/domain
@@ -119,7 +120,7 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
             // identity so downstream consumers get the authenticated result.
             debug!(candidate_index = i, "credential candidate matched");
             context.identity = Some(candidate);
-            context.session_key = Some(session_key.into());
+            context.session_key = Some(SecretSlice::from(session_key.to_vec()));
             context.state = NtlmState::Final;
 
             return Ok(SecurityStatus::Ok);

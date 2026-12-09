@@ -4,25 +4,27 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{Authenticator, EncTicketPart, KerberosStringAsn1, PrincipalName};
 use picky_krb::messages::ApReq;
 
-use crate::{Error, ErrorKind, Result, Secret, Username};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind, Result, Username};
 
 /// Decrypts the [ApReq] ticket and returns decoded encrypted part of the ticket.
-pub(super) fn decrypt_ap_req_ticket(key: &Secret<Vec<u8>>, ap_req: &ApReq) -> Result<EncTicketPart> {
+pub(super) fn decrypt_ap_req_ticket(key: &SecretSlice<u8>, ap_req: &ApReq) -> Result<EncTicketPart> {
     let ticket_enc_part = &ap_req.0.ticket.0.0.enc_part.0;
     let cipher = CipherSuite::try_from(ticket_enc_part.etype.0.0.as_slice())?.cipher();
 
-    let encoded_enc_part = cipher.decrypt(key.as_ref(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
+    let encoded_enc_part = cipher.decrypt(key.expose_secret(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
 
     Ok(picky_asn1_der::from_bytes(&encoded_enc_part)?)
 }
 
 /// Decrypts [ApReq] Authenticator and returns decoded authenticator.
-pub(super) fn decrypt_ap_req_authenticator(session_key: &Secret<Vec<u8>>, ap_req: &ApReq) -> Result<Authenticator> {
+pub(super) fn decrypt_ap_req_authenticator(session_key: &SecretSlice<u8>, ap_req: &ApReq) -> Result<Authenticator> {
     let encrypted_authenticator = &ap_req.0.authenticator.0;
     let cipher = CipherSuite::try_from(encrypted_authenticator.etype.0.0.as_slice())?.cipher();
 
     let encoded_authenticator = cipher.decrypt(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         AP_REQ_AUTHENTICATOR,
         &encrypted_authenticator.cipher.0.0,
     )?;

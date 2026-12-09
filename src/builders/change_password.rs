@@ -1,13 +1,15 @@
 use std::cell::RefCell;
 use std::ops::DerefMut;
 
-use crate::{Error, ErrorKind, Result, Secret, SecurityBuffer};
+use secrecy::SecretString;
+
+use crate::{Error, ErrorKind, Result, SecurityBuffer};
 
 pub struct ChangePassword<'a> {
     pub domain_name: String,
     pub account_name: String,
-    pub old_password: Secret<String>,
-    pub new_password: Secret<String>,
+    pub old_password: SecretString,
+    pub new_password: SecretString,
     pub impersonating: bool,
     pub output: &'a mut [SecurityBuffer],
 }
@@ -16,8 +18,8 @@ pub struct ChangePassword<'a> {
 struct ChangePasswordBuilderInner<'a> {
     domain_name: Option<String>,
     account_name: Option<String>,
-    old_password: Option<Secret<String>>,
-    new_password: Option<Secret<String>>,
+    old_password: Option<SecretString>,
+    new_password: Option<SecretString>,
     impersonating: bool,
     output: Option<&'a mut [SecurityBuffer]>,
 }

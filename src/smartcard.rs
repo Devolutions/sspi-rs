@@ -17,11 +17,12 @@ use cryptoki::session::{Session, UserType};
 use cryptoki::types::AuthPin;
 use picky::key::PrivateKey;
 use picky_asn1_x509::Certificate;
+use secrecy::{ExposeSecret, SecretSlice};
 use uuid::Uuid;
 use winscard::SmartCard as PivSmartCard;
 
 use crate::pk_init::SigningScheme;
-use crate::{Error, ErrorKind, Result, Secret, SmartCardIdentity, SmartCardType};
+use crate::{Error, ErrorKind, Result, SmartCardIdentity, SmartCardType};
 
 /// Smart cad API to use.
 pub(crate) enum SmartCardApi {
@@ -73,7 +74,7 @@ impl fmt::Debug for SmartCardApi {
 #[derive(Debug)]
 pub(crate) struct SmartCard {
     smart_card_type: SmartCardApi,
-    pin: Secret<Vec<u8>>,
+    pin: SecretSlice<u8>,
     /// Signature scheme determined by the type of the smart card certificate key.
     signing_scheme: SigningScheme,
 }
@@ -105,12 +106,12 @@ impl SmartCard {
                         ErrorKind::IncompleteCredentials,
                         "emulated smart card private key is missing",
                     ))?
-                    .as_ref()
+                    .expose_secret()
                     .clone();
 
                 Self::new_emulated(
                     Cow::Owned(reader_name.clone()),
-                    scard_pin.as_ref().to_vec(),
+                    scard_pin.expose_secret().to_vec(),
                     user_pin,
                     private_key,
                     certificate,
@@ -150,7 +151,7 @@ impl SmartCard {
     fn new_emulated(
         reader_name: Cow<'static, str>,
         scard_pin: Vec<u8>,
-        user_pin: Secret<Vec<u8>>,
+        user_pin: SecretSlice<u8>,
         private_key: PrivateKey,
         certificate: &Certificate,
         signing_scheme: SigningScheme,
@@ -172,7 +173,7 @@ impl SmartCard {
     /// Creates a new [SmartCard] instance with the system provided smart card inside (Windows API).
     #[cfg(target_os = "windows")]
     fn new_windows_native(
-        user_pin: Secret<Vec<u8>>,
+        user_pin: SecretSlice<u8>,
         container_name: String,
         signing_scheme: SigningScheme,
     ) -> Result<Self> {
@@ -187,7 +188,7 @@ impl SmartCard {
     #[cfg(not(target_arch = "wasm32"))]
     fn new_system_provided(
         pkcs11_module_path: &Path,
-        user_pin: Secret<Vec<u8>>,
+        user_pin: SecretSlice<u8>,
         reader_name: String,
         certificate: Certificate,
         signing_scheme: SigningScheme,
@@ -216,7 +217,7 @@ impl SmartCard {
 
         match &mut self.smart_card_type {
             SmartCardApi::PivEmulated(scard) => {
-                scard.verify_pin(self.pin.as_ref())?;
+                scard.verify_pin(self.pin.expose_secret())?;
 
                 Ok(match self.signing_scheme {
                     SigningScheme::RsaSha1 => scard.sign_hashed(digest)?,
@@ -246,7 +247,7 @@ impl SmartCard {
 
                 let session = pkcs11_module.open_ro_session(slot)?;
 
-                let pin = String::from_utf8(self.pin.as_ref().to_vec())?;
+                let pin = String::from_utf8(self.pin.expose_secret().to_vec())?;
                 let pin = AuthPin::new(pin.into());
                 session.login(UserType::User, Some(&pin))?;
 
@@ -274,7 +275,9 @@ impl SmartCard {
                 ))
             }
             #[cfg(target_os = "windows")]
-            SmartCardApi::Windows { container_name } => sign_data_win_api(container_name, self.pin.as_ref(), &digest),
+            SmartCardApi::Windows { container_name } => {
+                sign_data_win_api(container_name, self.pin.expose_secret(), &digest)
+            }
         }
     }
 }
@@ -497,9 +500,9 @@ mod tests {
     use picky::signature::SignatureAlgorithm;
     use picky::x509::Cert;
     use picky_asn1_x509::Certificate;
+    use secrecy::SecretSlice;
 
     use super::{SmartCard, ecdsa_signature_to_der};
-    use crate::Secret;
     use crate::pk_init::SigningScheme;
 
     const EC_P256_PRIVATE_KEY: &str = include_str!("../test_assets/ec_p256.key");
@@ -526,7 +529,7 @@ mod tests {
         let mut smart_card = SmartCard::new_emulated(
             "Reader 0".into(),
             b"123456".to_vec(),
-            Secret::new(b"123456".to_vec()),
+            SecretSlice::from(b"123456".to_vec()),
             private_key.clone(),
             &certificate,
             SigningScheme::EcdsaP256Sha256,
@@ -551,7 +554,7 @@ mod tests {
         let mut smart_card = SmartCard::new_emulated(
             "Reader 0".into(),
             b"123456".to_vec(),
-            Secret::new(b"654321".to_vec()),
+            SecretSlice::from(b"654321".to_vec()),
             private_key,
             &certificate,
             SigningScheme::EcdsaP256Sha256,

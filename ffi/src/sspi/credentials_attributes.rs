@@ -5,7 +5,8 @@ use std::slice::from_raw_parts;
 use ffi_types::sspi::SecWChar;
 pub use ffi_types::sspi::{SecPkgCredentialsKdcProxySettingsW, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW};
 use libc::c_void;
-use sspi::{Error, ErrorKind, Result, Secret};
+use secrecy::SecretString;
+use sspi::{Error, ErrorKind, Result};
 
 use super::utils::hostname;
 
@@ -13,7 +14,7 @@ use super::utils::hostname;
 pub struct KdcProxySettings {
     pub proxy_server: String,
     #[allow(dead_code)]
-    pub client_tls_cred: Option<Secret<String>>,
+    pub client_tls_cred: Option<SecretString>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -126,7 +127,7 @@ pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>) -> Result<Kd
 
         let client_tls_cred = String::from_utf16(client_tls_cred_data)?;
 
-        Some(Secret::from(client_tls_cred))
+        Some(SecretString::from(client_tls_cred))
     } else {
         None
     };

@@ -13,6 +13,7 @@ use picky_asn1_x509::{AesParameters, AlgorithmIdentifierParameters, oids};
 use picky_krb::crypto::aes::AES256_KEY_SIZE;
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use secrecy::ExposeSecret;
 use sspi::modpow;
 use thiserror::Error;
 use uuid::Uuid;
@@ -341,9 +342,9 @@ pub fn compute_l2_key(
     rk: &GroupKeyEnvelope,
 ) -> CryptoResult<Vec<u8>> {
     let mut l1 = rk.l1;
-    let mut l1_key = rk.l1_key.as_ref().clone();
+    let mut l1_key = rk.l1_key.expose_secret().to_vec();
     let mut l2 = rk.l2;
-    let mut l2_key = rk.l2_key.as_ref().clone();
+    let mut l2_key = rk.l2_key.expose_secret().to_vec();
     let mut reseed_l2 = l2 == 31 || rk.l1 != request_l1;
 
     //  MS-GKDI 2.2.4 Group key Envelope

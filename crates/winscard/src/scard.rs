@@ -13,7 +13,7 @@ use p256::pkcs8::DecodePrivateKey as _;
 use picky::key::{KeyKind, PrivateKey};
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, RsaPrivateKey};
-use secret::{Secret, SecretPrivateKey};
+use secrecy::{ExposeSecret, SecretSlice};
 use sha1::Sha1;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use crate::card_capability_container::build_ccc;
 use crate::chuid::{CHUID_LENGTH, build_chuid};
 use crate::piv_cert::{build_auth_cert, build_yubikey_auth_cert};
 use crate::scard_context::{
-    DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP, MICROSOFT_SCARD_DRIVER_LOCATION,
+    DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP, MICROSOFT_SCARD_DRIVER_LOCATION, SecretPrivateKey,
     YUBIKEY_CARD_NAME, YUBIKEY_SCARD_DRIVER_LOCATION,
 };
 use crate::winscard::{AttributeId, ControlCode, Protocol, ReaderAction, ShareMode, TransmitOutData, WinScard};
@@ -173,10 +173,10 @@ fn parse_ec_key(private_key: &PrivateKey) -> WinScardResult<Option<p256::SecretK
             Ok(None)
         }
         KeyKind::Ec => {
-            let pkcs8 = Secret::new(private_key.to_pkcs8()?);
+            let pkcs8 = secrecy::zeroize::Zeroizing::new(private_key.to_pkcs8()?);
 
             // The PKCS#8 decoder checks that the key is on the P-256 curve.
-            let secret_key = p256::SecretKey::from_pkcs8_der(pkcs8.as_ref()).map_err(|_| {
+            let secret_key = p256::SecretKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| {
                 Error::new(
                     ErrorKind::UnsupportedFeature,
                     "only the P-256 curve is supported for EC smart card keys",
@@ -263,7 +263,7 @@ pub struct SmartCard<'a> {
     reader_name: Cow<'a, str>,
     chuid: [u8; CHUID_LENGTH],
     ccc: Vec<u8>,
-    pin: Secret<Vec<u8>>,
+    pin: SecretSlice<u8>,
     auth_cert: Vec<u8>,
     auth_pk: SecretPrivateKey,
     key: CardKey,
@@ -272,7 +272,7 @@ pub struct SmartCard<'a> {
     // We are using this flag to track incorrect smart card usage.
     transaction: bool,
     pending_command: Option<Command<1024>>,
-    pending_response: Option<Secret<Vec<u8>>>,
+    pending_response: Option<SecretSlice<u8>>,
     // We keep it just for compatibility reasons with WinSCard API.
     // Usually, the mstsc.exe doesn't use scard attributes for connection establishing.
     attributes: BTreeMap<AttributeId, Cow<'a, [u8]>>,
@@ -507,7 +507,7 @@ impl SmartCard<'_> {
                     }
                     // Retrieve the number of further allowed retries if the data field is absent
                     // Otherwise just compare the provided PIN with the stored one
-                    if cmd.data().is_empty() || cmd.data() != self.pin.as_ref().as_slice() {
+                    if cmd.data().is_empty() || cmd.data() != self.pin.expose_secret() {
                         return Ok(Status::VerificationFailedWithRetries.into());
                     } else {
                         // data field is present and the provided PIN is correct -> change state and return OK
@@ -558,7 +558,7 @@ impl SmartCard<'_> {
                 Ok(yubikey::CONTAINER_MAP_TAG) => return Ok(Response::new(Status::OK, Some(yubikey.container_map()))),
                 Ok(yubikey::PRINTED_INFORMATION_TAG) => {
                     return Ok(if self.state == SCardState::PinVerified {
-                        Response::new(Status::OK, Some(yubikey.printed_information().as_ref().to_vec()))
+                        Response::new(Status::OK, Some(yubikey.printed_information().expose_secret().to_vec()))
                     } else {
                         Status::SecurityStatusNotSatisfied.into()
                     });
@@ -698,7 +698,7 @@ impl SmartCard<'_> {
         };
 
         let signed_challenge = match &self.key {
-            CardKey::Rsa => Secret::new(self.sign_padded(challenge)?),
+            CardKey::Rsa => SecretSlice::from(self.sign_padded(challenge)?),
             CardKey::EcP256 { secret_key, .. } if key_agreement => {
                 // NIST.SP.800-73-4, Part 2, Section 3.2.4 and Appendix A.4.2: the response is the x-coordinate of the shared point.
                 // The other party public key must be an uncompressed point: `0x04 || X || Y`.
@@ -710,17 +710,17 @@ impl SmartCard<'_> {
                     return Ok(Status::IncorrectDataField.into());
                 };
 
-                Secret::new(secret_key.diffie_hellman(&public_key).raw_secret_bytes().to_vec())
+                SecretSlice::from(secret_key.diffie_hellman(&public_key).raw_secret_bytes().to_vec())
             }
             // NIST.SP.800-73-4, Part 2, Appendix A.4.2: the challenge is the hash that is signed as is.
             CardKey::EcP256 { secret_key, .. } => match ecdsa_sign_prehash(secret_key, challenge) {
-                Ok(signature) => Secret::new(signature),
+                Ok(signature) => SecretSlice::from(signature),
                 Err(_) => return Ok(Status::IncorrectDataField.into()),
             },
         };
-        self.pending_response = Some(Secret::new(encode_dynamic_authentication_response(
+        self.pending_response = Some(SecretSlice::from(encode_dynamic_authentication_response(
             tlv_tags::DAT_RESPONSE,
-            signed_challenge.as_ref().as_slice(),
+            signed_challenge.expose_secret(),
         )));
         self.get_response()
     }
@@ -797,7 +797,7 @@ impl SmartCard<'_> {
     }
 
     fn sign_padded(&self, data: impl AsRef<[u8]>) -> WinScardResult<Vec<u8>> {
-        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.as_ref())?;
+        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.expose_secret())?;
         // According to the specification, the PIV smart card accepts already padded digest.
         // So, it's safe to use the `rsa_decrypt_and_check` function here.
         let signature = rsa::hazmat::rsa_decrypt_and_check(
@@ -818,7 +818,7 @@ impl SmartCard<'_> {
     /// Signs the provided data using the smart card private key.
     /// *Warning 1*. The input data should be a *SHA1* hash of the actually you want to sign.
     pub fn sign_hashed(&self, data: impl AsRef<[u8]>) -> WinScardResult<Vec<u8>> {
-        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.as_ref())?;
+        let rsa_private_key = RsaPrivateKey::try_from(self.auth_pk.expose_secret())?;
         let signature = rsa_private_key.sign(Pkcs1v15Sign::new::<Sha1>(), data.as_ref())?;
 
         Ok(signature)
@@ -842,7 +842,7 @@ impl SmartCard<'_> {
 
     /// Verifies the PIN code. This method alters the scard state.
     pub fn verify_pin(&mut self, pin: &[u8]) -> WinScardResult<()> {
-        if *self.pin.as_ref() != Self::pad_pin(pin.into()) {
+        if self.pin.expose_secret() != Self::pad_pin(pin.into()) {
             return Err(Error::new(
                 ErrorKind::InvalidValue,
                 "PIN verification error: Invalid PIN",
@@ -855,13 +855,19 @@ impl SmartCard<'_> {
     }
 
     fn get_next_response_chunk(&mut self) -> Option<(Vec<u8>, usize)> {
-        let vec: &mut Vec<u8> = self.pending_response.as_mut()?.as_mut();
-        if vec.is_empty() {
+        let pending = self.pending_response.take()?;
+        let slice = pending.expose_secret();
+        if slice.is_empty() {
             return None;
         }
-        let next_chunk_length = CHUNK_SIZE.min(vec.len());
-        let chunk = vec.drain(0..next_chunk_length).collect::<Vec<u8>>();
-        Some((chunk, vec.len()))
+        let next_chunk_length = CHUNK_SIZE.min(slice.len());
+        let (chunk, rest) = slice.split_at(next_chunk_length);
+        let chunk = chunk.to_vec();
+        let bytes_left = rest.len();
+        if !rest.is_empty() {
+            self.pending_response = Some(SecretSlice::from(rest.to_vec()));
+        }
+        Some((chunk, bytes_left))
     }
 }
 
@@ -1321,11 +1327,11 @@ mod tests {
 
         let data = "My message".as_bytes();
 
-        let rsa_pk = RsaPrivateKey::try_from(scard.auth_pk.as_ref()).expect("Can't convert the private key");
+        let rsa_pk = RsaPrivateKey::try_from(scard.auth_pk.expose_secret()).expect("Can't convert the private key");
         // sign the data using the PKCS1-v1.5 padding scheme
         let signature_algorithm = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA3_512);
         let signed_data = signature_algorithm
-            .sign(data, scard.auth_pk.as_ref())
+            .sign(data, scard.auth_pk.expose_secret())
             .expect("Error while signing the data");
         // extract the padded hash by decrypting the signature using the public key
         // we need to extract the padded hash to calculate the signature ourselves
@@ -1389,7 +1395,7 @@ mod tests {
                 .verify(
                     &scard
                         .auth_pk
-                        .as_ref()
+                        .expose_secret()
                         .to_public_key()
                         .expect("Error while creating public key from a private key"),
                     data,

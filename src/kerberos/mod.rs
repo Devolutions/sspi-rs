@@ -24,6 +24,7 @@ use picky_krb::gss_api::WrapToken;
 use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use secrecy::ExposeSecret;
 use time::{Duration, OffsetDateTime};
 use url::Url;
 
@@ -87,7 +88,7 @@ pub static PACKAGE_INFO: LazyLock<PackageInfo> = LazyLock::new(|| PackageInfo {
     comment: String::from("Kerberos Security Package"),
 });
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone)]
 pub enum KerberosState {
     Client(Box<KerberosClientState>),
     Server(KerberosServerState),
@@ -142,7 +143,7 @@ impl Kerberos {
     /// so read the principal through `Negotiate::client_principal` instead.
     /// Unlike the `Username` from [`Sspi::query_context_names`], the name components and the realm keep the ticket's case.
     pub fn client_principal(&self) -> Option<&ClientPrincipal> {
-        if self.state == KerberosState::Final {
+        if matches!(self.state, KerberosState::Final) {
             self.client_principal.as_ref()
         } else {
             None
@@ -465,7 +466,7 @@ impl Sspi for Kerberos {
         _flags: crate::EncryptionFlags,
         message: &mut [SecurityBufferRef<'_>],
     ) -> Result<SecurityStatus> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
@@ -530,7 +531,7 @@ impl Sspi for Kerberos {
             mut encrypted,
             confounder,
             ki: _,
-        } = cipher.encrypt_no_checksum(key.as_ref(), key_usage, &payload)?;
+        } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
 
         // Find `Data` buffers (including `Data` buffers with the `READONLY_WITH_CHECKSUM` flag).
         let mut data_to_sign =
@@ -547,7 +548,7 @@ impl Sspi for Kerberos {
         data_to_sign.extend_from_slice(&vec![0; usize::from(self.encryption_params.ec)]);
         data_to_sign.extend_from_slice(&wrap_token.header());
 
-        let checksum = cipher.encryption_checksum(key.as_ref(), key_usage, &data_to_sign)?;
+        let checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
 
         encrypted.extend_from_slice(&checksum);
 
@@ -585,7 +586,7 @@ impl Sspi for Kerberos {
 
     #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn decrypt_message(&mut self, message: &mut [SecurityBufferRef<'_>]) -> Result<DecryptionFlags> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
@@ -652,7 +653,7 @@ impl Sspi for Kerberos {
                     "integrity-only WRAP tokens are only supported for AES cipher suites",
                 )
             })?;
-            return decrypt_integrity_only_wrap(&wrap_token, key.as_ref(), &aes_size, key_usage, message);
+            return decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message);
         }
 
         // The header inside the encrypted body repeats the outer header, with RRC zero (RFC 4121 §4.2.4).
@@ -681,7 +682,7 @@ impl Sspi for Kerberos {
             confounder,
             checksum,
             ki: _,
-        } = cipher.decrypt_no_checksum(key.as_ref(), key_usage, &checksum)?;
+        } = cipher.decrypt_no_checksum(key.expose_secret(), key_usage, &checksum)?;
 
         if decrypted.len() < usize::from(wrap_token.ec) + WrapToken::header_len() {
             return Err(Error::new(ErrorKind::DecryptFailure, "decrypted data is too short"));
@@ -721,7 +722,7 @@ impl Sspi for Kerberos {
             });
         data_to_sign.extend_from_slice(wrap_token_header);
 
-        let calculated_checksum = cipher.encryption_checksum(key.as_ref(), key_usage, &data_to_sign)?;
+        let calculated_checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
 
         if calculated_checksum != checksum {
             return Err(picky_krb::crypto::KerberosCryptoError::IntegrityCheck.into());
@@ -736,7 +737,7 @@ impl Sspi for Kerberos {
     fn query_context_sizes(&mut self) -> Result<ContextSizes> {
         // We prevent users from calling `query_context_sizes` on a non-established security context
         // because it can lead to invalid values being returned.
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
@@ -1087,10 +1088,12 @@ pub mod test_data {
     use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
     use picky_krb::gss_api::MechTypeList;
 
+    use secrecy::SecretBox;
+
     use super::{EncryptionParams, KerberosConfig, KerberosState};
     use crate::kerberos::ServerProperties;
     use crate::kerberos::config::KdcResolution;
-    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Secret, Utf16String, ZeroizedUtf16String};
+    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Utf16String, ZeroizedUtf16String};
 
     /// Layout of the U2U `mechToken` that a Windows SSPI initiator or FreeRDP sends, with example names.
     /// The `TGT-REQ` is for `TERMSRV/VM1.example.com` and has `server-realm [3]`.
@@ -1118,7 +1121,7 @@ pub mod test_data {
             auth_identity: Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
                 user: Utf16String::from_str("fake_user"),
                 domain: Utf16String::from_str("FAKE_DOMAIN"),
-                password: Secret::new(ZeroizedUtf16String(Utf16String::from_str("fake_password"))),
+                password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str("fake_password")))),
             })),
             encryption_params: EncryptionParams {
                 encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),

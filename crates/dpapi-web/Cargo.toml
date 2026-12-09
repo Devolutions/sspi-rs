@@ -24,6 +24,7 @@ panic_hook = ["dep:console_error_panic_hook"]
 # DPAPI
 dpapi.workspace = true
 dpapi-transport.workspace = true
+secrecy = "0.10"
 sspi = { path = "../..", version = "0.23" }
 
 # WASM

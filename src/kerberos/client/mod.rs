@@ -41,19 +41,21 @@ use crate::kerberos::messages::{
 use crate::kerberos::pa_datas::{AsRepSessionKeyExtractor, AsRequestNonces};
 use crate::kerberos::utils::serialize_message;
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EC, TGT_SERVICE_NAME};
+use secrecy::SecretSlice;
+
 use crate::pku2u::generate_authenticator_extension;
 use crate::rcg::{CapturedTgt, ClientBinding};
 use crate::utils::{generate_random_symmetric_key, parse_target_name};
 use crate::{
     BufferType, ClientRequestFlags, ClientResponseFlags, CredentialsBuffers, Error, ErrorKind,
-    InitializeSecurityContextResult, Kerberos, KerberosState, Result, Secret, SecurityBuffer, SecurityStatus, SspiImpl,
+    InitializeSecurityContextResult, Kerberos, KerberosState, Result, SecurityBuffer, SecurityStatus, SspiImpl,
 };
 
 #[allow(
     clippy::enum_variant_names,
     reason = "the `Exchange` postfix is meaningful for these variant names"
 )]
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone)]
 pub enum KerberosClientState {
     #[default]
     TgtExchange,
@@ -77,7 +79,7 @@ pub enum KerberosClientState {
     },
     BeforeApExchange {
         tgs_rep: TgsRep,
-        session_key: Secret<Vec<u8>>,
+        session_key: SecretSlice<u8>,
         context_requirements: ClientRequestFlags,
         mech_id: ObjectIdentifier,
     },

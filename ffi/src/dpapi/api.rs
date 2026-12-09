@@ -20,14 +20,14 @@ mod inner {
     use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
     use dpapi_transport::{ProxyOptions, Transport};
     use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
-    use sspi::Secret;
+    use secrecy::SecretSlice;
     use url::Url;
     use uuid::Uuid;
 
     #[allow(clippy::extra_unused_type_parameters)]
     pub(crate) async fn n_crypt_unprotect_secret<T: Transport>(
         args: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
-    ) -> Result<Secret<Vec<u8>>> {
+    ) -> Result<SecretSlice<u8>> {
         if let Some(ProxyOptions {
             proxy,
             get_session_token,
@@ -35,7 +35,7 @@ mod inner {
         {
             println!("proxy: {proxy}");
             println!(
-                "token: {}",
+                "token: {:?}",
                 get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
                     .await
                     .unwrap()
@@ -56,7 +56,7 @@ mod inner {
         {
             println!("proxy: {proxy}");
             println!(
-                "token: {}",
+                "token: {:?}",
                 get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
                     .await
                     .unwrap()

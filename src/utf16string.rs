@@ -1,5 +1,6 @@
 use std::ops::Not;
 
+use secrecy::CloneableSecret;
 pub use widestring::error::Utf16Error;
 pub use widestring::{U16CStr, U16CString, Utf16Str, Utf16String};
 use zeroize::Zeroize;
@@ -213,8 +214,12 @@ impl AsRef<Utf16Str> for ZeroizedUtf16String {
     }
 }
 
+impl CloneableSecret for ZeroizedUtf16String {}
+
 #[derive(Zeroize, Clone, Eq, PartialEq, Default, Debug)]
 pub struct NonEmpty<T: AsRef<Utf16Str>>(T);
+
+impl CloneableSecret for NonEmpty<ZeroizedUtf16String> {}
 
 impl<T: AsRef<Utf16Str>> NonEmpty<T> {
     pub fn new(value: T) -> Option<NonEmpty<T>> {

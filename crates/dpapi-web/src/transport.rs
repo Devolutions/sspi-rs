@@ -5,7 +5,7 @@ use dpapi_transport::{ConnectOptions, Stream, Transport};
 use futures_util::{AsyncRead, AsyncWrite};
 use gloo_net::websocket;
 use gloo_net::websocket::futures::WebSocket;
-use sspi::Secret;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 use uuid::Uuid;
 
@@ -73,13 +73,15 @@ impl WasmTransport {
     async fn ws_connect(
         mut proxy: Url,
         session_id: Uuid,
-        session_token: &Secret<String>,
+        session_token: &SecretString,
     ) -> Result<FuturesStream<ErasedReadWrite>, Error> {
         proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
 
         // The token goes only into the URL that opens the connection, so `proxy` is safe to log.
         let mut ws_url = proxy.clone();
-        ws_url.query_pairs_mut().append_pair("token", session_token.as_ref());
+        ws_url
+            .query_pairs_mut()
+            .append_pair("token", session_token.expose_secret());
 
         let ws = WebSocket::open(ws_url.as_str()).map_err(Error::other)?;
 

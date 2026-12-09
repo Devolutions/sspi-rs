@@ -42,7 +42,9 @@ use super::session::RemoteGuardSession;
 use super::{FILETIME_UNIX_EPOCH_OFFSET_SECONDS, aes_cipher_suite, etype_of, integer_to_i32, wrap};
 use crate::crypto::compute_md5;
 use crate::kerberos::{KERBEROS_VERSION, TGT_SERVICE_NAME};
-use crate::{Error, ErrorKind, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind};
 
 /// Upper bound on any ASN.1 input of an operation.
 pub const MAX_OPERATION_INPUT_LEN: usize = 64 * 1024;
@@ -211,7 +213,7 @@ pub struct PackApReplyRequest<'a> {
 
 struct ServerSubkey {
     cipher_suite: CipherSuite,
-    key: Secret<Vec<u8>>,
+    key: SecretSlice<u8>,
 }
 
 /// Authenticator subkeys supplied by the server, bounded and evicted oldest first.
@@ -232,14 +234,14 @@ impl ServerSubkeys {
 
         self.entries.push(ServerSubkey {
             cipher_suite,
-            key: Secret::new(key.to_vec()),
+            key: SecretSlice::from(key.to_vec()),
         });
     }
 
     fn find(&self, cipher_suite: &CipherSuite, key: &[u8]) -> Option<&ServerSubkey> {
         let mut found = None;
         for entry in &self.entries {
-            if wrap::constant_time_eq(entry.key.as_ref(), key) && found.is_none() {
+            if wrap::constant_time_eq(entry.key.expose_secret(), key) && found.is_none() {
                 found = Some(entry);
             }
         }
@@ -289,7 +291,7 @@ fn filetime(time: OffsetDateTime, microseconds: u32) -> crate::Result<i64> {
 /// Resolved key of an operation.
 struct OperationKey {
     cipher_suite: CipherSuite,
-    key: Secret<Vec<u8>>,
+    key: SecretSlice<u8>,
 }
 
 impl RemoteGuardSession {
@@ -333,7 +335,7 @@ impl RemoteGuardSession {
         let plaintext = key
             .cipher_suite
             .cipher()
-            .decrypt(key.key.as_ref(), usage, &encrypted.cipher.0.0)
+            .decrypt(key.key.expose_secret(), usage, &encrypted.cipher.0.0)
             .map_err(|_| {
                 Error::new(
                     ErrorKind::DecryptFailure,
@@ -345,7 +347,10 @@ impl RemoteGuardSession {
     }
 
     fn encrypt_to_der(&self, key: &OperationKey, usage: i32, plaintext: &[u8]) -> crate::Result<Vec<u8>> {
-        let cipher = key.cipher_suite.cipher().encrypt(key.key.as_ref(), usage, plaintext)?;
+        let cipher = key
+            .cipher_suite
+            .cipher()
+            .encrypt(key.key.expose_secret(), usage, plaintext)?;
 
         Ok(picky_asn1_der::to_vec(&encrypted_data(&key.cipher_suite, cipher))?)
     }
@@ -379,7 +384,7 @@ impl RemoteGuardSession {
         } else {
             let aes_size = wrap::aes_size(&key.cipher_suite)?;
             checksum_sha_aes(
-                key.key.as_ref(),
+                key.key.expose_secret(),
                 TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
                 request.request_body,
                 &aes_size,
@@ -594,7 +599,7 @@ impl RemoteGuardSession {
     }
 
     fn store_reply_key(&mut self, reply: &mut EncKdcRepPart) -> crate::Result<Vec<u8>> {
-        let key = Secret::new(std::mem::take(&mut reply.key.0.key_value.0.0));
+        let key = SecretSlice::from(std::mem::take(&mut reply.key.0.key_value.0.0));
         let cipher_suite = aes_cipher_suite(integer_to_i32(&reply.key.0.key_type.0)?)?;
 
         let role = match reply.sname.0.name_string.0.0.first() {
@@ -610,7 +615,12 @@ impl RemoteGuardSession {
         if role == KeyRole::TicketGranting {
             Ok(handle)
         } else {
-            Ok(self.key_store.get(encryption_type, &handle, role)?.key.as_ref().clone())
+            Ok(self
+                .key_store
+                .get(encryption_type, &handle, role)?
+                .key
+                .expose_secret()
+                .to_vec())
         }
     }
 
@@ -618,7 +628,7 @@ impl RemoteGuardSession {
     ///
     /// Returns a DER-encoded `EncAPRepPart`. The subkey it may contain was chosen by the service and is
     /// returned to the server as is.
-    pub fn decrypt_ap_reply(&mut self, request: DecryptApReplyRequest<'_>) -> crate::Result<Secret<Vec<u8>>> {
+    pub fn decrypt_ap_reply(&mut self, request: DecryptApReplyRequest<'_>) -> crate::Result<SecretSlice<u8>> {
         self.check_usable()?;
 
         let key = self.owned_key(request.key, KeyRole::Service)?;
@@ -626,8 +636,9 @@ impl RemoteGuardSession {
 
         let reply: EncApRepPart = picky_asn1_der::from_bytes(&plaintext)
             .map_err(|_| Error::new(ErrorKind::InvalidToken, "invalid AP-REP encrypted part"))?;
+        let encoded = Zeroizing::new(picky_asn1_der::to_vec(&reply)?);
 
-        Ok(Secret::new(picky_asn1_der::to_vec(&reply)?))
+        Ok(SecretSlice::from(encoded.as_slice().to_vec()))
     }
 
     /// Encrypts an `EncAPRepPart` (key usage 12) into the `enc-part` of a `KRB_AP_REP` template.
@@ -687,7 +698,7 @@ impl RemoteGuardSession {
         let cipher = key
             .cipher_suite
             .cipher()
-            .encrypt(key.key.as_ref(), AP_REP_ENC, request.reply_body)?;
+            .encrypt(key.key.expose_secret(), AP_REP_ENC, request.reply_body)?;
 
         reply.0.enc_part = ExplicitContextTag2::from(encrypted_data(&key.cipher_suite, cipher));
 

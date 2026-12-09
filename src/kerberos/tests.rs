@@ -389,7 +389,9 @@ mod sealed_wrap_rotation {
         payload.extend_from_slice(&vec![0; usize::from(ec)]);
         payload.extend_from_slice(&wrap_token.header());
 
-        let mut body = cipher.encrypt(key.as_ref(), INITIATOR_SEAL, &payload).unwrap();
+        let mut body = cipher
+            .encrypt(secrecy::ExposeSecret::expose_secret(&key), INITIATOR_SEAL, &payload)
+            .unwrap();
         let body_len = body.len();
         body.rotate_right(rotation % body_len);
 

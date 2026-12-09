@@ -20,7 +20,9 @@ use rand::rngs::StdRng;
 use rand_core::Rng as _;
 
 use super::wrap::{aes_size, constant_time_eq};
-use crate::{Error, ErrorKind, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind};
 
 /// Upper bound on keys held by one Remote Credential Guard session.
 pub(crate) const MAX_KEYS: usize = 256;
@@ -36,7 +38,7 @@ pub(crate) enum KeyRole {
 
 pub(crate) struct StoredKey {
     pub(crate) cipher_suite: CipherSuite,
-    pub(crate) key: Secret<Vec<u8>>,
+    pub(crate) key: SecretSlice<u8>,
     pub(crate) role: KeyRole,
 }
 
@@ -61,14 +63,14 @@ impl KeyStore {
     pub(crate) fn insert(
         &mut self,
         cipher_suite: CipherSuite,
-        key: Secret<Vec<u8>>,
+        key: SecretSlice<u8>,
         role: KeyRole,
         rng: &mut StdRng,
     ) -> crate::Result<Vec<u8>> {
         aes_size(&cipher_suite)?;
 
         let key_size = cipher_suite.cipher().key_size();
-        if key.as_ref().len() != key_size {
+        if key.expose_secret().len() != key_size {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
                 "kerberos key length does not match its encryption type",
@@ -83,8 +85,8 @@ impl KeyStore {
         }
 
         if self.entries.iter().any(|entry| {
-            constant_time_eq(&entry.handle, key.as_ref())
-                || (entry.key.role != role && constant_time_eq(entry.key.key.as_ref(), key.as_ref()))
+            constant_time_eq(&entry.handle, key.expose_secret())
+                || (entry.key.role != role && constant_time_eq(entry.key.key.expose_secret(), key.expose_secret()))
         }) {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
@@ -98,9 +100,11 @@ impl KeyStore {
             rng.fill_bytes(&mut handle);
 
             let conflicts = self.entries.iter().fold(false, |found, entry| {
-                found | constant_time_eq(&entry.handle, &handle) | constant_time_eq(entry.key.key.as_ref(), &handle)
+                found
+                    | constant_time_eq(&entry.handle, &handle)
+                    | constant_time_eq(entry.key.key.expose_secret(), &handle)
             });
-            if !constant_time_eq(&handle, key.as_ref()) && !conflicts {
+            if !constant_time_eq(&handle, key.expose_secret()) && !conflicts {
                 break handle;
             }
         };
@@ -130,7 +134,7 @@ impl KeyStore {
             let matches_handle = constant_time_eq(&entry.handle, reference);
             let matches_service_key = role == KeyRole::Service
                 && entry.key.role == KeyRole::Service
-                && constant_time_eq(entry.key.key.as_ref(), reference);
+                && constant_time_eq(entry.key.key.expose_secret(), reference);
             if (matches_handle | matches_service_key) && found.is_none() {
                 found = Some(&entry.key);
             }
@@ -186,7 +190,7 @@ mod tests {
         let handle = store
             .insert(
                 CipherSuite::Aes256CtsHmacSha196,
-                Secret::new(vec![0x33; 32]),
+                SecretSlice::from(vec![0x33; 32]),
                 KeyRole::TicketGranting,
                 &mut rng,
             )
@@ -197,7 +201,7 @@ mod tests {
         assert!(store.contains_handle(&handle));
 
         let key = store.get(18, &handle, KeyRole::TicketGranting).unwrap();
-        assert_eq!(key.key.as_ref(), &vec![0x33; 32]);
+        assert_eq!(key.key.expose_secret(), &[0x33; 32]);
     }
 
     #[test]
@@ -208,14 +212,14 @@ mod tests {
         let handle = store
             .insert(
                 CipherSuite::Aes128CtsHmacSha196,
-                Secret::new(key.clone()),
+                SecretSlice::from(key.clone()),
                 KeyRole::Service,
                 &mut rng,
             )
             .unwrap();
 
         // Only service keys retained by this store are accepted by value.
-        assert_eq!(store.get(17, &key, KeyRole::Service).unwrap().key.as_ref(), &key);
+        assert_eq!(store.get(17, &key, KeyRole::Service).unwrap().key.expose_secret(), key);
         let err = store.get(17, &[0x45; 16], KeyRole::Service).err().unwrap();
         assert_eq!(err.error_type, ErrorKind::NoKerbKey);
         let err = store.get(18, &key, KeyRole::Service).err().unwrap();
@@ -244,12 +248,17 @@ mod tests {
                 ErrorKind::NoKerbKey
             );
             let service_handle = store
-                .insert(suite.clone(), Secret::new(service.clone()), KeyRole::Service, &mut rng)
+                .insert(
+                    suite.clone(),
+                    SecretSlice::from(service.clone()),
+                    KeyRole::Service,
+                    &mut rng,
+                )
                 .unwrap();
             let tgt_handle = store
                 .insert(
                     suite.clone(),
-                    Secret::new(tgt.clone()),
+                    SecretSlice::from(tgt.clone()),
                     KeyRole::TicketGranting,
                     &mut rng,
                 )
@@ -259,7 +268,7 @@ mod tests {
             assert!(!store.contains_handle(&tgt));
             for value in [&service_handle, &service] {
                 let key = store.get(etype, value, KeyRole::Service).unwrap();
-                assert_eq!(key.key.as_ref(), &service);
+                assert_eq!(key.key.expose_secret(), service);
                 assert_eq!(key.cipher_suite, suite);
                 assert_eq!(key.role, KeyRole::Service);
                 assert_eq!(
@@ -285,8 +294,8 @@ mod tests {
                     .get(etype, &tgt_handle, KeyRole::TicketGranting)
                     .unwrap()
                     .key
-                    .as_ref(),
-                &tgt
+                    .expose_secret(),
+                tgt
             );
             for role in [KeyRole::Service, KeyRole::TicketGranting] {
                 assert_eq!(
@@ -309,35 +318,40 @@ mod tests {
                     let unrelated = store
                         .insert(
                             suite.clone(),
-                            Secret::new(vec![0x11; suite.cipher().key_size()]),
+                            SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
                             existing_role,
                             &mut rng,
                         )
                         .unwrap();
                     let handle = store
-                        .insert(suite.clone(), Secret::new(original.clone()), existing_role, &mut rng)
+                        .insert(
+                            suite.clone(),
+                            SecretSlice::from(original.clone()),
+                            existing_role,
+                            &mut rng,
+                        )
                         .unwrap();
 
                     let err = store
-                        .insert(suite.clone(), Secret::new(handle.clone()), new_role, &mut rng)
+                        .insert(suite.clone(), SecretSlice::from(handle.clone()), new_role, &mut rng)
                         .unwrap_err();
                     assert_eq!(err.error_type, ErrorKind::InvalidParameter);
                     assert_eq!(store.len(), 2);
                     let retained = store.get(etype, &handle, existing_role).unwrap();
-                    assert_eq!(retained.key.as_ref(), &original);
+                    assert_eq!(retained.key.expose_secret(), original);
                     assert_eq!(retained.role, existing_role);
                     assert_eq!(
-                        store.get(etype, &unrelated, existing_role).unwrap().key.as_ref(),
-                        &vec![0x11; suite.cipher().key_size()]
+                        store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
+                        vec![0x11; suite.cipher().key_size()]
                     );
 
                     let distinct = vec![0x72; suite.cipher().key_size()];
                     let next = store
-                        .insert(suite.clone(), Secret::new(distinct.clone()), new_role, &mut rng)
+                        .insert(suite.clone(), SecretSlice::from(distinct.clone()), new_role, &mut rng)
                         .unwrap();
                     assert_eq!(store.len(), 3);
                     assert_ne!(next, handle);
-                    assert_eq!(store.get(etype, &next, new_role).unwrap().key.as_ref(), &distinct);
+                    assert_eq!(store.get(etype, &next, new_role).unwrap().key.expose_secret(), distinct);
                 }
             }
         }
@@ -357,23 +371,28 @@ mod tests {
                 let unrelated = store
                     .insert(
                         suite.clone(),
-                        Secret::new(vec![0x11; suite.cipher().key_size()]),
+                        SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
                         existing_role,
                         &mut rng,
                     )
                     .unwrap();
                 let handle = store
-                    .insert(suite.clone(), Secret::new(original.clone()), existing_role, &mut rng)
+                    .insert(
+                        suite.clone(),
+                        SecretSlice::from(original.clone()),
+                        existing_role,
+                        &mut rng,
+                    )
                     .unwrap();
 
                 let err = store
-                    .insert(suite.clone(), Secret::new(original.clone()), new_role, &mut rng)
+                    .insert(suite.clone(), SecretSlice::from(original.clone()), new_role, &mut rng)
                     .unwrap_err();
                 assert_eq!(err.error_type, ErrorKind::InvalidParameter);
                 assert_eq!(store.len(), 2);
                 assert_eq!(
-                    store.get(etype, &handle, existing_role).unwrap().key.as_ref(),
-                    &original
+                    store.get(etype, &handle, existing_role).unwrap().key.expose_secret(),
+                    original
                 );
                 assert_eq!(
                     store.get(etype, &handle, new_role).err().unwrap().error_type,
@@ -384,22 +403,22 @@ mod tests {
                     ErrorKind::NoKerbKey
                 );
                 assert_eq!(
-                    store.get(etype, &unrelated, existing_role).unwrap().key.as_ref(),
-                    &vec![0x11; suite.cipher().key_size()]
+                    store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
+                    vec![0x11; suite.cipher().key_size()]
                 );
                 if existing_role == KeyRole::Service {
                     assert_eq!(
-                        store.get(etype, &original, existing_role).unwrap().key.as_ref(),
-                        &original
+                        store.get(etype, &original, existing_role).unwrap().key.expose_secret(),
+                        original
                     );
                 }
 
                 let distinct = vec![0x72; suite.cipher().key_size()];
                 let next = store
-                    .insert(suite.clone(), Secret::new(distinct.clone()), new_role, &mut rng)
+                    .insert(suite.clone(), SecretSlice::from(distinct.clone()), new_role, &mut rng)
                     .unwrap();
                 assert_eq!(store.len(), 3);
-                assert_eq!(store.get(etype, &next, new_role).unwrap().key.as_ref(), &distinct);
+                assert_eq!(store.get(etype, &next, new_role).unwrap().key.expose_secret(), distinct);
             }
         }
     }
@@ -413,10 +432,10 @@ mod tests {
                 let etype = i32::from(u8::from(&suite));
                 let original = vec![0x31; suite.cipher().key_size()];
                 let first = store
-                    .insert(suite.clone(), Secret::new(original.clone()), role, &mut rng)
+                    .insert(suite.clone(), SecretSlice::from(original.clone()), role, &mut rng)
                     .unwrap();
                 let second = store
-                    .insert(suite.clone(), Secret::new(original.clone()), role, &mut rng)
+                    .insert(suite.clone(), SecretSlice::from(original.clone()), role, &mut rng)
                     .unwrap();
                 assert_eq!(store.len(), 2);
                 assert_ne!(first, second);
@@ -424,11 +443,11 @@ mod tests {
                 assert_ne!(second, original);
                 for handle in [&first, &second] {
                     let retained = store.get(etype, handle, role).unwrap();
-                    assert_eq!(retained.key.as_ref(), &original);
+                    assert_eq!(retained.key.expose_secret(), original);
                     assert_eq!(retained.role, role);
                 }
                 if role == KeyRole::Service {
-                    assert_eq!(store.get(etype, &original, role).unwrap().key.as_ref(), &original);
+                    assert_eq!(store.get(etype, &original, role).unwrap().key.expose_secret(), original);
                 } else {
                     assert_eq!(
                         store.get(etype, &original, role).err().unwrap().error_type,
@@ -460,7 +479,7 @@ mod tests {
                 let unrelated = store
                     .insert(
                         suite.clone(),
-                        Secret::new(vec![0x11; suite.cipher().key_size()]),
+                        SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
                         existing_role,
                         &mut rng,
                     )
@@ -469,7 +488,7 @@ mod tests {
                 let first = store
                     .insert(
                         suite.clone(),
-                        Secret::new(candidates[2].clone()),
+                        SecretSlice::from(candidates[2].clone()),
                         existing_role,
                         &mut rng,
                     )
@@ -481,7 +500,7 @@ mod tests {
                 let second = store
                     .insert(
                         suite.clone(),
-                        Secret::new(candidates[3].clone()),
+                        SecretSlice::from(candidates[3].clone()),
                         KeyRole::Service,
                         &mut rng,
                     )
@@ -491,20 +510,24 @@ mod tests {
                 assert!(!store.contains_handle(&candidates[2]));
                 assert!(!store.contains_handle(&candidates[3]));
                 assert_eq!(
-                    store.get(etype, &unrelated, existing_role).unwrap().key.as_ref(),
-                    &vec![0x11; suite.cipher().key_size()]
+                    store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
+                    vec![0x11; suite.cipher().key_size()]
                 );
                 assert_eq!(
-                    store.get(etype, &first, existing_role).unwrap().key.as_ref(),
-                    &candidates[2]
+                    store.get(etype, &first, existing_role).unwrap().key.expose_secret(),
+                    candidates[2]
                 );
                 assert_eq!(
-                    store.get(etype, &second, KeyRole::Service).unwrap().key.as_ref(),
-                    &candidates[3]
+                    store.get(etype, &second, KeyRole::Service).unwrap().key.expose_secret(),
+                    candidates[3]
                 );
                 assert_eq!(
-                    store.get(etype, &candidates[3], KeyRole::Service).unwrap().key.as_ref(),
-                    &candidates[3]
+                    store
+                        .get(etype, &candidates[3], KeyRole::Service)
+                        .unwrap()
+                        .key
+                        .expose_secret(),
+                    candidates[3]
                 );
             }
         }
@@ -518,7 +541,7 @@ mod tests {
         let err = store
             .insert(
                 CipherSuite::Aes256CtsHmacSha196,
-                Secret::new(vec![0; 16]),
+                SecretSlice::from(vec![0; 16]),
                 KeyRole::Service,
                 &mut rng,
             )
@@ -528,7 +551,7 @@ mod tests {
         let err = store
             .insert(
                 CipherSuite::Des3CbcSha1Kd,
-                Secret::new(vec![0; 24]),
+                SecretSlice::from(vec![0; 24]),
                 KeyRole::Service,
                 &mut rng,
             )
@@ -540,7 +563,7 @@ mod tests {
             last_handle = store
                 .insert(
                     CipherSuite::Aes128CtsHmacSha196,
-                    Secret::new(vec![1; 16]),
+                    SecretSlice::from(vec![1; 16]),
                     KeyRole::Service,
                     &mut rng,
                 )
@@ -552,7 +575,7 @@ mod tests {
         let err = store
             .insert(
                 CipherSuite::Aes128CtsHmacSha196,
-                Secret::new(vec![1; 16]),
+                SecretSlice::from(vec![1; 16]),
                 KeyRole::Service,
                 &mut rng,
             )
@@ -560,7 +583,11 @@ mod tests {
         assert_eq!(err.error_type, ErrorKind::InsufficientMemory);
         assert_eq!(store.len(), MAX_KEYS);
         assert_eq!(
-            store.get(17, &last_handle, KeyRole::Service).unwrap().key.as_ref(),
+            store
+                .get(17, &last_handle, KeyRole::Service)
+                .unwrap()
+                .key
+                .expose_secret(),
             &[1; 16]
         );
     }
@@ -571,7 +598,7 @@ mod tests {
         store
             .insert(
                 CipherSuite::Aes128CtsHmacSha196,
-                Secret::new(vec![0x55; 16]),
+                SecretSlice::from(vec![0x55; 16]),
                 KeyRole::Service,
                 &mut rng(),
             )

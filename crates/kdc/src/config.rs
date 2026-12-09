@@ -1,12 +1,12 @@
-use secret::Secret;
+use secrecy::{SecretSlice, SecretString};
 
 /// Domain user credentials.
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct DomainUser {
     /// Username in FQDN format (e.g. "pw13@example.com").
     pub username: String,
     /// User password.
-    pub password: Secret<String>,
+    pub password: SecretString,
     /// Salt for generating the user's key.
     ///
     /// Usually, it is equal to `{REALM}{username}` (e.g. "EXAMPLEpw13").
@@ -16,7 +16,7 @@ pub struct DomainUser {
 /// Kerberos server config
 ///
 /// This config is used to configure the Kerberos server during RDP proxying.
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct KerberosServer {
     /// KDC and Kerberos Application Server realm.
     ///
@@ -31,12 +31,12 @@ pub struct KerberosServer {
     /// krbtgt service key.
     ///
     /// This key is used to encrypt/decrypt TGT tickets.
-    pub krbtgt_key: Secret<Vec<u8>>,
+    pub krbtgt_key: SecretSlice<u8>,
     /// Ticket decryption key.
     ///
     /// This key is used to decrypt the TGS ticket sent by the client. If you do not plan
     /// to use Kerberos U2U authentication, then the `ticket_decryption_key` is required.
-    pub ticket_decryption_key: Option<Secret<Vec<u8>>>,
+    pub ticket_decryption_key: Option<SecretSlice<u8>>,
     /// The domain user credentials for the Kerberos U2U authentication.
     ///
     /// This field is needed only for Kerberos User-to-User authentication. If you do not plan

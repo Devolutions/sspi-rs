@@ -751,6 +751,7 @@ dependencies = [
  "rand_core 0.10.1",
  "regex",
  "rsa",
+ "secrecy",
  "sha1",
  "sha2",
  "sspi",
@@ -786,7 +787,7 @@ version = "0.1.0"
 dependencies = [
  "dpapi-transport",
  "futures-util",
- "secret",
+ "secrecy",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -806,7 +807,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "paste",
- "secret",
+ "secrecy",
  "thiserror",
  "uuid",
 ]
@@ -815,7 +816,7 @@ dependencies = [
 name = "dpapi-transport"
 version = "0.1.0"
 dependencies = [
- "secret",
+ "secrecy",
  "thiserror",
  "url",
  "uuid",
@@ -837,6 +838,7 @@ dependencies = [
  "js-sys",
  "reqwest",
  "rustls-pki-types",
+ "secrecy",
  "sspi",
  "time",
  "tracing",
@@ -1710,7 +1712,7 @@ dependencies = [
  "picky-asn1-x509",
  "picky-krb",
  "rstest",
- "secret",
+ "secrecy",
  "thiserror",
  "time",
  "tracing",
@@ -2775,16 +2777,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "secret"
-version = "0.1.0"
-dependencies = [
- "arbitrary",
- "picky",
- "serde",
- "zeroize",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3040,7 +3032,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier",
- "secret",
+ "secrecy",
  "serde",
  "sha1",
  "sha2",
@@ -3080,6 +3072,7 @@ dependencies = [
  "picky-asn1",
  "picky-asn1-der",
  "picky-asn1-x509",
+ "secrecy",
  "sha1",
  "sha2",
  "sspi",
@@ -4066,7 +4059,7 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "rsa",
- "secret",
+ "secrecy",
  "sha1",
  "sha2",
  "time",

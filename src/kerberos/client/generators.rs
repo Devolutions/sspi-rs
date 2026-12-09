@@ -41,7 +41,9 @@ use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::kerberos::flags::{ApOptions as ApOptionsFlags, KdcOptions};
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams, KERBEROS_VERSION};
 use crate::utils::{parse_target_name, trim_leading_zeros};
-use crate::{ClientRequestFlags, Error, ErrorKind, Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+
+use crate::{ClientRequestFlags, Error, ErrorKind, Result};
 
 /// Moved to [`super::principal::get_client_principal_name_type`].
 #[allow(
@@ -116,7 +118,7 @@ pub(super) fn generate_tgt_req(sname: &[&str]) -> Result<TgtReq> {
 /// Parameters for generating pa-datas for [AsReq] message.
 #[derive(Debug)]
 pub struct GenerateAsPaDataOptions<'a> {
-    pub password: &'a Secret<String>,
+    pub password: &'a SecretString,
     /// Salt for deriving the encryption key.
     ///
     /// The salt value should be extracted from the [KrbError] message.
@@ -197,7 +199,7 @@ pub(crate) fn generate_pa_datas_for_as_req_at(
         let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
         let key = encryption_type
             .cipher()
-            .generate_key_from_password(password.as_ref().as_bytes(), salt)?;
+            .generate_key_from_password(password.expose_secret().as_bytes(), salt)?;
         pa_datas.push(encode_enc_timestamp_pa_data(&key, encryption_type, timestamp)?);
     }
 
@@ -211,7 +213,7 @@ pub(crate) fn generate_pa_datas_for_as_req_at(
 #[derive(Debug)]
 pub struct GenerateKeytabPaDataOptions {
     /// Raw long-term key bytes.
-    pub key: Secret<Vec<u8>>,
+    pub key: SecretSlice<u8>,
     /// Kerberos encryption type of `key` (e.g. aes256-cts-hmac-sha1-96).
     pub key_enctype: CipherSuite,
     /// Flag that indicates whether to generate the PA-ENC-TIMESTAMP pa-data.
@@ -231,7 +233,7 @@ pub(crate) fn generate_pa_datas_for_as_req_with_key_at(
 
     if options.with_pre_auth {
         pa_datas.push(encode_enc_timestamp_pa_data(
-            options.key.as_ref(),
+            options.key.expose_secret(),
             &options.key_enctype,
             timestamp,
         )?);
@@ -388,7 +390,7 @@ pub fn generate_as_req(pa_datas: Vec<PaData>, kdc_req_body: KdcReqBody) -> AsReq
 pub struct GenerateTgsReqOptions<'a> {
     pub realm: &'a str,
     pub service_principal: &'a str,
-    pub session_key: &'a Secret<Vec<u8>>,
+    pub session_key: &'a SecretSlice<u8>,
     /// [Ticket] extracted from the [AsRep] message.
     pub ticket: Ticket,
     /// [Authenticator] to be included in [TgsReq] pa-data.
@@ -464,7 +466,7 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
     let checksum_type = encryption_type.cipher().checksum_type();
     let checksum = checksum_type.hasher().checksum(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
         &picky_asn1_der::to_vec(&req_body)?,
     )?;
@@ -648,7 +650,7 @@ pub struct EncKey {
     /// Encryption type.
     pub key_type: CipherSuite,
     /// Encryption key value.
-    pub key_value: Secret<Vec<u8>>,
+    pub key_value: SecretSlice<u8>,
 }
 
 /// Input parameters for generating ApReq Authenticator.
@@ -748,7 +750,7 @@ pub(crate) fn generate_authenticator_at(
         subkey: Optional::from(sub_key.map(|EncKey { key_type, key_value }| {
             ExplicitContextTag6::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![key_type.into()])),
-                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value.as_ref().clone())),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value.expose_secret().to_vec())),
             })
         })),
         seq_number: Optional::from(seq_num.map(|seq_num| {
@@ -760,7 +762,7 @@ pub(crate) fn generate_authenticator_at(
 
 #[instrument(level = "trace", skip_all, ret)]
 pub fn generate_ap_rep(
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     seq_number: Vec<u8>,
     enc_params: &EncryptionParams,
 ) -> Result<ApRep> {
@@ -779,7 +781,8 @@ pub fn generate_ap_rep(
     let cipher = encryption_type.cipher();
 
     let encoded_enc_ap_rep_part = picky_asn1_der::to_vec(&enc_ap_rep_part)?;
-    let encrypted_enc_ap_rep_part = cipher.encrypt(session_key.as_ref(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
+    let encrypted_enc_ap_rep_part =
+        cipher.encrypt(session_key.expose_secret(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -794,7 +797,7 @@ pub fn generate_ap_rep(
 
 pub fn generate_tgs_ap_req(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
 ) -> Result<ApReq> {
@@ -803,7 +806,7 @@ pub fn generate_tgs_ap_req(
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
     let encrypted_authenticator = cipher.encrypt(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
         &encoded_authenticator,
     )?;
@@ -838,7 +841,7 @@ pub fn generate_tgs_ap_req(
 #[instrument(level = "trace", ret, skip_all)]
 pub fn generate_ap_req(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
     options: ApOptionsFlags,
@@ -847,7 +850,11 @@ pub fn generate_ap_req(
     let cipher = encryption_type.cipher();
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
-    let encrypted_authenticator = cipher.encrypt(session_key.as_ref(), AP_REQ_AUTHENTICATOR, &encoded_authenticator)?;
+    let encrypted_authenticator = cipher.encrypt(
+        session_key.expose_secret(),
+        AP_REQ_AUTHENTICATOR,
+        &encoded_authenticator,
+    )?;
 
     trace!(encrypted = ?encrypted_authenticator, "AP_REQ authenticator");
 
@@ -874,7 +881,7 @@ pub fn get_mech_list() -> MechTypeList {
 #[instrument(level = "trace", ret, skip_all)]
 pub fn generate_krb_priv_request(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     new_password: &[u8],
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
@@ -1045,11 +1052,11 @@ mod tests {
 
     #[test]
     fn option_structs_debug_output_does_not_contain_secrets() {
-        let password = Secret::from("p4ssw0rd-9f2c".to_owned());
+        let password = SecretString::from("p4ssw0rd-9f2c");
         let key = vec![0xA5_u8; 32];
 
         let capture = LogCapture::start(tracing::Level::TRACE);
-        LogCapture::record_secret("password", password.as_ref().as_bytes());
+        LogCapture::record_secret("password", password.expose_secret().as_bytes());
         LogCapture::record_secret("sub-session key", &key);
 
         let pa_data_options = GenerateAsPaDataOptions {
@@ -1172,7 +1179,7 @@ mod tests {
     fn krb_priv_request_does_not_trace_new_password_or_subkey() {
         let new_password = b"hunter2-new-password";
         let sub_key = vec![0xA5_u8; 32];
-        let session_key = Secret::from(vec![0x5A_u8; 32]);
+        let session_key = SecretSlice::from(vec![0x5A_u8; 32]);
 
         let ticket = Ticket::from(TicketInner {
             tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),

@@ -2,9 +2,10 @@ use std::fmt;
 use std::ops::Not;
 
 use picky_krb::crypto::CipherSuite;
+use secrecy::{ExposeSecret, SecretBox, SecretSlice, SecretString};
 
 use crate::utf16string::ZeroizedUtf16String;
-use crate::{Error, Secret, Utf16String, Utf16StringExt};
+use crate::{Error, Utf16String, Utf16StringExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UsernameError {
@@ -347,10 +348,10 @@ impl Username {
 /// # MSDN
 ///
 /// * [SEC_WINNT_AUTH_IDENTITY_W structure](https://docs.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_winnt_auth_identity_w)
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AuthIdentity {
     pub username: Username,
-    pub password: Secret<String>,
+    pub password: SecretString,
 }
 
 /// Client credentials backed by a pre-derived Kerberos long-term key.
@@ -361,18 +362,18 @@ pub struct AuthIdentity {
 /// string-to-key derivation. This is the credential a service uses when it
 /// acts as a Kerberos *client* (e.g. inter-service authentication) without a
 /// human password.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct KeytabIdentity {
     /// Client principal, e.g. `"svc@REALM"` or `"svc/host@REALM"`.
     pub principal: Username,
     /// Raw long-term key bytes for `key_enctype`.
-    pub key: Secret<Vec<u8>>,
+    pub key: SecretSlice<u8>,
     /// Kerberos encryption type of `key` (e.g. aes256-cts-hmac-sha1-96).
     pub key_enctype: CipherSuite,
 }
 
 /// Auth identity buffers for password-based logon.
-#[derive(Clone, Eq, PartialEq, Default)]
+#[derive(Clone, Default)]
 pub struct AuthIdentityBuffers {
     /// Username.
     ///
@@ -389,7 +390,7 @@ pub struct AuthIdentityBuffers {
     /// If the password is an NT hash, it should be prefixed with [`NTLM_HASH_PREFIX`](crate::NTLM_HASH_PREFIX) followed by the hash in hexadecimal format.
     ///
     /// See [`NtlmHash`](crate::NtlmHash) for more details.
-    pub password: Secret<ZeroizedUtf16String>,
+    pub password: SecretBox<ZeroizedUtf16String>,
 }
 
 impl AuthIdentityBuffers {
@@ -400,7 +401,7 @@ impl AuthIdentityBuffers {
         Self {
             user,
             domain,
-            password: ZeroizedUtf16String(password).into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String(password))),
         }
     }
 
@@ -415,7 +416,7 @@ impl AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: ZeroizedUtf16String(Utf16String::from(password)).into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from(password)))),
         }
     }
 
@@ -424,7 +425,9 @@ impl AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: ZeroizedUtf16String(Utf16String::from(nt_hash.to_sspi_password())).into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from(
+                nt_hash.to_sspi_password(),
+            )))),
         }
     }
 }
@@ -449,7 +452,7 @@ impl fmt::Debug for AuthIdentityBuffers {
 
 impl From<AuthIdentity> for AuthIdentityBuffers {
     fn from(credentials: AuthIdentity) -> Self {
-        let password: &str = credentials.password.as_ref().as_ref();
+        let password: &str = credentials.password.expose_secret();
 
         // Encode the username so that it round-trips back to the same format through
         // `TryFrom<&AuthIdentityBuffers>` (which parses `user` and treats `domain` as a NetBIOS
@@ -465,7 +468,7 @@ impl From<AuthIdentity> for AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: ZeroizedUtf16String(password.into()).into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String(password.into()))),
         }
     }
 }
@@ -483,7 +486,7 @@ impl TryFrom<&AuthIdentityBuffers> for AuthIdentity {
             .then(|| credentials_buffers.domain.to_string());
 
         let username = Username::new(&account_name, domain_name.as_deref())?;
-        let password = credentials_buffers.password.as_ref().as_ref().to_string().into();
+        let password = credentials_buffers.password.expose_secret().as_ref().to_string().into();
 
         Ok(Self { username, password })
     }
@@ -505,10 +508,11 @@ mod scard_credentials {
     use picky::key::PrivateKey;
     use picky_asn1_der::Asn1DerError;
     use picky_asn1_x509::Certificate;
+    use secrecy::{ExposeSecret, SecretBox, SecretSlice};
+    use zeroize::Zeroizing;
 
-    use crate::SecretPrivateKey;
     use crate::utf16string::ZeroizedUtf16String;
-    use crate::{Error, ErrorKind, NonEmpty, Secret, Utf16String};
+    use crate::{Error, ErrorKind, NonEmpty, SecretPrivateKey, Utf16String};
 
     /// DER-encoded x509 certificate.
     #[derive(Clone, Eq, PartialEq, Debug)]
@@ -564,7 +568,7 @@ mod scard_credentials {
     }
 
     /// Smart card type.
-    #[derive(Clone, Eq, PartialEq, Debug)]
+    #[derive(Clone, Debug)]
     pub enum SmartCardType {
         /// Emulated smart card.
         ///
@@ -573,7 +577,7 @@ mod scard_credentials {
             /// Emulated smart card PIN code.
             ///
             /// This is smart card PIN code, not the PIN code provided by the user.
-            scard_pin: Secret<Vec<u8>>,
+            scard_pin: SecretSlice<u8>,
         },
         #[cfg(not(target_arch = "wasm32"))]
         /// System-provided smart card.
@@ -591,7 +595,7 @@ mod scard_credentials {
     }
 
     /// Represents raw data needed for smart card authentication
-    #[derive(Clone, Eq, PartialEq, Debug)]
+    #[derive(Clone, Debug)]
     pub struct SmartCardIdentityBuffers {
         /// UTF-16 encoded username
         pub username: Utf16String,
@@ -616,15 +620,15 @@ mod scard_credentials {
         /// UTF-16 encoded smart card CSP name
         pub csp_name: Utf16String,
         /// UTF-16 encoded smart card PIN code
-        pub pin: Secret<ZeroizedUtf16String>,
+        pub pin: SecretBox<ZeroizedUtf16String>,
         /// UTF-16 string with PEM-encoded private key (RSA 2048-bit or EC P-256) of the emulated smart card
-        pub private_key_pem: Option<Secret<NonEmpty<ZeroizedUtf16String>>>,
+        pub private_key_pem: Option<SecretBox<NonEmpty<ZeroizedUtf16String>>>,
         /// Smart card type.
         pub scard_type: SmartCardType,
     }
 
     /// Represents data needed for smart card authentication
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Clone, Debug)]
     pub struct SmartCardIdentity {
         /// Username
         pub username: String,
@@ -649,7 +653,7 @@ mod scard_credentials {
         /// Smart card CSP name
         pub csp_name: String,
         /// ASCII encoded mart card PIN code
-        pub pin: Secret<Vec<u8>>,
+        pub pin: SecretSlice<u8>,
         /// Private key (RSA 2048-bit or EC P-256) of the emulated smart card
         pub private_key: Option<SecretPrivateKey>,
         /// Smart card type.
@@ -661,14 +665,14 @@ mod scard_credentials {
 
         fn try_from(value: SmartCardIdentity) -> Result<Self, Self::Error> {
             let private_key = if let Some(key) = value.private_key {
-                let pem = key.as_ref().to_pem_str().map_err(|e| {
+                let pem = Zeroizing::new(key.expose_secret().to_pem_str().map_err(|e| {
                     Error::new(
                         ErrorKind::InternalError,
                         format!("Unable to serialize a smart card private key: {e}"),
                     )
-                })?;
+                })?);
 
-                NonEmpty::new(ZeroizedUtf16String(Utf16String::from(pem))).map(Secret::new)
+                NonEmpty::new(ZeroizedUtf16String(Utf16String::from(pem.as_str()))).map(|v| SecretBox::new(Box::new(v)))
             } else {
                 None
             };
@@ -677,7 +681,9 @@ mod scard_credentials {
                 certificate: value.certificate.try_into()?,
                 ca_cert: value.ca_cert.map(CertificateRaw::try_from).transpose()?,
                 reader_name: value.reader_name.into(),
-                pin: ZeroizedUtf16String(String::from_utf8_lossy(value.pin.as_ref()).as_ref().into()).into(),
+                pin: SecretBox::new(Box::new(ZeroizedUtf16String(
+                    String::from_utf8_lossy(value.pin.expose_secret()).as_ref().into(),
+                ))),
                 username: value.username.into(),
                 card_name: value.card_name.and_then(|value| NonEmpty::new(value.into())),
                 container_name: value.container_name.and_then(|value| NonEmpty::new(value.into())),
@@ -693,16 +699,18 @@ mod scard_credentials {
 
         fn try_from(value: &SmartCardIdentityBuffers) -> Result<Self, Self::Error> {
             let private_key = if let Some(key) = &value.private_key_pem {
-                let pem_string = key.as_ref().as_ref().0.to_string();
+                let pem_string = Zeroizing::new(key.expose_secret().as_ref().0.to_string());
 
-                Some(SecretPrivateKey::new(PrivateKey::from_pem_str(&pem_string).map_err(
-                    |e| {
-                        Error::new(
-                            ErrorKind::InternalError,
-                            format!("Unable to create a PrivateKey from a PEM string: {e}"),
-                        )
-                    },
-                )?))
+                Some(
+                    PrivateKey::from_pem_str(&pem_string)
+                        .map(SecretPrivateKey::from)
+                        .map_err(|e| {
+                            Error::new(
+                                ErrorKind::InternalError,
+                                format!("Unable to create a PrivateKey from a PEM string: {e}"),
+                            )
+                        })?,
+                )
             } else {
                 None
             };
@@ -711,7 +719,7 @@ mod scard_credentials {
                 certificate: Certificate::from(&value.certificate),
                 ca_cert: value.ca_cert.as_ref().map(Certificate::from),
                 reader_name: value.reader_name.to_string(),
-                pin: value.pin.as_ref().0.to_string().into_bytes().into(),
+                pin: value.pin.expose_secret().0.to_string().into_bytes().into(),
                 username: value.username.to_string(),
                 card_name: value.card_name.as_ref().map(NonEmpty::as_ref).map(ToString::to_string),
                 container_name: value
@@ -731,7 +739,7 @@ mod scard_credentials {
 pub use self::scard_credentials::{CertificateRaw, SmartCardIdentity, SmartCardIdentityBuffers, SmartCardType};
 
 /// Generic enum that encapsulates raw credentials for any type of authentication
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub enum CredentialsBuffers {
     /// Raw auth identity buffers for the password based authentication
     AuthIdentity(AuthIdentityBuffers),
@@ -771,18 +779,20 @@ impl CredentialsBuffers {
         }
     }
 
-    pub fn extract_password(&self) -> Secret<String> {
-        Secret::new(match self {
-            CredentialsBuffers::AuthIdentity(auth_identity) => auth_identity.password.as_ref().as_ref().to_string(),
+    pub fn extract_password(&self) -> SecretString {
+        SecretString::from(match self {
+            CredentialsBuffers::AuthIdentity(auth_identity) => {
+                auth_identity.password.expose_secret().as_ref().to_string()
+            }
             #[cfg(feature = "scard")]
-            CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.as_ref().as_ref().to_string(),
+            CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.expose_secret().as_ref().to_string(),
             CredentialsBuffers::Keytab(_keytab) => String::new(),
         })
     }
 }
 
 /// Generic enum that encapsulates credentials for any type of authentication
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub enum Credentials {
     /// Auth identity for the password based authentication
     AuthIdentity(AuthIdentity),
@@ -1151,5 +1161,48 @@ mod tests {
         let restored = SmartCardIdentity::try_from(&buffers).unwrap();
 
         assert_eq!(restored.ca_cert, Some(ca_cert));
+    }
+
+    #[cfg(feature = "scard")]
+    #[test]
+    fn smart_card_identity_debug_output_does_not_contain_secrets() {
+        let certificate: picky_asn1_x509::Certificate = certificate_from_pem(include_str!("../test_assets/pw11.cer"));
+        let private_key_pem = include_str!("../test_assets/rsa_2048.key");
+        let private_key = picky::key::PrivateKey::from_pem_str(private_key_pem).unwrap();
+        let private_key_debug = format!("{private_key:?}");
+        let pin = b"super-secret-pin";
+        let scard_pin = b"emulated-secret-pin";
+        let identity = SmartCardIdentity {
+            username: "user@example.com".into(),
+            certificate,
+            ca_cert: None,
+            reader_name: "reader".into(),
+            card_name: None,
+            container_name: None,
+            csp_name: "csp".into(),
+            pin: pin.to_vec().into(),
+            private_key: Some(private_key.into()),
+            scard_type: SmartCardType::Emulated {
+                scard_pin: scard_pin.to_vec().into(),
+            },
+        };
+
+        let debug = format!("{identity:?}");
+
+        // oracle: mutant formatting `pin`, `scard_pin`, or `private_key` without redaction in `SmartCardIdentity` or `SecretPrivateKey`
+        assert_eq!(
+            format!("{:?}", identity.private_key),
+            "Some(SecretPrivateKey([REDACTED]))"
+        );
+        assert!(!debug.contains("super-secret-pin"), "{debug}");
+        assert!(!debug.contains(&format!("{pin:?}")), "{debug}");
+        assert!(!debug.contains("emulated-secret-pin"), "{debug}");
+        assert!(!debug.contains(&format!("{scard_pin:?}")), "{debug}");
+        assert!(!debug.contains("PRIVATE KEY"), "{debug}");
+        assert!(!debug.contains(&private_key_debug), "{debug}");
+        assert!(
+            debug.contains("private_key: Some(SecretPrivateKey([REDACTED]))"),
+            "{debug}"
+        );
     }
 }

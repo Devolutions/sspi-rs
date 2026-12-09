@@ -5,7 +5,7 @@ use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 
 use dpapi_transport::{ConnectOptions, DEFAULT_RPC_PORT, Stream, Transport};
-use secret::Secret;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite;
@@ -76,10 +76,12 @@ impl NativeTransport {
     async fn ws_connect(
         mut proxy: Url,
         session_id: Uuid,
-        session_token: &Secret<String>,
+        session_token: &SecretString,
     ) -> Result<TokioStream<ErasedReadWrite>, Error> {
         proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
-        proxy.query_pairs_mut().append_pair("token", session_token.as_ref());
+        proxy
+            .query_pairs_mut()
+            .append_pair("token", session_token.expose_secret());
 
         let (ws, _) = tokio_tungstenite::connect_async(proxy.as_str()).await.map_err(|err| {
             error!(?err, "Failed to establish WS connection.");

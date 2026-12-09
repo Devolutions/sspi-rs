@@ -17,7 +17,9 @@ use zeroize::Zeroizing;
 
 use crate::kerberos::client::generators::{nonce_matches, nonce_values_match};
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams};
-use crate::{Error, ErrorKind, Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
+
+use crate::{Error, ErrorKind, Result};
 
 enum Salt {
     Default,
@@ -164,7 +166,7 @@ pub fn extract_session_key_from_as_rep(
     salt: &str,
     password: &str,
     enc_params: &EncryptionParams,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     let key = password_key(password, salt, enc_params)?;
 
     extract_session_key_from_as_rep_with_key(as_rep, &key, enc_params)
@@ -199,7 +201,7 @@ pub fn extract_session_key_from_as_rep_with_key(
     as_rep: &AsRep,
     key: &[u8],
     enc_params: &EncryptionParams,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     Ok(decrypt_as_rep(as_rep, key, enc_params)?
         .key
         .0
@@ -215,7 +217,7 @@ pub fn extract_session_key_from_as_rep_with_key(
 /// and a service decides it for the service ticket (RFC 4120 section 5.4.2, `EncKDCRepPart.key`).
 #[derive(Debug, Clone)]
 pub(crate) struct SessionKey {
-    pub key: Secret<Vec<u8>>,
+    pub key: SecretSlice<u8>,
     pub cipher_suite: CipherSuite,
 }
 
@@ -259,7 +261,7 @@ pub(crate) fn extract_checked_session_key(
 /// because only the encrypted part is protected and the client acts on the name of the ticket.
 pub(crate) fn extract_checked_tgs_session_key(
     tgs_rep: &TgsRep,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     expected_nonce: &IntegerAsn1,
 ) -> Result<SessionKey> {
     let enc_part = decrypt_tgs_rep(tgs_rep, session_key)?;
@@ -286,21 +288,21 @@ pub(crate) fn extract_checked_tgs_session_key(
 #[instrument(level = "trace", ret)]
 pub fn extract_session_key_from_tgs_rep(
     tgs_rep: &TgsRep,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     _enc_params: &EncryptionParams,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     Ok(decrypt_tgs_rep(tgs_rep, session_key)?.key.0.key_value.0.to_vec().into())
 }
 
 /// Decrypts the encrypted part of the TGS-REP with the session key of the TGT.
 ///
 /// The cipher is the one that the KDC states for the encrypted part, which is the type of that key.
-fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &Secret<Vec<u8>>) -> Result<EncKdcRepPart> {
+fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>) -> Result<EncKdcRepPart> {
     let cipher = CipherSuite::try_from(tgs_rep.0.enc_part.0.etype.0.0.as_slice())?.cipher();
 
     let enc_data = cipher
         .decrypt(
-            session_key.as_ref(),
+            session_key.expose_secret(),
             TGS_REP_ENC_SESSION_KEY,
             &tgs_rep.0.enc_part.0.cipher.0.0,
         )
@@ -427,7 +429,7 @@ pub fn extract_status_code_from_krb_priv_response(
 #[instrument(level = "trace", ret)]
 pub fn decrypt_ap_rep(
     ap_rep: &ApRep,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     enc_params: &EncryptionParams,
 ) -> Result<EncApRepPart> {
     let cipher = enc_params
@@ -437,7 +439,7 @@ pub fn decrypt_ap_rep(
         .cipher();
 
     let res = cipher
-        .decrypt(session_key.as_ref(), AP_REP_ENC, &ap_rep.0.enc_part.cipher.0.0)
+        .decrypt(session_key.expose_secret(), AP_REP_ENC, &ap_rep.0.enc_part.cipher.0.0)
         .map_err(|err| {
             Error::new(
                 ErrorKind::DecryptFailure,
@@ -450,7 +452,7 @@ pub fn decrypt_ap_rep(
 
 /// Extracts a sub-session key from the [EncApRepPart].
 #[instrument(level = "trace", ret)]
-pub fn extract_sub_session_key_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Result<Secret<Vec<u8>>> {
+pub fn extract_sub_session_key_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Result<SecretSlice<u8>> {
     Ok(ap_rep_enc_part
         .0
         .subkey
@@ -844,7 +846,7 @@ pub(crate) mod as_rep_regressions {
             assert_eq!(
                 extract_session_key_from_as_rep(&reply, &salt, PASSWORD, &EncryptionParams::default_for_client())
                     .unwrap()
-                    .as_ref(),
+                    .expose_secret(),
                 &SESSION_KEY
             );
         }
@@ -859,7 +861,7 @@ pub(crate) mod as_rep_regressions {
         assert_eq!(
             extract_session_key_from_as_rep(&reply, &salt, PASSWORD, &EncryptionParams::default_for_client())
                 .unwrap()
-                .as_ref(),
+                .expose_secret(),
             &SESSION_KEY
         );
     }
@@ -899,7 +901,7 @@ pub(crate) mod as_rep_regressions {
             assert_eq!(
                 extract_session_key_from_as_rep(&reply, SALT, PASSWORD, &EncryptionParams::default_for_client())
                     .unwrap()
-                    .as_ref(),
+                    .expose_secret(),
                 &SESSION_KEY
             );
         }
@@ -912,7 +914,7 @@ pub(crate) mod as_rep_regressions {
             assert_eq!(
                 extract_session_key_from_as_rep_with_key(&reply, &key, &EncryptionParams::default_for_client())
                     .unwrap()
-                    .as_ref(),
+                    .expose_secret(),
                 &SESSION_KEY
             );
         }
@@ -1060,7 +1062,7 @@ pub(crate) mod as_rep_regressions {
             extract_checked_session_key(&reply, &key, &EncryptionParams::default_for_client(), 0x0102_0304).unwrap();
 
         assert_eq!(session_key.cipher_suite, CipherSuite::Aes128CtsHmacSha196);
-        assert_eq!(session_key.key.as_ref(), &SESSION_KEY[..16]);
+        assert_eq!(session_key.key.expose_secret(), &SESSION_KEY[..16]);
     }
 
     // RFC 4120 §3.1.5: the client verifies that the nonce in the encrypted part matches the AS-REQ nonce.
@@ -1075,7 +1077,7 @@ pub(crate) mod as_rep_regressions {
                     .unwrap()
                     .0
                     .key
-                    .as_ref(),
+                    .expose_secret(),
                 &SESSION_KEY
             );
         }
@@ -1102,7 +1104,7 @@ pub(crate) mod as_rep_regressions {
         nonce: Vec<u8>,
         ticket_sname: &[&str],
         ticket_realm: &str,
-    ) -> (TgsRep, Secret<Vec<u8>>) {
+    ) -> (TgsRep, SecretSlice<u8>) {
         encrypted_tgs_rep_with_key(
             nonce,
             "NEXT.EXAMPLE",
@@ -1121,8 +1123,8 @@ pub(crate) mod as_rep_regressions {
         ticket_sname: &[&str],
         ticket_realm: &str,
         session_key_suite: &CipherSuite,
-    ) -> (TgsRep, Secret<Vec<u8>>) {
-        let tgt_session_key = Secret::new(vec![0x44; 32]);
+    ) -> (TgsRep, SecretSlice<u8>) {
+        let tgt_session_key = SecretSlice::from(vec![0x44; 32]);
         let part = EncKdcRepPart {
             key: ExplicitContextTag0::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![session_key_suite.into()])),
@@ -1165,7 +1167,7 @@ pub(crate) mod as_rep_regressions {
             })),
             enc_part: ExplicitContextTag6::from(encrypted(
                 cipher
-                    .encrypt(tgt_session_key.as_ref(), TGS_REP_ENC_SESSION_KEY, &plaintext)
+                    .encrypt(tgt_session_key.expose_secret(), TGS_REP_ENC_SESSION_KEY, &plaintext)
                     .unwrap(),
             )),
         });
@@ -1184,7 +1186,7 @@ pub(crate) mod as_rep_regressions {
 
         let key = extract_checked_tgs_session_key(&reply, &tgt_session_key, &nonce(0x0102_0304)).unwrap();
 
-        assert_eq!(key.key.as_ref(), &SESSION_KEY);
+        assert_eq!(key.key.expose_secret(), &SESSION_KEY);
     }
 
     #[test]

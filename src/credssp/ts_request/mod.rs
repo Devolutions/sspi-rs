@@ -7,11 +7,12 @@ use std::io::{self, Read};
 use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, IntegerAsn1, OctetStringAsn1};
 use picky_krb::constants::cred_ssp::TS_PASSWORD_CREDS;
 use picky_krb::credssp::{TsCredentials, TsPasswordCreds};
+use secrecy::{ExposeSecret, SecretBox};
 use widestring::Utf16String;
 
 use super::CredSspMode;
 use crate::utf16string::ZeroizedUtf16String;
-use crate::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, Result, Secret, Utf16StringExt, ber};
+use crate::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, Result, Utf16StringExt, ber};
 
 pub(super) const TS_REQUEST_VERSION: u32 = 6;
 
@@ -274,14 +275,14 @@ fn smart_card_key_spec(certificate: &picky_asn1_x509::Certificate) -> u8 {
 
 #[instrument(ret, level = "debug")]
 #[cfg(feature = "scard")]
-fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -> Result<Secret<Vec<u8>>> {
+fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -> Result<SecretBox<Vec<u8>>> {
     use picky_asn1::wrapper::{ExplicitContextTag2, ExplicitContextTag3, ExplicitContextTag4, Optional};
     use picky_krb::credssp::{TsCspDataDetail, TsSmartCardCreds};
 
     let key_spec = smart_card_key_spec(&(&credentials.certificate).into());
 
     let smart_card_creds = TsSmartCardCreds {
-        pin: ExplicitContextTag0::from(OctetStringAsn1::from(credentials.pin.as_ref().0.to_bytes_le())),
+        pin: ExplicitContextTag0::from(OctetStringAsn1::from(credentials.pin.expose_secret().0.to_bytes_le())),
         csp_data: ExplicitContextTag1::from(TsCspDataDetail {
             key_spec: ExplicitContextTag0::from(IntegerAsn1::from(vec![key_spec])),
             card_name: Optional::from(
@@ -307,7 +308,7 @@ fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -
         domain_hint: Optional::from(None),
     };
 
-    Ok(Secret::new(picky_asn1_der::to_vec(&smart_card_creds)?))
+    Ok(SecretBox::new(Box::new(picky_asn1_der::to_vec(&smart_card_creds)?)))
 }
 
 #[instrument(level = "trace", ret)]
@@ -346,7 +347,7 @@ pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: Cre
 
     let ts_creds = TsCredentials {
         cred_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![creds_type])),
-        credentials: ExplicitContextTag1::from(OctetStringAsn1::from(Vec::clone(encoded_credentials.as_ref()))),
+        credentials: ExplicitContextTag1::from(OctetStringAsn1::from(encoded_credentials.expose_secret().to_vec())),
     };
 
     Ok(picky_asn1_der::to_vec(&ts_creds)?)
@@ -356,7 +357,7 @@ pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: Cre
 fn write_password_credentials(
     credentials: &AuthIdentityBuffers,
     cred_ssp_mode: CredSspMode,
-) -> io::Result<Secret<Vec<u8>>> {
+) -> io::Result<SecretBox<Vec<u8>>> {
     let empty_identity = AuthIdentityBuffers::default();
     let identity = match cred_ssp_mode {
         CredSspMode::WithCredentials => credentials,
@@ -381,9 +382,9 @@ fn write_password_credentials(
     /* [1] userName (OCTET STRING) */
     ber::write_sequence_octet_string(&mut buffer, 1, identity.user.as_bytes_le())?;
     /* [2] password (OCTET STRING) */
-    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.as_ref().0.as_bytes_le())?;
+    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.expose_secret().0.as_bytes_le())?;
 
-    Ok(Secret::new(buffer))
+    Ok(SecretBox::new(Box::new(buffer)))
 }
 
 fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffers> {
@@ -398,7 +399,7 @@ fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffe
     Ok(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user_name.0.0)?,
         domain: Utf16String::from_bytes_le(domain_name.0.0)?,
-        password: ZeroizedUtf16String::from_bytes_le(password.0.0)?.into(),
+        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.0.0)?)),
     })
 }
 
@@ -445,7 +446,7 @@ fn sizeof_ts_password_creds(identity: &AuthIdentityBuffers) -> io::Result<u16> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let password_len = identity
         .password
-        .as_ref()
+        .expose_secret()
         .0
         .as_bytes_le()
         .len()

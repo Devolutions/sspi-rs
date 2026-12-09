@@ -97,7 +97,7 @@ async fn run(data: Dpapi) -> Result<()> {
             .await
             .unwrap();
 
-            stdout().write_all(secret.as_ref())?;
+            stdout().write_all(secrecy::ExposeSecret::expose_secret(&secret))?;
         }
     }
 

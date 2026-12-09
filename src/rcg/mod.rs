@@ -67,6 +67,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncryptionKey, PrincipalName, Realm, Ticket};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::SeedableRng as _;
+use secrecy::{ExposeSecret, SecretSlice};
 use time::Duration;
 use zeroize::Zeroizing;
 
@@ -87,8 +88,8 @@ pub use self::wrap::MAX_TOKEN_LEN as MAX_WRAP_TOKEN_LEN;
 use crate::kerberos::client::KerberosClientState;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};
 use crate::{
-    BufferType, DecryptionFlags, Error, ErrorKind, Kerberos, KerberosState, Secret, SecurityBufferFlags,
-    SecurityBufferRef, SecurityStatus,
+    BufferType, DecryptionFlags, Error, ErrorKind, Kerberos, KerberosState, SecurityBufferFlags, SecurityBufferRef,
+    SecurityStatus,
 };
 
 /// Name of the security package in `TSRemoteGuardPackageCred` (MS-CSSP 2.2.1.2.3.1).
@@ -102,7 +103,7 @@ pub(crate) struct CapturedTgt {
     pub(crate) realm: String,
     pub(crate) ticket: Ticket,
     pub(crate) cipher_suite: CipherSuite,
-    pub(crate) session_key: Secret<Vec<u8>>,
+    pub(crate) session_key: SecretSlice<u8>,
 }
 
 impl CapturedTgt {
@@ -111,11 +112,11 @@ impl CapturedTgt {
         realm: String,
         ticket: Ticket,
         cipher_suite: CipherSuite,
-        session_key: Secret<Vec<u8>>,
+        session_key: SecretSlice<u8>,
     ) -> crate::Result<Self> {
         wrap::aes_size(&cipher_suite)?;
 
-        if session_key.as_ref().len() != cipher_suite.cipher().key_size() {
+        if session_key.expose_secret().len() != cipher_suite.cipher().key_size() {
             return Err(Error::new(
                 ErrorKind::AlgorithmMismatch,
                 "TGT session key length does not match its encryption type",
@@ -150,7 +151,7 @@ impl ClientBinding {
 /// unchanged into the RDPEAR channel.
 pub(crate) struct ProtectionContext {
     cipher_suite: CipherSuite,
-    key: Secret<Vec<u8>>,
+    key: SecretSlice<u8>,
     next_send_seq: u64,
     next_recv_seq: u64,
 }
@@ -158,13 +159,13 @@ pub(crate) struct ProtectionContext {
 impl ProtectionContext {
     pub(crate) fn new(
         cipher_suite: CipherSuite,
-        key: Secret<Vec<u8>>,
+        key: SecretSlice<u8>,
         next_send_seq: u64,
         next_recv_seq: u64,
     ) -> crate::Result<Self> {
         wrap::aes_size(&cipher_suite)?;
 
-        if key.as_ref().len() != cipher_suite.cipher().key_size() {
+        if key.expose_secret().len() != cipher_suite.cipher().key_size() {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
                 "remote credential guard context key length does not match its encryption type",
@@ -186,7 +187,7 @@ impl ProtectionContext {
 
         let token = wrap::seal(
             &self.cipher_suite,
-            self.key.as_ref(),
+            self.key.expose_secret(),
             wrap::Sender::Initiator,
             self.next_send_seq,
             plaintext,
@@ -199,7 +200,7 @@ impl ProtectionContext {
     pub(crate) fn unseal(&mut self, token: &[u8]) -> crate::Result<Zeroizing<Vec<u8>>> {
         let plaintext = wrap::unseal(
             &self.cipher_suite,
-            self.key.as_ref(),
+            self.key.expose_secret(),
             wrap::Sender::Acceptor,
             self.next_recv_seq,
             token,
@@ -212,7 +213,7 @@ impl ProtectionContext {
     pub(crate) fn mic(&mut self, message: &[u8]) -> crate::Result<Vec<u8>> {
         let token = wrap::mic(
             &self.cipher_suite,
-            self.key.as_ref(),
+            self.key.expose_secret(),
             wrap::Sender::Initiator,
             self.next_send_seq,
             message,
@@ -225,7 +226,7 @@ impl ProtectionContext {
     pub(crate) fn verify_mic(&mut self, message: &[u8], token: &[u8]) -> crate::Result<()> {
         wrap::verify_mic(
             &self.cipher_suite,
-            self.key.as_ref(),
+            self.key.expose_secret(),
             wrap::Sender::Acceptor,
             self.next_recv_seq,
             message,
@@ -359,7 +360,7 @@ impl RemoteGuardState {
 
         self.context = Some(ProtectionContext::new(
             cipher_suite,
-            Secret::new(subkey.key_value.0.0.clone()),
+            SecretSlice::from(subkey.key_value.0.0.clone()),
             next_send_seq,
             next_recv_seq,
         )?);
@@ -579,7 +580,7 @@ impl Kerberos {
     ///
     /// The Kerberos context cannot protect messages afterwards.
     pub(crate) fn take_remote_guard_session(&mut self) -> crate::Result<RemoteGuardSession> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 "kerberos context is not established",

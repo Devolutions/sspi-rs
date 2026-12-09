@@ -32,8 +32,10 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use time::OffsetDateTime;
 
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::kerberos::client::generators::{MAX_MICROSECONDS, nonce_to_asn1};
-use crate::{Error, ErrorKind, Result, Secret};
+use crate::{Error, ErrorKind, Result};
 
 /// [Generation of Client Request](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.1)
 /// 9. This nonce string MUST be as long as the longest key length of the symmetric key types that the client supports.
@@ -47,7 +49,7 @@ pub(crate) const DH_NONCE_LEN: usize = 32;
 ///
 /// [rfc4556-dh]: https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3.1
 /// [rfc5349]: https://www.rfc-editor.org/rfc/rfc5349.html
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum KeyAgreement {
     Dh(DhParameters),
     // Only the smart card logon (the `scard` feature) selects ECDH.
@@ -67,10 +69,10 @@ impl KeyAgreement {
 }
 
 /// Client parameters of the PKINIT ECDH key agreement on the P-256 curve.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct EcdhParameters {
     /// Client private key (the 32-byte big-endian P-256 scalar).
-    private_key: Secret<Vec<u8>>,
+    private_key: SecretSlice<u8>,
     pub client_nonce: [u8; DH_NONCE_LEN],
 }
 
@@ -87,7 +89,7 @@ impl EcdhParameters {
 
             // Rejects zero and values greater than or equal to the curve order.
             if p256::SecretKey::from_slice(candidate.as_slice()).is_ok() {
-                break Secret::new(candidate.to_vec());
+                break SecretSlice::from(candidate.to_vec());
             }
         };
 
@@ -101,7 +103,7 @@ impl EcdhParameters {
     }
 
     fn secret_key(&self) -> Result<p256::SecretKey> {
-        p256::SecretKey::from_slice(self.private_key.as_ref())
+        p256::SecretKey::from_slice(self.private_key.expose_secret())
             .map_err(|_| Error::new(ErrorKind::InternalError, "invalid ECDH private key"))
     }
 
@@ -189,7 +191,7 @@ impl SigningScheme {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DhParameters {
     // g
     pub base: Vec<u8>,
@@ -198,7 +200,7 @@ pub struct DhParameters {
     // q
     pub q: Vec<u8>,
     // generated private key
-    pub private_key: Secret<Vec<u8>>,
+    pub private_key: SecretSlice<u8>,
     // received public key
     pub other_public_key: Option<Vec<u8>>,
     pub client_nonce: Option<[u8; DH_NONCE_LEN]>,
@@ -286,7 +288,7 @@ pub(crate) fn generate_pa_datas_for_as_req_at(
     let encoded_auth_pack = match key_agreement {
         KeyAgreement::Dh(dh_parameters) => {
             let public_value = compute_public_key(
-                dh_parameters.private_key.as_ref(),
+                dh_parameters.private_key.expose_secret(),
                 &dh_parameters.modulus,
                 &dh_parameters.base,
             )?;

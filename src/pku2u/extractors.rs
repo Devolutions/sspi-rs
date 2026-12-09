@@ -12,7 +12,9 @@ use serde::Deserialize;
 use crate::kerberos::EncryptionParams;
 use crate::kerberos::client::extractors::decrypt_as_rep;
 use crate::pk_init::DH_NONCE_LEN;
-use crate::{Error, ErrorKind, Result, Secret};
+use secrecy::SecretSlice;
+
+use crate::{Error, ErrorKind, Result};
 
 pub(super) fn extract_krb_rep<'a, T: Deserialize<'a>>(mut data: &'a [u8]) -> Result<(T, &'a [u8])> {
     let _oid: ApplicationTag<Asn1RawDer, 0> = picky_asn1_der::from_reader(&mut data)?;
@@ -81,7 +83,7 @@ pub fn extract_session_key_from_as_rep(
     as_rep: &AsRep,
     key: &[u8],
     enc_params: &EncryptionParams,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     Ok(decrypt_as_rep(as_rep, key, enc_params)?
         .key
         .0
@@ -95,7 +97,7 @@ pub(super) fn extract_session_key_and_nonce_from_as_rep(
     as_rep: &AsRep,
     key: &[u8],
     enc_params: &EncryptionParams,
-) -> Result<(Secret<Vec<u8>>, u32)> {
+) -> Result<(SecretSlice<u8>, u32)> {
     let enc_as_rep_part = decrypt_as_rep(as_rep, key, enc_params)?;
     let nonce_bytes = enc_as_rep_part.nonce.0.as_unsigned_bytes_be();
     if nonce_bytes.len() > size_of::<u32>() {
@@ -277,9 +279,10 @@ mod as_rep_regressions {
         for tag in [25, 26] {
             let reply = encrypted_as_rep(tag, &[1, 2, 3, 4]);
             assert_eq!(
-                extract_session_key_from_as_rep(&reply, &LONG_TERM_KEY, &EncryptionParams::default_for_client())
-                    .unwrap()
-                    .as_ref(),
+                secrecy::ExposeSecret::expose_secret(
+                    &extract_session_key_from_as_rep(&reply, &LONG_TERM_KEY, &EncryptionParams::default_for_client())
+                        .unwrap()
+                ),
                 &SESSION_KEY
             );
         }
@@ -303,7 +306,11 @@ mod as_rep_regressions {
                     &EncryptionParams::default_for_client(),
                 )
                 .unwrap();
-                assert_eq!(key.as_ref(), &SESSION_KEY, "tag {tag}, nonce {expected}");
+                assert_eq!(
+                    secrecy::ExposeSecret::expose_secret(&key),
+                    &SESSION_KEY,
+                    "tag {tag}, nonce {expected}"
+                );
                 assert_eq!(nonce, expected, "tag {tag}");
             }
         }
@@ -351,9 +358,9 @@ mod as_rep_regressions {
                 assert_eq!(error.error_type, ErrorKind::InvalidToken);
                 // The key-only API deliberately does not interpret the nonce.
                 assert_eq!(
-                    extract_session_key_from_as_rep(&reply, &LONG_TERM_KEY, &params)
-                        .unwrap()
-                        .as_ref(),
+                    secrecy::ExposeSecret::expose_secret(
+                        &extract_session_key_from_as_rep(&reply, &LONG_TERM_KEY, &params).unwrap()
+                    ),
                     &SESSION_KEY
                 );
             }

@@ -104,12 +104,15 @@ use picky_krb::gss_api::GssApiMessageError;
 use picky_krb::messages::KrbError;
 #[cfg(feature = "__rustls-used")]
 pub use rustls::install_default_crypto_provider_if_necessary;
+use secrecy::SecretSlice;
 pub use security_buffer::SecurityBufferRef;
 pub use utf16string::{
     NonEmpty, U16CStr, U16CString, U16CStringExt, Utf16Str, Utf16String, Utf16StringExt, ZeroizedUtf16String,
 };
 use utils::map_keb_error_code_to_sspi_error;
 pub use utils::modpow;
+#[cfg(feature = "scard")]
+pub use winscard::SecretPrivateKey;
 
 pub use self::auth_identity::{
     AuthIdentity, AuthIdentityBuffers, Credentials, CredentialsBuffers, DownLevelLogonNameParts, KeytabIdentity,
@@ -136,7 +139,6 @@ use crate::builders::{
     EmptyAcceptSecurityContext, EmptyAcquireCredentialsHandle, EmptyInitializeSecurityContext,
     InitializeSecurityContext,
 };
-pub use secret::{Secret, SecretPrivateKey};
 
 /// Representation of SSPI-related result operation. Makes it easier to return a `Result` with SSPI-related `Error`.
 pub type Result<T> = result::Result<T, Error>;
@@ -2104,7 +2106,7 @@ pub struct ContextNames {
 /// * [SecPkgContext_SessionKey structure](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-secpkgcontext_sessionkey)
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
-    pub session_key: Secret<Vec<u8>>,
+    pub session_key: SecretSlice<u8>,
 }
 
 /// The kind of an SSPI related error. Enables to specify an error based on its type.

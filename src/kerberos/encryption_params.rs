@@ -2,13 +2,13 @@ use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL};
 use picky_krb::crypto::CipherSuite;
 use picky_krb::crypto::aes::AesSize;
 
-use crate::Secret;
+use secrecy::{ExposeSecret, SecretSlice};
 
 #[derive(Debug, Clone)]
 pub struct EncryptionParams {
     pub encryption_type: Option<CipherSuite>,
-    pub session_key: Option<Secret<Vec<u8>>>,
-    pub sub_session_key: Option<Secret<Vec<u8>>>,
+    pub session_key: Option<SecretSlice<u8>>,
+    pub sub_session_key: Option<SecretSlice<u8>>,
     pub sspi_encrypt_key_usage: i32,
     pub sspi_decrypt_key_usage: i32,
     /// EC field of the Kerberos Wrap token.
@@ -58,7 +58,7 @@ impl EncryptionParams {
 
         // The supported AES enctypes have distinct key lengths, so the active key
         // remains authoritative when an AP subkey differs from the ticket enctype.
-        match key.as_ref().len() {
+        match key.expose_secret().len() {
             16 => Some(AesSize::Aes128),
             32 => Some(AesSize::Aes256),
             _ => None,

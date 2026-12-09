@@ -38,6 +38,7 @@ whoami = "2.1"
 dpapi-core = { workspace = true, features = ["alloc"] }
 dpapi-pdu.workspace = true
 dpapi-transport.workspace = true
+secrecy = "0.10"
 sspi = { path = "../..", version = "0.23" } # public
 
 kbkdf = "=0.1.0-rc.1"
