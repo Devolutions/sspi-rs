@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn bare_application_tagged_value_decodes_as_krb_result_ok() {
-        // oracle: spec RFC 4120 §5.9.1
+        // oracle: property round-trip
         use picky_krb::constants::gss_api::AS_REP_TOKEN_ID;
         use picky_krb::data_types::KrbResult;
 
