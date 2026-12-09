@@ -179,6 +179,26 @@ mod tests {
         let decoded: KrbResult<picky_krb::messages::AsReq> = extract_krb_result(&encoded).unwrap();
         assert_eq!(decoded.unwrap(), as_req);
     }
+
+    #[test]
+    fn framed_krb_error_preserves_error_code() {
+        // oracle: spec RFC 4120 §5.9.1 and §7.5.9
+        use super::{AsRep, extract_krb_result};
+
+        // RFC 2743 §3.1 supplies the outer framing, and draft-zhu-pku2u-09 §6 supplies the OID and TOK_ID rules.
+        let token = b"\x60\x5b\x06\x06\x2b\x06\x01\x05\x02\x07\x03\x00\
+                      \x7e\x4f\x30\x4d\
+                      \xa0\x03\x02\x01\x05\
+                      \xa1\x03\x02\x01\x1e\
+                      \xa4\x11\x18\x0f20260101000000Z\
+                      \xa5\x03\x02\x01\x00\
+                      \xa6\x03\x02\x01\x18\
+                      \xa9\x11\x1b\x0fWELLKNOWN:PKU2U\
+                      \xaa\x11\x30\x0f\xa0\x03\x02\x01\x01\xa1\x08\x30\x06\x1b\x04host";
+
+        let error = extract_krb_result::<AsRep>(token).unwrap().unwrap_err();
+        assert_eq!(error.0.error_code.0, 24); // KDC_ERR_PREAUTH_FAILED
+    }
 }
 
 #[cfg(test)]
