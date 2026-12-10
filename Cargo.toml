@@ -9,7 +9,7 @@ repository = "https://github.com/devolutions/sspi-rs"
 authors = ["Devolutions Inc. <infos@devolutions.net>"]
 description = "A Rust implementation of the Security Support Provider Interface (SSPI) API"
 keywords = ["ntlm", "auth", "sspi", "windows", "kerberos"]
-rust-version = "1.93"
+rust-version = "1.90"
 
 [workspace]
 resolver = "2"
@@ -89,16 +89,41 @@ dpapi-native-transport = { version = "0.1.0", path = "crates/dpapi-native-transp
 
 
 [features]
-default = ["aws-lc-rs"]
+default = ["aws-lc-rs", "all-ssps"]
+
+# All platform-independent SSP implementations. This retains the existing default behavior.
+all-ssps = ["credssp", "negotiate"]
+
+# Individual platform-independent SSP implementations.
+# Kerberos includes PKU2U/PKINIT and Remote Credential Guard, which also needs NTLM hashing.
+ntlm = ["dep:picky", "dep:crypto-mac", "dep:hmac", "dep:md-5", "dep:md4", "dep:sha1"]
+kerberos = [
+  "ntlm",
+  "dep:picky",
+  "dep:crypto-bigint",
+  "dep:hmac",
+  "dep:md-5",
+  "dep:p256",
+  "dep:picky-krb",
+  "dep:rsa",
+  "dep:sha1",
+]
+pku2u = ["kerberos"]
+negotiate = ["kerberos", "pku2u"]
+credssp-types = []
+credssp = ["credssp-types", "negotiate"]
+
+# Narrow AWS-LC FIPS TLS provider profile. Protocol implementations and Picky are unavailable.
+fips = ["credssp-types", "__rustls-used", "rustls/fips", "rustls/aws-lc-rs"]
 
 # Enable reqwest for HTTP requests.
-network_client = ["dep:reqwest", "dep:portpicker", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "__rustls-used"]
+network_client = ["negotiate", "dep:reqwest", "dep:portpicker", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "__rustls-used"]
 # KDC discovery by querying DNS records.
-dns_resolver = ["dep:hickory-resolver", "dep:hickory-proto","dep:tokio"]
+dns_resolver = ["kerberos", "dep:hickory-resolver", "dep:hickory-proto","dep:tokio"]
 # TSSSP should be used only on Windows as a native CredSSP replacement.
-tsssp = ["dep:rustls", "__rustls-used"]
+tsssp = ["credssp", "dep:rustls", "__rustls-used"]
 # Turns on Kerberos smart card logon.
-scard = ["dep:winscard", "dep:cryptoki", "dep:rustls-native-certs"]
+scard = ["kerberos", "pku2u", "dep:winscard", "dep:cryptoki", "dep:rustls-native-certs"]
 # Use AWS LC as TLS cryptography provider.
 aws-lc-rs = ["rustls?/aws-lc-rs"]
 
@@ -113,38 +138,38 @@ rand = "0.10"
 rand_core = "0.10"
 getrandom = "0.3"
 cfg-if = "1"
-sha1 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", default-features = false, optional = true }
 sha2 = "0.11"
 num-derive = "0.5"
 num-traits = { version = "0.2", default-features = true }
 
-picky = { version = "=7.0.0-rc.31", default-features = false }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"], optional = true }
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
 picky-asn1-der = "0.5"
 picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
-picky-krb = "0.13.3"
+picky-krb = { version = "0.13.3", optional = true }
 
 uuid = { version = "1.23", default-features = true, features = ["v4"] }
 # `rt-multi-thread` feature is required for `tokio::task::block_in_place` function.
 tokio = { version = "1.52", optional = true, features = ["time", "rt", "rt-multi-thread"] }
 winscard = { workspace = true, optional = true }
 secrecy = "0.10"
-rsa = { version = "0.10", default-features = false }
+rsa = { version = "0.10", default-features = false, optional = true }
 tracing = { version = "0.1", default-features = true }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt"] }
 serde = "1"
 byteorder = "1.5"
-crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
-hmac = "0.13"
+crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"], optional = true }
+hmac = { version = "0.13", optional = true }
 widestring = "1.2"
 # ECDH key agreement for PKINIT with EC smart card certificates.
-p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
 
 url = "2.5"
 
-md-5 = "0.11"
-md4 = "0.11"
-crypto-mac = "0.11"
+md-5 = { version = "0.11", optional = true }
+md4 = { version = "0.11", optional = true }
+crypto-mac = { version = "0.11", optional = true }
 oid = "0.2"
 
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
@@ -182,7 +207,6 @@ tokio = { version = "1.52", features = ["time", "rt", "rt-multi-thread"] }
 base64 = "0.23"
 static_assertions = "1"
 whoami = "2.1"
-picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 proptest = "1.6"
 cfg-if = "1"
@@ -192,8 +216,21 @@ rstest = { version = "0.26", default-features = false }
 workspace = true
 
 [[example]]
+name = "client"
+required-features = ["ntlm"]
+
+[[example]]
+name = "server"
+required-features = ["ntlm"]
+
+[[example]]
 name = "kerberos"
 required-features = ["network_client"]
+
+[[test]]
+name = "sspi"
+path = "tests/sspi/main.rs"
+required-features = ["all-ssps"]
 
 # Debug builds of these crates need too much stack for callers with small thread stacks:
 # mstsc.exe reserves only 512 KiB, and building the P-256 basepoint table overflows it.

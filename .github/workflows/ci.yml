@@ -25,6 +25,22 @@ jobs:
             throw "Bad formatting, please run 'cargo +stable fmt --all'"
           }
 
+  msrv:
+    name: Rust 1.90 compatibility
+    runs-on: ubuntu-latest
+    needs: formatting
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust 1.90
+        run: rustup toolchain install 1.90.0 --profile minimal
+
+      - name: Check default and FIPS profiles
+        run: |
+          cargo +1.90.0 check --locked -p sspi
+          cargo +1.90.0 check --locked -p sspi --no-default-features --features fips
+
   lints:
     name: Lints [${{ matrix.os }}]
     runs-on: ${{ matrix.runner }}
@@ -129,6 +145,74 @@ jobs:
         env:
           AWS_LC_SYS_NO_ASM: true
         run: cargo test --manifest-path ${{ matrix.manifest }} ${{ matrix.additional-args }}
+
+  fips:
+    name: FIPS feature boundary
+    runs-on: ubuntu-latest
+    needs: formatting
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check and test FIPS provider profile
+        run: |
+          cargo check -p sspi --no-default-features --features fips
+          cargo test -p sspi --no-default-features --features fips
+
+      - name: Check individual SSP features
+        shell: pwsh
+        run: |
+          foreach ($feature in @('ntlm', 'kerberos', 'pku2u', 'negotiate', 'credssp-types', 'credssp')) {
+            cargo check -p sspi --no-default-features --features $feature
+            if ($LASTEXITCODE -ne 0) { throw "feature '$feature' failed to compile" }
+          }
+
+      - name: Reject legacy crypto in FIPS dependency tree
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p sspi --no-default-features --features fips --edges normal --prefix none
+          $banned = @(
+            'crypto-bigint',
+            'crypto-mac',
+            'hmac',
+            'md-5',
+            'md4',
+            'picky',
+            'picky-krb',
+            'rsa',
+            'sha1'
+          )
+          foreach ($crate in $banned) {
+            if ($tree -match "(?m)^$([regex]::Escape($crate)) v") {
+              throw "FIPS dependency tree contains banned crate: $crate"
+            }
+          }
+          $rustlsFeatures = (cargo tree -p sspi --no-default-features --features fips --edges features -i rustls) -join "`n"
+          if ($rustlsFeatures -notmatch 'rustls feature "fips"') { throw "rustls/fips is not enabled" }
+
+      - name: Reject incompatible FIPS feature combinations
+        shell: pwsh
+        run: |
+          $incompatible = @(
+            'all-ssps',
+            'ntlm',
+            'kerberos',
+            'pku2u',
+            'negotiate',
+            'credssp',
+            'network_client',
+            'dns_resolver',
+            'scard',
+            'tsssp',
+            'aws-lc-rs'
+          )
+          foreach ($feature in $incompatible) {
+            cargo check -p sspi --no-default-features --features "fips,$feature" 2>$null
+            if ($LASTEXITCODE -eq 0) { throw "fips + $feature unexpectedly compiled" }
+          }
+          cargo check -p sspi --features fips 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "fips + default aws-lc-rs unexpectedly compiled" }
+          exit 0
 
   miri:
     name: Miri FFI tests
@@ -281,6 +365,8 @@ jobs:
       - formatting
       - lints
       - tests
+      - msrv
+      - fips
       - miri
       - wasm
       - build-native
