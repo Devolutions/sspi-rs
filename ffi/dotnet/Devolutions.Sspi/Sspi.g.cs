@@ -351,10 +351,11 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String.
-        ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+        ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+        ///    followed by its strings, valid for reads of `cb_buffer` bytes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint SetCredentialsAttributesA(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint _cb_buffer);
+        public static extern uint SetCredentialsAttributesA(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint cb_buffer);
 
         /// <summary>
         ///  Sets the `attributes` of a `credential`, such as the name associated with the credential. The information
@@ -368,10 +369,11 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
-        ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+        ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+        ///    followed by its strings, valid for reads of `cb_buffer` bytes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint SetCredentialsAttributesW(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint _cb_buffer);
+        public static extern uint SetCredentialsAttributesW(SecHandle* ph_credential, uint ul_attribute, void* p_buffer, uint cb_buffer);
 
         /// <summary>
         ///  The `ChangeAccountPasswordA` function changes the password for a Windows domain account by using
@@ -414,7 +416,7 @@ namespace Devolutions.Sspi
         ///    It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "ChangeAccountPasswordW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint ChangeAccountPasswordW(ushort* psz_package_name, ushort* psz_domain_name, ushort* psz_account_name, ushort* psz_old_password, ushort* psz_new_password, [MarshalAs(UnmanagedType.U1)] bool b_impersonating, uint dw_reserved, SecBufferDesc* p_output);
+        public static extern uint ChangeAccountPasswordW(ushort* psz_package_name, ushort* psz_domain_name, ushort* psz_account_name, ushort* psz_old_password, ushort* psz_new_password, [MarshalAs(UnmanagedType.U1)] bool _b_impersonating, uint _dw_reserved, SecBufferDesc* p_output);
 
         [DllImport(__DllName, EntryPoint = "QueryContextAttributesExA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint QueryContextAttributesExA(SecHandle* _ph_context, uint _ul_attribute, void* _p_buffer, uint _cb_buffer);
@@ -446,8 +448,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `pc_packages` must be a pointer that is valid for reads.
-        ///  - `pp_package_info` must be a pointer that is valid both for reads and writes.
+        ///  - `pc_packages` must be a pointer that is valid for writes.
+        ///  - `pp_package_info` must be a pointer that is valid for writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "EnumerateSecurityPackagesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint EnumerateSecurityPackagesA(uint* pc_packages, SecPkgInfoA** pp_package_info);
@@ -460,8 +462,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `pc_packages` must be a pointer that is valid for reads.
-        ///  - `pp_package_info` must be a pointer that is valid both for reads and writes.
+        ///  - `pc_packages` must be a pointer that is valid for writes.
+        ///  - `pp_package_info` must be a pointer that is valid for writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "EnumerateSecurityPackagesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint EnumerateSecurityPackagesW(uint* pc_packages, SecPkgInfoW** pp_package_info);
@@ -523,9 +525,19 @@ namespace Devolutions.Sspi
         [DllImport(__DllName, EntryPoint = "SspiFreeAuthIdentity", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SspiFreeAuthIdentity(void* auth_data);
 
+        /// <summary>
+        ///  Returns the table of the exported SSPI functions.
+        ///
+        ///  Every call returns the same table, which the caller must not modify or free.
+        /// </summary>
         [DllImport(__DllName, EntryPoint = "InitSecurityInterfaceA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern SecurityFunctionTableA* InitSecurityInterfaceA();
 
+        /// <summary>
+        ///  Returns the table of the exported SSPI functions.
+        ///
+        ///  Every call returns the same table, which the caller must not modify or free.
+        /// </summary>
         [DllImport(__DllName, EntryPoint = "InitSecurityInterfaceW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern SecurityFunctionTableW* InitSecurityInterfaceW();
 

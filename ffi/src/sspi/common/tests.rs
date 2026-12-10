@@ -1,8 +1,9 @@
 use std::ptr::null_mut;
 use std::slice::from_raw_parts;
 
+use num_traits::ToPrimitive;
 use sspi::credssp::SspiContext;
-use sspi::{EncryptionFlags, Kerberos, SecurityBufferRef, Sspi};
+use sspi::{EncryptionFlags, ErrorKind, Kerberos, SecurityBufferRef, Sspi};
 
 use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
 use crate::sspi::sec_handle::{SecHandle, SecurityPackageId, SspiHandle};
@@ -142,4 +143,26 @@ fn kerberos_encryption_decryption() {
 
     // Check that the decrypted data is the same as the initial message
     assert_eq!(buffer_bytes(&buffers[1]), plain_message);
+}
+
+#[test]
+fn encrypt_message_rejects_unknown_quality_of_protection() {
+    const TOKEN: u32 = 2;
+    const DATA: u32 = 1;
+    // A bit neither SECQOP_WRAP_NO_ENCRYPT nor SECQOP_WRAP_OOB_DATA contains.
+    const UNKNOWN_QOP: u32 = 2;
+
+    let mut kerberos_server_context = kerberos_sec_handle(sspi::kerberos::test_data::fake_server());
+
+    let mut token = [0_u8; 1024];
+    let mut data = b"some plain message".to_vec();
+    let mut buffers = [sec_buffer(TOKEN, &mut token), sec_buffer(DATA, &mut data)];
+    let mut message = sec_buffer_desc(&mut buffers);
+
+    let status = unsafe { super::EncryptMessage(&mut kerberos_server_context, UNKNOWN_QOP, &mut message, 0) };
+
+    // oracle: EncryptMessage documentation, SEC_E_QOP_NOT_SUPPORTED: "Neither confidentiality nor integrity are supported by the security context."
+    assert_eq!(status, ErrorKind::OperationNotSupported.to_u32().unwrap());
+    let status = unsafe { super::DeleteSecurityContext(&mut kerberos_server_context) };
+    assert_eq!(status, 0);
 }

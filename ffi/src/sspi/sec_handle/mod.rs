@@ -7,14 +7,14 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_ulonglong};
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::ptr::{self, NonNull, copy_nonoverlapping};
 use std::slice::from_raw_parts;
 use std::sync::{LazyLock, Mutex};
 
 use libc::c_void;
 use num_traits::{FromPrimitive, ToPrimitive};
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
+use secrecy::{ExposeSecret, SecretBox};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "scard")]
 use sspi::SmartCardType;
@@ -73,7 +73,6 @@ use super::sec_pkg_info::{RawSecPkgInfoA, RawSecPkgInfoW, SecNegoInfoA, SecNegoI
 use super::sec_winnt_auth_identity::{auth_data_to_identity_buffers, enforce_kdc_ca_cert_from_env};
 use super::utils::{hostname, log_sec_handle};
 use crate::network_client::HostNetworkClient;
-use crate::utils::into_raw_ptr;
 
 // Sets the name of a credential
 // In our library, we use this attribute to set the workstation for auth identity
@@ -482,95 +481,111 @@ fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negoti
     Negotiate::new_client(negotiate_config.with_enforce_kdc_ca_cert(enforce_kdc_ca_cert))
 }
 
-/// Transforms [&mut PCtxtHandle] to [*mut SspiHandle].
+/// A security context created by the current call.
 ///
-/// *Note*: `*context` **can** be NULL: the function will create a new security context if [PCtxHandle] is NULL.
+/// It is freed on drop unless [`NewSspiContext::release`] hands it over to the caller.
+pub(crate) struct NewSspiContext(NonNull<SspiHandle>);
+
+impl NewSspiContext {
+    pub(crate) fn as_ptr(&self) -> NonNull<SspiHandle> {
+        self.0
+    }
+
+    /// Hands the security context over to the caller, who frees it with `DeleteSecurityContext`.
+    pub(crate) fn release(self) {
+        let _ = ManuallyDrop::new(self);
+    }
+}
+
+impl Drop for NewSspiContext {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` comes from `Box::leak` in `create_sspi_context` and was not released.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+/// Creates a new security context of the `name` security package for the context establishment functions.
+pub(crate) fn create_sspi_context(name: &str, attributes: &CredentialsAttributes) -> Result<NewSspiContext> {
+    info!(?name, "Creating context");
+
+    let sspi_context = SspiHandle::new(match name {
+        negotiate::PKG_NAME => SspiContext::Negotiate(create_negotiate_context(attributes)?),
+        pku2u::PKG_NAME => {
+            #[cfg(not(target_os = "windows"))]
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "PKU2U is not supported on non-Windows OS yet",
+            ));
+            #[cfg(target_os = "windows")]
+            SspiContext::Pku2u(Pku2u::new_client_from_config(Pku2uConfig::default_client_config(
+                hostname()?,
+            )?)?)
+        }
+        kerberos::PKG_NAME => {
+            let client_computer_name = attributes.hostname()?;
+
+            if let Some(kdc_url) = attributes.kdc_url() {
+                SspiContext::Kerberos(Kerberos::new_client_from_config(
+                    KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name)
+                        .with_enforce_kdc_ca_cert(enforce_kdc_ca_cert_from_env()),
+                )?)
+            } else {
+                let krb_config = KerberosConfig::new(KdcResolution::KdcUrl(None), client_computer_name)
+                    .with_enforce_kdc_ca_cert(enforce_kdc_ca_cert_from_env());
+                SspiContext::Kerberos(Kerberos::new_client_from_config(krb_config)?)
+            }
+        }
+        ntlm::PKG_NAME => {
+            let hostname = attributes.hostname()?;
+
+            SspiContext::Ntlm(Ntlm::with_config(NtlmConfig::new(hostname)))
+        }
+        #[cfg(feature = "tsssp")]
+        sspi_cred_ssp::PKG_NAME => SspiContext::CredSsp(SspiCredSsp::new_client(SspiContext::Negotiate(
+            create_negotiate_context(attributes)?,
+        ))?),
+        _ => {
+            return Err(Error::new(
+                ErrorKind::SecurityPackageNotFound,
+                format!("security package name `{name}` is not supported"),
+            ));
+        }
+    });
+
+    Ok(NewSspiContext(NonNull::from(Box::leak(Box::new(sspi_context)))))
+}
+
+/// Transforms [PCtxtHandle] to [*mut SspiHandle].
+///
+/// A null or zeroed `context` fails with [`ErrorKind::InvalidHandle`].
 ///
 /// # Safety
 ///
-/// The caller have to ensure that either `*(context)` is null or the pointer is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
+/// The caller have to ensure that either `context` is null or the pointer is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
 #[instrument(ret)]
-pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
-    context: &mut PCtxtHandle,
-    security_package_name: Option<&str>,
-    attributes: &CredentialsAttributes,
-) -> Result<NonNull<SspiHandle>> {
-    if (*context).is_null() {
-        *context = into_raw_ptr(SecHandle {
-            dw_lower: 0,
-            dw_upper: 0,
-        });
+pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(context: PCtxtHandle) -> Result<NonNull<SspiHandle>> {
+    // SAFETY: `context` is either null or convertible to a reference.
+    let Some(context) = (unsafe { context.as_ref() }) else {
+        return Err(Error::new(ErrorKind::InvalidHandle, "security context handle is null"));
+    };
+
+    let dw_upper = context.dw_upper;
+    if dw_upper == 0 {
+        return Err(Error::new(ErrorKind::InvalidHandle, "security context handle is empty"));
     }
 
-    // SAFETY: `*context` is guaranteed to be non-null due to the prior check.
-    if unsafe { (*(*context)).dw_upper } == 0 {
-        if security_package_name.is_none() {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "Security package name is not provided",
-            ));
-        }
-        let name = security_package_name.expect("security package name must be provided");
-
-        info!(?name, "Creating context");
-
-        let sspi_context = SspiHandle::new(match name {
-            negotiate::PKG_NAME => SspiContext::Negotiate(create_negotiate_context(attributes)?),
-            pku2u::PKG_NAME => {
-                #[cfg(not(target_os = "windows"))]
-                return Err(Error::new(
-                    ErrorKind::InvalidParameter,
-                    "PKU2U is not supported on non-Windows OS yet",
-                ));
-                #[cfg(target_os = "windows")]
-                SspiContext::Pku2u(Pku2u::new_client_from_config(Pku2uConfig::default_client_config(
-                    hostname()?,
-                )?)?)
-            }
-            kerberos::PKG_NAME => {
-                let client_computer_name = attributes.hostname()?;
-
-                if let Some(kdc_url) = attributes.kdc_url() {
-                    SspiContext::Kerberos(Kerberos::new_client_from_config(
-                        KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name)
-                            .with_enforce_kdc_ca_cert(enforce_kdc_ca_cert_from_env()),
-                    )?)
-                } else {
-                    let krb_config = KerberosConfig::new(KdcResolution::KdcUrl(None), client_computer_name)
-                        .with_enforce_kdc_ca_cert(enforce_kdc_ca_cert_from_env());
-                    SspiContext::Kerberos(Kerberos::new_client_from_config(krb_config)?)
-                }
-            }
-            ntlm::PKG_NAME => {
-                let hostname = attributes.hostname()?;
-
-                SspiContext::Ntlm(Ntlm::with_config(NtlmConfig::new(hostname)))
-            }
-            #[cfg(feature = "tsssp")]
-            sspi_cred_ssp::PKG_NAME => SspiContext::CredSsp(SspiCredSsp::new_client(SspiContext::Negotiate(
-                create_negotiate_context(attributes)?,
-            ))?),
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::SecurityPackageNotFound,
-                    format!("security package name `{name}` is not supported"),
-                ));
-            }
-        });
-
-        // SAFETY: `*context` is convertible to a reference.
-        let context = unsafe { (*context).as_mut() }.expect("context should not be null");
-
-        context.dw_lower = SecurityPackageId::from_package_name(name)?.into();
-        context.dw_upper = into_raw_ptr(sspi_context).expose_provenance().try_into()?;
-
-        debug!(?context);
-    }
-
-    // SAFETY: `*context` is guaranteed to be non-null due to the prior check.
-    let dw_upper = unsafe { &**context }.dw_upper;
     let addr = usize::try_from(dw_upper)?;
     Ok(NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("dw_upper must be initialized"))
+}
+
+/// Parses the `TargetDataRep` parameter of `InitializeSecurityContext` and `AcceptSecurityContext`.
+pub(crate) fn data_representation(target_data_rep: u32) -> Result<DataRepresentation> {
+    DataRepresentation::from_u32(target_data_rep).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidParameter,
+            format!("invalid target data representation: {target_data_rep:#x}"),
+        )
+    })
 }
 
 fn verify_security_package(package_name: &str) -> Result<()> {
@@ -791,7 +806,7 @@ pub unsafe extern "system" fn QueryCredentialsAttributesW(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn InitializeSecurityContextA(
     ph_credential: PCredHandle,
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_target_name: *const SecChar,
     f_context_req: u32,
     _reserved1: u32,
@@ -835,18 +850,29 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
-        let mut sspi_context_ptr = try_execute!(
-            // SAFETY:
-            // - `ph_context` is either null or convertible to a reference.
-            // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                Some(security_package_name.as_str()),
-                &attributes
-            )}
-        );
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // A null or zeroed `phContext` starts a new security context, which is handed over to the caller only on success.
+        // SAFETY: `ph_context` is either null or convertible to a reference.
+        let new_sspi_context = if unsafe { ph_context.as_ref() }.is_none_or(|context| context.dw_upper == 0) {
+            Some(try_execute!(create_sspi_context(&security_package_name, &attributes)))
+        } else {
+            None
+        };
+        let mut sspi_context_ptr = match &new_sspi_context {
+            Some(new_sspi_context) => new_sspi_context.as_ptr(),
+            None => try_execute!(
+                // SAFETY:
+                // - `ph_context` is convertible to a reference.
+                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
+            ),
+        };
+
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY: `p_input` is either null or a pointer to a valid `SecBufferDesc` structure convertible to a reference.
@@ -854,8 +880,8 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let mut input_tokens = try_execute!(input_tokens);
 
         // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
-        let len = unsafe { (*p_output).c_buffers };
-        let len = try_execute!(len.try_into(), ErrorKind::InvalidParameter);
+        let c_buffers = unsafe { (*p_output).c_buffers };
+        let len = try_execute!(c_buffers.try_into(), ErrorKind::InvalidParameter);
 
         // SAFETY:
         // - `p_output_buffers` is guaranteed to be non-null due to the prior check.
@@ -872,37 +898,42 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let mut auth_data = Some(auth_data);
         let mut builder = sspi_context.initialize_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ClientRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_target_name(service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
-        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
 
         // SAFETY:
         // - `p_buffers` is a valid pointer to an array of security buffers.
-        // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+        // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
         // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
         //   that is valid for writes of `cb_buffer` bytes.
-        try_execute!(unsafe { copy_to_c_sec_buffer(p_output_buffers, &output_tokens, allocate) });
-
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-
-        let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
-        new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-        // SAFETY:
-        // `ph_context` is guaranteed to be non-null since it is initialized in the `p_ctxt_handle_to_sspi_context`
-        // if it was previously null.
-        new_context.dw_lower = unsafe { (*ph_context).dw_lower };
+        try_execute!(unsafe { copy_to_c_sec_buffer(p_output_buffers, c_buffers, &output_tokens, allocate) });
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe { *pf_context_attr = f_context_req; }
 
         let result = try_execute!(result_status);
+
+        let dw_lower = match &new_sspi_context {
+            Some(_) => try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into(),
+            // SAFETY: `ph_context` is non-null because the existing security context was found through it.
+            None => unsafe { (*ph_context).dw_lower },
+        };
+        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+
+        // SAFETY: `ph_new_context` is convertible to a reference.
+        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
+        new_context.dw_lower = dw_lower;
+        new_context.dw_upper = dw_upper;
+        if let Some(new_sspi_context) = new_sspi_context {
+            new_sspi_context.release();
+        }
+
         result.status.to_u32().unwrap()
     }
 }
@@ -934,7 +965,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn InitializeSecurityContextW(
     ph_credential: PCredHandle,
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     p_target_name: *const SecWChar,
     f_context_req: u32,
     _reserved1: u32,
@@ -981,18 +1012,29 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
 
-        let mut sspi_context_ptr = try_execute!(
-            // SAFETY:
-            // - `ph_context` is either null or convertible to a reference.
-            // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
-            unsafe { p_ctxt_handle_to_sspi_context(
-                &mut ph_context,
-                Some(security_package_name.as_str()),
-                &attributes,
-            )}
-        );
+        // Windows accepts request flags it does not know, so unknown bits are kept rather than rejected.
+        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
+        let target_data_representation = try_execute!(data_representation(target_data_rep));
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // A null or zeroed `phContext` starts a new security context, which is handed over to the caller only on success.
+        // SAFETY: `ph_context` is either null or convertible to a reference.
+        let new_sspi_context = if unsafe { ph_context.as_ref() }.is_none_or(|context| context.dw_upper == 0) {
+            Some(try_execute!(create_sspi_context(&security_package_name, &attributes)))
+        } else {
+            None
+        };
+        let mut sspi_context_ptr = match &new_sspi_context {
+            Some(new_sspi_context) => new_sspi_context.as_ptr(),
+            None => try_execute!(
+                // SAFETY:
+                // - `ph_context` is convertible to a reference.
+                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
+            ),
+        };
+
+        // SAFETY: `sspi_context_ptr` points to a live `SspiHandle`: either the new context owned by `new_sspi_context`,
+        // allocated by `create_sspi_context`, or the existing one resolved by `p_ctxt_handle_to_sspi_context`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         // SAFETY: `p_input` is either null or a pointer to a valid `SecBufferDesc` structure convertible to a reference.
@@ -1000,8 +1042,8 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let mut input_tokens = try_execute!(input_tokens);
 
         // SAFETY: `p_output` is guaranteed to be non-null due to the prior check.
-        let len = unsafe { (*p_output).c_buffers };
-        let len = try_execute!(len.try_into(), ErrorKind::InvalidParameter);
+        let c_buffers = unsafe { (*p_output).c_buffers };
+        let len = try_execute!(c_buffers.try_into(), ErrorKind::InvalidParameter);
 
         // SAFETY:
         // - `p_output_buffers` is guaranteed to be non-null due to the prior check.
@@ -1018,39 +1060,44 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let mut auth_data = Some(auth_data);
         let mut builder = sspi_context.initialize_security_context()
             .with_credentials_handle(&mut auth_data)
-            .with_context_requirements(ClientRequestFlags::from_bits(f_context_req.try_into().unwrap()).unwrap())
-            .with_target_data_representation(DataRepresentation::from_u32(target_data_rep.try_into().unwrap()).unwrap())
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(target_data_representation)
             .with_target_name(&service_principal)
             .with_input(&mut input_tokens)
             .with_output(&mut output_tokens);
         let result_status = try_execute!(sspi_context.initialize_security_context_impl(&mut builder)).resolve_with_default_network_client();
 
-        let context_requirements = ClientRequestFlags::from_bits_retain(f_context_req);
         let allocate = context_requirements.contains(ClientRequestFlags::ALLOCATE_MEMORY);
 
         try_execute!(
             // SAFETY:
             // - `p_buffers` is a valid pointer to an array of security buffers.
-            // - The memory region `p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+            // - The memory region `p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
             // - For each element in the `p_buffers` array, the `pv_buffer` pointer points to a valid memory,
             //   that is valid for writes of `cb_buffer` bytes.
-            unsafe { copy_to_c_sec_buffer(p_output_buffers, &output_tokens, allocate) }
+            unsafe { copy_to_c_sec_buffer(p_output_buffers, c_buffers, &output_tokens, allocate) }
         );
-
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-
-        let dw_upper = sspi_context_ptr.as_ptr().expose_provenance();
-        new_context.dw_upper = try_execute!(dw_upper.try_into(), ErrorKind::InvalidHandle);
-        // SAFETY:
-        // `ph_context` is guaranteed to be non-null since it is initialized in the `p_ctxt_handle_to_sspi_context`
-        // if it was previously null.
-        new_context.dw_lower = unsafe { (*ph_context).dw_lower };
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe { *pf_context_attr = f_context_req; }
 
         let result = try_execute!(result_status);
+
+        let dw_lower = match &new_sspi_context {
+            Some(_) => try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into(),
+            // SAFETY: `ph_context` is non-null because the existing security context was found through it.
+            None => unsafe { (*ph_context).dw_lower },
+        };
+        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+
+        // SAFETY: `ph_new_context` is convertible to a reference.
+        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
+        new_context.dw_lower = dw_lower;
+        new_context.dw_upper = dw_upper;
+        if let Some(new_sspi_context) = new_sspi_context {
+            new_sspi_context.release();
+        }
+
         result.status.to_u32().unwrap()
     }
 }
@@ -1062,7 +1109,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
 /// - `p_buffer` must be a non-null, valid pointer to some attribute structure.
 #[allow(clippy::useless_conversion)]
 unsafe fn query_context_attributes_common(
-    mut ph_context: PCtxtHandle,
+    ph_context: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
     is_wide: bool,
@@ -1075,11 +1122,12 @@ unsafe fn query_context_attributes_common(
             // - `ph_context` is either null or convertible to a reference.
             // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
             unsafe {
-                p_ctxt_handle_to_sspi_context(&mut ph_context, None, &CredentialsAttributes::default())
+                p_ctxt_handle_to_sspi_context(ph_context)
             }
         );
 
-        // SAFETY: `sspi_context_ptr` is a valid, local pointer to the `SspiHandle` allocated by the `p_ctx_handle_to_sspi_context`.
+        // SAFETY: `sspi_context_ptr` points to the live `SspiHandle` resolved by `p_ctxt_handle_to_sspi_context` from a handle
+        // created by `InitializeSecurityContext` or `AcceptSecurityContext`.
         let sspi_context = unsafe { sspi_context_ptr.as_mut() };
 
         match ul_attribute.try_into().unwrap() {
@@ -1109,7 +1157,7 @@ unsafe fn query_context_attributes_common(
 
                     nego_info.nego_state = SECPKG_NEGOTIATION_COMPLETE.try_into().unwrap();
 
-                    let package_info: RawSecPkgInfoW = package_info.into();
+                    let package_info = try_execute!(RawSecPkgInfoW::try_from(package_info));
                     nego_info.package_info = package_info.0;
                 } else {
                     let nego_info = p_buffer.cast::<SecNegoInfoA>();
@@ -1119,7 +1167,7 @@ unsafe fn query_context_attributes_common(
 
                     nego_info.nego_state = SECPKG_NEGOTIATION_COMPLETE.try_into().unwrap();
 
-                    let package_info: RawSecPkgInfoA = package_info.into();
+                    let package_info = try_execute!(RawSecPkgInfoA::try_from(package_info));
                     nego_info.package_info = package_info.0;
                 }
 
@@ -1362,13 +1410,13 @@ unsafe fn query_context_attributes_common(
         if is_wide {
             let nego_info = p_buffer.cast::<*mut SecPkgInfoW>();
 
-            let package_info: RawSecPkgInfoW = package_info.into();
+            let package_info = try_execute!(RawSecPkgInfoW::try_from(package_info));
             // SAFETY: `nego_info` is non-null because it was cast from a non-null `p_buffer`.
             unsafe { *nego_info = package_info.0; }
         } else {
             let nego_info = p_buffer.cast::<*mut SecPkgInfoA>();
 
-            let package_info: RawSecPkgInfoA = package_info.into();
+            let package_info = try_execute!(RawSecPkgInfoA::try_from(package_info));
             // SAFETY: `nego_info` is non-null because it was cast from a non-null `p_buffer`.
             unsafe { *nego_info = package_info.0; }
         }
@@ -1521,7 +1569,8 @@ pub extern "system" fn SetContextAttributesW(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String.
-/// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+/// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+///   followed by its strings, valid for reads of `cb_buffer` bytes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesA"))]
 #[unsafe(no_mangle)]
@@ -1529,7 +1578,7 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
     ph_credential: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
-    _cb_buffer: u32,
+    cb_buffer: u32,
 ) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_credential);
@@ -1562,8 +1611,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
             let kdc_proxy_settings = try_execute!(
                 // SAFETY:
                 // - `p_buffer` is not-null.
-                // - `p_buffer` points to a valid `SecPkgCredentialsKdcProxySettingsW` structure.
-                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null")) }
+                // - `p_buffer` is valid for reads of `cb_buffer` bytes.
+                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null"), cb_buffer) }
             );
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
@@ -1617,7 +1666,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
-/// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
+/// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
+///   followed by its strings, valid for reads of `cb_buffer` bytes.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesW"))]
 #[unsafe(no_mangle)]
@@ -1625,7 +1675,7 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
     ph_credential: PCtxtHandle,
     ul_attribute: u32,
     p_buffer: *mut c_void,
-    _cb_buffer: u32,
+    cb_buffer: u32,
 ) -> SecurityStatus {
     catch_panic! {
         check_null!(ph_credential);
@@ -1657,8 +1707,8 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
             let kdc_proxy_settings = try_execute!(
                 // SAFETY:
                 // - `p_buffer` is not-null.
-                // - `p_buffer` points to a valid `SecPkgCredentialsKdcProxySettingsW` structure.
-                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null")) }
+                // - `p_buffer` is valid for reads of `cb_buffer` bytes.
+                unsafe { extract_kdc_proxy_settings(NonNull::new(p_buffer).expect("p_buffer should not be null"), cb_buffer) }
             );
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
@@ -1767,6 +1817,28 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
             // - The memory region `psz_new_password` points to is valid for reads of bytes up to and including null-terminator.
             try_execute!(unsafe { CStr::from_ptr(psz_new_password) }.to_str(), ErrorKind::InvalidParameter);
 
+        // SAFETY: `p_output` is a non-null pointer to a valid `SecBufferDesc` structure, per the safety preconditions.
+        unsafe {
+            change_account_password(security_package_name, domain, username, password, new_password, p_output)
+        }
+    }
+}
+
+/// Changes the account password on behalf of [`ChangeAccountPasswordA`] and [`ChangeAccountPasswordW`].
+///
+/// # Safety
+///
+/// `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
+/// It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
+unsafe fn change_account_password(
+    security_package_name: &str,
+    domain: &str,
+    username: &str,
+    password: &str,
+    new_password: &str,
+    p_output: PSecBufferDesc,
+) -> SecurityStatus {
+    catch_panic! {
         // SAFETY: `p_output` is convertible to a reference.
         let p_output = unsafe { p_output.as_mut() }.expect("p_output pointer should not be null");
         let len = try_execute!(usize::try_from(p_output.c_buffers), ErrorKind::InvalidParameter);
@@ -1817,10 +1889,10 @@ pub unsafe extern "system" fn ChangeAccountPasswordA(
 
         // SAFETY:
         // - `p_output.p_buffers` is a valid pointer to an array of security buffers.
-        // - The memory region `p_output.p_buffers` points to is valid for writes of `from_buffers.len()` elements.
+        // - The memory region `p_output.p_buffers` points to is valid for writes of `c_buffers` elements, per the safety preconditions.
         // - For each element in the `p_output.p_buffers` array, the `pv_buffer` pointer points to a valid memory,
         //   that is valid for writes of `cb_buffer` bytes.
-        try_execute!(unsafe { copy_to_c_sec_buffer(p_output.p_buffers, &output_tokens, false) });
+        try_execute!(unsafe { copy_to_c_sec_buffer(p_output.p_buffers, p_output.c_buffers, &output_tokens, false) });
 
         try_execute!(result_status);
 
@@ -1856,8 +1928,8 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
     psz_account_name: *mut SecWChar,
     psz_old_password: *mut SecWChar,
     psz_new_password: *mut SecWChar,
-    b_impersonating: bool,
-    dw_reserved: u32,
+    _b_impersonating: bool,
+    _dw_reserved: u32,
     p_output: PSecBufferDesc,
 ) -> SecurityStatus {
     catch_panic! {
@@ -1868,7 +1940,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
         check_null!(psz_new_password);
         check_null!(p_output);
 
-        let mut security_package_name = try_execute!(
+        let security_package_name = try_execute!(
             // SAFETY:
             // - `psz_package_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_package_name` contains a valid null-terminator at the end of string.
@@ -1877,7 +1949,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             unsafe { U16CString::from_ptr_str(psz_package_name) }.to_string().map_err(Error::from)
         );
 
-        let mut domain = try_execute!(
+        let domain = try_execute!(
             // SAFETY:
             // - `psz_domain_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_domain_name` contains a valid null-terminator at the end of string.
@@ -1885,7 +1957,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_domain_name` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_domain_name) }.to_string().map_err(Error::from)
         );
-        let mut username = try_execute!(
+        let username = try_execute!(
             // SAFETY:
             // - `psz_account_name` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_account_name` contains a valid null-terminator at the end of string.
@@ -1893,7 +1965,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_account_name` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_account_name) }.to_string().map_err(Error::from)
         );
-        let mut password = SecretBox::new(Box::new(try_execute!(
+        let password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_old_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_old_password` contains a valid null-terminator at the end of string.
@@ -1901,7 +1973,7 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             // - `psz_old_password` is properly aligned for `u16`, per the safety preconditions.
             unsafe { U16CString::from_ptr_str(psz_old_password) }.to_string().map_err(Error::from)
         )));
-        let mut new_password = SecretBox::new(Box::new(try_execute!(
+        let new_password = SecretBox::new(Box::new(try_execute!(
             // SAFETY:
             // - `psz_new_password` is guaranteed to be non-null due to the prior check.
             // - The memory region `psz_new_password` contains a valid null-terminator at the end of string.
@@ -1910,22 +1982,14 @@ pub unsafe extern "system" fn ChangeAccountPasswordW(
             unsafe { U16CString::from_ptr_str(psz_new_password) }.to_string().map_err(Error::from)
         )));
 
-        // SAFETY:
-        // * `security_package_name' is a `String`.
-        // * `domain' is a `String`.
-        // * `username' is a `String`.
-        // * `password' is a `String`.
-        // * `new_password' is a `String`.
-        // * `p_output' is not-null pointer to a valid `SecBufferDesc` structure.
+        // SAFETY: `p_output` is a non-null pointer to a valid `SecBufferDesc` structure, per the safety preconditions.
         unsafe {
-            ChangeAccountPasswordA(
-                security_package_name.as_mut_ptr().cast(),
-                domain.as_mut_ptr().cast(),
-                username.as_mut_ptr().cast(),
-                password.expose_secret_mut().as_mut_ptr().cast(),
-                new_password.expose_secret_mut().as_mut_ptr().cast(),
-                b_impersonating,
-                dw_reserved,
+            change_account_password(
+                &security_package_name,
+                &domain,
+                &username,
+                password.expose_secret(),
+                new_password.expose_secret(),
                 p_output,
             )
         }
