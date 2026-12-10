@@ -71,11 +71,18 @@ fn is_present(context: ScardContext) -> bool {
         .contains(&context)
 }
 
-fn release_context(context: ScardContext) {
-    SCARD_CONTEXTS
+/// Removes `context` from the active contexts and returns whether it was active.
+fn release_context(context: ScardContext) -> bool {
+    let mut contexts = SCARD_CONTEXTS
         .lock()
-        .expect("SCARD_CONTEXTS mutex locking should not fail")
-        .retain(|ctx| *ctx != context)
+        .expect("SCARD_CONTEXTS mutex locking should not fail");
+
+    if let Some(index) = contexts.iter().position(|ctx| *ctx == context) {
+        contexts.swap_remove(index);
+        true
+    } else {
+        false
+    }
 }
 
 fn create_emulated_smart_card_context() -> WinScardResult<Box<dyn WinScardContext>> {
@@ -151,14 +158,16 @@ pub unsafe extern "system" fn SCardEstablishContext(
 pub unsafe extern "system" fn SCardReleaseContext(context: ScardContext) -> ScardStatus {
     check_handle!(context);
 
-    if is_present(context) {
+    // UNTESTED: The handle must be removed before the context is freed.
+    // Otherwise, another thread can establish a context at the freed address, and its handle is removed instead.
+    // When changing this, check that no handle of a freed context is in `SCARD_CONTEXTS`.
+    if release_context(context) {
         let context_ptr: *mut WinScardContextHandle = ptr::with_exposed_provenance_mut(context);
         // SAFETY:
         // - `context` is guaranteed to be non-null due to the prior check.
         // - `context` is allocated by `SCardEstablishContext` function.
         //   It guarantees that the pointer was allocated using `Box::into_raw`.
         let _ = unsafe { Box::from_raw(context_ptr) };
-        release_context(context);
 
         info!("Scard context has been successfully released");
 
