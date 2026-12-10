@@ -20,6 +20,8 @@ use picky_krb::constants::error_codes::{
 };
 use picky_krb::constants::etypes::{DES3_CBC_SHA1_KD, RC4_HMA};
 use picky_krb::constants::types::{NT_PRINCIPAL, NT_SRV_INST, PA_ENC_TIMESTAMP, PA_TGS_REQ_TYPE};
+use picky_krb::crypto::CipherSuite;
+use picky_krb::data_types::EncryptedData;
 use picky_krb::messages::TgsReq;
 use rstest::rstest;
 use time::OffsetDateTime;
@@ -181,8 +183,7 @@ fn tgt_valid_from_about_now_is_accepted(#[case] mutate: fn(&mut Tgt)) {
     send_tgs(&valid_tgs_request(&tgt), &kdc_config()).unwrap_ok();
 }
 
-// The KDC does not use the ciphers of the etypes it does not support, and it must not be asked to decrypt
-// untrusted data with them: the DES3 decryption of picky-krb panics on a short ciphertext.
+// The KDC does not support DES3, which RFC 8429 deprecates, so data encrypted with it is refused.
 #[rstest]
 // oracle: spec RFC 4120 §5.9.1 - KDC_ERR_ETYPE_NOSUPP, "KDC has no support for encryption type".
 #[case::ticket(|t: &mut Tgt| t.raw_ticket_enc_part = Some(encrypted_data(etype_byte(DES3_CBC_SHA1_KD), vec![0])))]
@@ -195,6 +196,29 @@ fn data_encrypted_with_an_unsupported_etype_is_rejected(#[case] mutate: fn(&mut 
     assert_eq!(
         send_tgs(&valid_tgs_request(&tgt), &kdc_config()).unwrap_err_code(),
         KDC_ERR_ETYPE_NOSUPP
+    );
+}
+
+// An AES ciphertext holds at least a 16-octet confounder and a 12-octet checksum (RFC 3962 §6).
+// The lengths are: empty, one octet, one octet too short, and the shortest one, with a wrong checksum.
+#[rstest]
+// oracle: spec RFC 4120 §3.2.3 - KRB_AP_ERR_MODIFIED when the decryption detects a modification of the ticket.
+#[case::ticket(|t: &mut Tgt, data| t.raw_ticket_enc_part = Some(data))]
+// oracle: spec RFC 4120 §3.2.3 - KRB_AP_ERR_MODIFIED when the decryption shows that the authenticator was modified.
+#[case::authenticator(|t: &mut Tgt, data| t.raw_authenticator = Some(data))]
+fn malformed_aes_ciphertext_is_rejected(
+    #[case] set_encrypted_data: fn(&mut Tgt, EncryptedData),
+    #[values(0, 1, 27, 28)] len: usize,
+) {
+    let mut tgt = Tgt::valid();
+    set_encrypted_data(
+        &mut tgt,
+        encrypted_data(u8::from(CipherSuite::Aes256CtsHmacSha196), vec![0; len]),
+    );
+
+    assert_eq!(
+        send_tgs(&valid_tgs_request(&tgt), &kdc_config()).unwrap_err_code(),
+        KRB_AP_ERR_MODIFIED
     );
 }
 

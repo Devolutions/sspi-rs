@@ -625,7 +625,7 @@ pub async fn initialize_security_context<'a>(
                                 vec![generate_authenticator_extension(
                                     &authenticator_sub_key,
                                     &client.iakerb_gss_transcript,
-                                    &enc_type.cipher().checksum_type(),
+                                    &enc_type.checksum_type(),
                                 )?]
                             }
                             KdcResolution::KdcUrl(_) => Vec::new(),

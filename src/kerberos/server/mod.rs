@@ -619,7 +619,7 @@ pub async fn accept_security_context(
             // the KRB_AP_REQ message will have MUTUAL-REQUIRED set in its ap-options field, and a KRB_AP_REP message
             // is required in response.
             let status = if ap_options.contains(ApOptions::MUTUAL_REQUIRED) {
-                let key_size = session_key_type.cipher().key_size();
+                let key_size = session_key_type.key_generator().key_size();
                 server.encryption_params.encryption_type = Some(session_key_type);
                 let mut sub_session_key = vec![0; key_size];
 
@@ -967,7 +967,6 @@ mod tests {
         use picky_asn1::wrapper::ExplicitContextTag6;
         use picky_asn1::wrapper::{ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag7, OctetStringAsn1};
         use picky_krb::constants::key_usages::TICKET_REP;
-        use picky_krb::crypto::aes::AesSize;
         use picky_krb::data_types::{
             Authenticator, EncTicketPart, EncTicketPartInner, EncryptedData, EncryptionKey, KerberosFlags,
             KerberosTime, Ticket, TicketInner, TransitedEncoding,
@@ -1038,7 +1037,7 @@ mod tests {
 
         /// The first octets of the key material, as long as the keys of the encryption type.
         fn key(material: &[u8; 32], cipher_suite: &CipherSuite) -> Vec<u8> {
-            material[..cipher_suite.cipher().key_size()].to_vec()
+            material[..cipher_suite.key_generator().key_size()].to_vec()
         }
 
         /// Encrypts the encoded `EncTicketPart` with the service key.
@@ -1048,8 +1047,9 @@ mod tests {
                 kvno: Optional::from(None),
                 cipher: ExplicitContextTag2::from(OctetStringAsn1::from(
                     cipher_suite
-                        .cipher()
-                        .encrypt(&key(&SERVICE_KEY, cipher_suite), TICKET_REP, data)
+                        .encryptor(&key(&SERVICE_KEY, cipher_suite), TICKET_REP)
+                        .unwrap()
+                        .encrypt(data)
                         .unwrap(),
                 )),
             }
@@ -1259,9 +1259,8 @@ mod tests {
 
         /// Accepts the AP-REQ without mutual authentication, and returns the acceptor
         /// together with the result of unwrapping an integrity-only token that the initiator protects with `token_key`.
-        fn unwrap_integrity_only_token(spec: &Spec, token_key: &[u8], aes_size: AesSize) -> Result<Vec<u8>> {
+        fn unwrap_integrity_only_token(spec: &Spec, token_key: &[u8], key_suite: CipherSuite) -> Result<Vec<u8>> {
             use picky_krb::constants::key_usages::INITIATOR_SEAL;
-            use picky_krb::crypto::aes::checksum_sha_aes;
             use picky_krb::gss_api::WrapToken;
 
             use crate::{SecurityBufferRef, Sspi};
@@ -1277,7 +1276,7 @@ mod tests {
             wrap_token.flags = 0;
             let mut to_sign = plaintext.to_vec();
             to_sign.extend_from_slice(&wrap_token.header());
-            let checksum = checksum_sha_aes(token_key, INITIATOR_SEAL, &to_sign, &aes_size).unwrap();
+            let checksum = key_suite.hasher(token_key, INITIATOR_SEAL).unwrap().checksum(&to_sign);
             let mut payload = plaintext.to_vec();
             payload.extend_from_slice(&checksum);
             wrap_token.ec = u16::try_from(checksum.len()).unwrap();
@@ -1302,7 +1301,12 @@ mod tests {
         fn an_integrity_only_wrap_token_is_verified_for_an_aes128_ticket() {
             let spec = aes128_spec();
 
-            unwrap_integrity_only_token(&spec, &key(&SESSION_KEY, &spec.cipher_suite), AesSize::Aes128).unwrap();
+            unwrap_integrity_only_token(
+                &spec,
+                &key(&SESSION_KEY, &spec.cipher_suite),
+                CipherSuite::Aes128CtsHmacSha196,
+            )
+            .unwrap();
         }
 
         // RFC 4121 §2: a subkey in the authenticator protects the per-message tokens, whatever the ticket encryption type.
@@ -1328,8 +1332,12 @@ mod tests {
                 ..Spec::default()
             };
 
-            unwrap_integrity_only_token(&spec, &key(&SUBKEY, &CipherSuite::Aes128CtsHmacSha196), AesSize::Aes128)
-                .unwrap();
+            unwrap_integrity_only_token(
+                &spec,
+                &key(&SUBKEY, &CipherSuite::Aes128CtsHmacSha196),
+                CipherSuite::Aes128CtsHmacSha196,
+            )
+            .unwrap();
         }
 
         /// Returns the raw `seq-number` INTEGER of the AP-REP that the acceptor sends for a mutual authentication.

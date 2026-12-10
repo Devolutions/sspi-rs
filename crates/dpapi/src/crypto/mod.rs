@@ -10,7 +10,6 @@ use dpapi_pdu::gkdi::{EcdhKey, EllipticCurve, FfcdhKey, GroupKeyEnvelope, HashAl
 use elliptic_curve::bigint::{BoxedUint, Odd};
 use picky_asn1_x509::enveloped_data::{ContentEncryptionAlgorithmIdentifier, KeyEncryptionAlgorithmIdentifier};
 use picky_asn1_x509::{AesParameters, AlgorithmIdentifierParameters, oids};
-use picky_krb::crypto::aes::AES256_KEY_SIZE;
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
 use secrecy::ExposeSecret;
@@ -19,6 +18,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{Error, Result};
+
+/// Size of an AES-256 key in bytes.
+pub(crate) const AES256_KEY_SIZE: usize = 256 / 8;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {

@@ -8,6 +8,7 @@ mod server;
 mod validate;
 
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -24,9 +25,8 @@ use picky_asn1_x509::Certificate;
 use picky_asn1_x509::signed_data::SignedData;
 use picky_krb::constants::gss_api::{AP_REQ_TOKEN_ID, AS_REQ_TOKEN_ID, AUTHENTICATOR_CHECKSUM_TYPE};
 use picky_krb::constants::key_usages::{ACCEPTOR_SIGN, INITIATOR_SIGN};
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::crypto::diffie_hellman::{DhNonce, generate_key};
-use picky_krb::crypto::{ChecksumSuite, CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
+use picky_krb::crypto::{ChecksumSuite, CipherSuite, DecryptWithoutChecksum};
 use picky_krb::gss_api::{NegTokenTarg1, WrapToken};
 use picky_krb::messages::{ApRep, AsRep};
 use picky_krb::negoex::data_types::MessageType;
@@ -62,7 +62,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::pku2u::generators::generate_as_req_username_from_certificate;
 use crate::security_buffer::BufferSummaryExt as _;
-use crate::utils::{generate_random_symmetric_key, get_encryption_key, save_decrypted_data};
+use crate::utils::{constant_time_eq, generate_random_symmetric_key, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, AuthIdentityBuffers, BufferType,
     CertContext, CertEncodingType, CertTrustErrorStatus, CertTrustInfoStatus, CertTrustStatus, ClientResponseFlags,
@@ -82,6 +82,12 @@ const WRAP_SENT_BY_ACCEPTOR: u8 = 0x01;
 const WRAP_SEALED: u8 = 0x02;
 const WRAP_ACCEPTOR_SUBKEY: u8 = 0x04;
 const ENCRYPTED_WRAP_EC: u16 = 16;
+/// Filler of a sealed Wrap token, `ENCRYPTED_WRAP_EC` zero octets.
+#[expect(
+    clippy::as_conversions,
+    reason = "lossless widening in a const context, where `usize::from` is not callable"
+)]
+const ENCRYPTED_WRAP_FILLER: [u8; ENCRYPTED_WRAP_EC as usize] = [0; ENCRYPTED_WRAP_EC as usize];
 const INTEGRITY_ONLY_RRC: u16 = 12;
 const PKU2U_SECURITY_TRAILER: usize = 76;
 const NEGOEX_HEADER_LEN: usize = 40;
@@ -316,9 +322,13 @@ impl Pku2u {
 
     fn generate_mic(&self, sequence_number: u64, data: &[u8]) -> Result<Vec<u8>> {
         let key = get_encryption_key(&self.encryption_params)?;
-        let aes_size = self.encryption_params.aes_size().unwrap_or(AesSize::Aes256);
+        let cipher_suite = self
+            .encryption_params
+            .encryption_type
+            .as_ref()
+            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
 
-        crate::kerberos::utils::generate_mic_token(self.is_client(), sequence_number, data.to_vec(), key, &aes_size)
+        crate::kerberos::utils::generate_mic_token(self.is_client(), sequence_number, data.to_vec(), key, cipher_suite)
     }
 
     fn verify_mic(&self, sequence_number: u64, token: &[u8], data: &[u8], enforce_sequence_number: bool) -> Result<()> {
@@ -563,9 +573,9 @@ fn ensure_no_negoex_tail(tail: &[u8]) -> Result<()> {
 fn decrypt_sealed_wrap(
     wrap_token: &WrapToken,
     key: &[u8],
-    key_usage: i32,
+    key_usage: NonZeroU32,
     message: &mut [SecurityBufferRef<'_>],
-    cipher: &dyn picky_krb::crypto::Cipher,
+    cipher_suite: &CipherSuite,
 ) -> Result<DecryptionFlags> {
     let mut encrypted = wrap_token.checksum.clone();
     if encrypted.is_empty() {
@@ -574,12 +584,11 @@ fn decrypt_sealed_wrap(
     let encrypted_len = encrypted.len();
     encrypted.rotate_left((usize::from(wrap_token.rrc) + usize::from(wrap_token.ec)) % encrypted_len);
 
+    let mut decryptor = cipher_suite.decryptor(key, key_usage)?;
     let DecryptWithoutChecksum {
         plaintext: decrypted,
-        confounder,
         checksum,
-        ki: _,
-    } = cipher.decrypt_no_checksum(key, key_usage, &encrypted)?;
+    } = decryptor.decrypt_no_checksum(&mut encrypted)?;
     let suffix_len = usize::from(wrap_token.ec) + WrapToken::header_len();
     if decrypted.len() < suffix_len {
         return Err(Error::new(
@@ -594,32 +603,29 @@ fn decrypt_sealed_wrap(
 
     let has_stream = SecurityBufferRef::buf_data(message, BufferType::Stream).is_ok();
     let mut plaintext_offset = 0;
-    let mut to_sign = if has_stream {
-        let mut data = confounder;
-        data.extend_from_slice(plaintext);
+    if has_stream {
+        decryptor.checksum_update(plaintext);
         plaintext_offset = plaintext.len();
-        data
     } else {
-        SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut data, buffer| {
+        for buffer in SecurityBufferRef::buffers_of_type(message, BufferType::Data) {
             if buffer.buffer_flags().intersects(
                 crate::SecurityBufferFlags::SECBUFFER_READONLY
                     | crate::SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM,
             ) {
-                data.extend_from_slice(buffer.data());
+                decryptor.checksum_update(buffer.data());
             } else {
                 let end = plaintext_offset + buffer.buf_len();
                 if let Some(plaintext) = plaintext.get(plaintext_offset..end) {
-                    data.extend_from_slice(plaintext);
+                    decryptor.checksum_update(plaintext);
                     plaintext_offset = end;
                 }
             }
-            data
-        })
-    };
+        }
+    }
     let buffer_lengths_match = plaintext_offset == plaintext.len();
-    to_sign.extend_from_slice(filler_and_header);
+    decryptor.checksum_update(filler_and_header);
 
-    if cipher.encryption_checksum(key, key_usage, &to_sign)? != checksum {
+    if !constant_time_eq(&decryptor.checksum_finalize(), &checksum) {
         return Err(Error::new(
             ErrorKind::MessageAltered,
             "invalid PKU2U sealed Wrap token checksum",
@@ -640,8 +646,8 @@ fn decrypt_sealed_wrap(
 fn decrypt_integrity_only_wrap(
     wrap_token: &WrapToken,
     key: &[u8],
-    aes_size: &AesSize,
-    key_usage: i32,
+    cipher_suite: &CipherSuite,
+    key_usage: NonZeroU32,
     message: &mut [SecurityBufferRef<'_>],
 ) -> Result<DecryptionFlags> {
     let mut payload = wrap_token.checksum.clone();
@@ -696,7 +702,7 @@ fn decrypt_integrity_only_wrap(
     }
     to_sign.extend_from_slice(&header);
 
-    let calculated_checksum = checksum_sha_aes(key, key_usage, &to_sign, aes_size)?;
+    let calculated_checksum = cipher_suite.hasher(key, key_usage)?.checksum(&to_sign);
     if calculated_checksum.len() != checksum_len {
         return Err(Error::new(
             ErrorKind::InvalidToken,
@@ -706,7 +712,7 @@ fn decrypt_integrity_only_wrap(
             ),
         ));
     }
-    if calculated_checksum.as_slice() != received_checksum {
+    if !constant_time_eq(&calculated_checksum, received_checksum) {
         return Err(Error::new(
             ErrorKind::MessageAltered,
             "invalid PKU2U integrity-only Wrap token checksum",
@@ -733,13 +739,6 @@ impl Sspi for Pku2u {
         trace!(encryption_params = ?self.encryption_params);
 
         SecurityBufferRef::find_buffer(message, BufferType::Token)?;
-        let plaintext = collect_writable_data(message);
-        let cipher = self
-            .encryption_params
-            .encryption_type
-            .as_ref()
-            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-            .cipher();
         let sequence_number = self.next_gss_seq_number();
         let key = get_encryption_key(&self.encryption_params)?;
         let key_usage = self.encryption_params.sspi_encrypt_key_usage;
@@ -749,10 +748,10 @@ impl Sspi for Pku2u {
         wrap_token.flags = self.wrap_flags(!integrity_only);
 
         let raw_wrap_token = if integrity_only {
-            let aes_size = self.encryption_params.aes_size().ok_or_else(|| {
+            let cipher_suite = self.encryption_params.encryption_type.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorKind::UnsupportedFunction,
-                    "PKU2U integrity-only Wrap tokens require an AES session key",
+                    "PKU2U integrity-only Wrap tokens require a negotiated cipher suite",
                 )
             })?;
             let mut to_sign =
@@ -762,9 +761,9 @@ impl Sspi for Pku2u {
                 });
             to_sign.extend_from_slice(&wrap_token.header());
 
-            let checksum = checksum_sha_aes(key.expose_secret(), key_usage, &to_sign, &aes_size)?;
+            let checksum = cipher_suite.hasher(key.expose_secret(), key_usage)?.checksum(&to_sign);
             let checksum_len = u16::try_from(checksum.len())?;
-            let mut payload = plaintext;
+            let mut payload = collect_writable_data(message);
             payload.extend_from_slice(&checksum);
             payload.rotate_right(usize::from(INTEGRITY_ONLY_RRC));
 
@@ -778,25 +777,24 @@ impl Sspi for Pku2u {
         } else {
             wrap_token.ec = ENCRYPTED_WRAP_EC;
 
-            let mut payload = plaintext;
-            payload.resize(payload.len() + usize::from(wrap_token.ec), 0);
-            payload.extend_from_slice(&wrap_token.header());
+            let cipher_suite = self
+                .encryption_params
+                .encryption_type
+                .as_ref()
+                .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
+            let mut encryptor = cipher_suite.encryptor(key.expose_secret(), key_usage)?;
 
-            let EncryptWithoutChecksum {
-                mut encrypted,
-                confounder,
-                ki: _,
-            } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
-
-            let mut to_sign =
-                SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut data, buffer| {
-                    data.extend_from_slice(buffer.data());
-                    data
-                });
-            to_sign.resize(to_sign.len() + usize::from(wrap_token.ec), 0);
-            to_sign.extend_from_slice(&wrap_token.header());
-
-            encrypted.extend_from_slice(&cipher.encryption_checksum(key.expose_secret(), key_usage, &to_sign)?);
+            // The checksum covers every `Data` buffer in message order.
+            // Only `Data` buffers without flags are encrypted; the others are only signed.
+            for buffer in SecurityBufferRef::buffers_of_type(message, BufferType::Data) {
+                if buffer.buffer_flags() == crate::SecurityBufferFlags::NONE {
+                    encryptor.encrypt_update(buffer.data());
+                } else {
+                    encryptor.checksum_update(buffer.data());
+                }
+            }
+            encryptor.encrypt_update(&ENCRYPTED_WRAP_FILLER);
+            let mut encrypted = encryptor.encrypt(&wrap_token.header())?;
             encrypted.rotate_right(usize::from(RRC + wrap_token.ec));
             wrap_token.rrc = RRC;
             wrap_token.set_checksum(encrypted);
@@ -827,12 +825,11 @@ impl Sspi for Pku2u {
         trace!(encryption_params = ?self.encryption_params);
 
         let encrypted = collect_wrap_input(message)?;
-        let cipher = self
+        let cipher_suite = self
             .encryption_params
             .encryption_type
             .as_ref()
-            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-            .cipher();
+            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
 
         let key = get_encryption_key(&self.encryption_params)?;
         let key_usage = self.encryption_params.sspi_decrypt_key_usage;
@@ -850,15 +847,15 @@ impl Sspi for Pku2u {
         }
 
         let decryption_flags = if wrap_token.flags & WRAP_SEALED == 0 {
-            let aes_size = self.encryption_params.aes_size().ok_or_else(|| {
+            let cipher_suite = self.encryption_params.encryption_type.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorKind::UnsupportedFunction,
-                    "PKU2U integrity-only Wrap tokens require an AES session key",
+                    "PKU2U integrity-only Wrap tokens require a negotiated cipher suite",
                 )
             })?;
-            decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message)?
+            decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), cipher_suite, key_usage, message)?
         } else {
-            decrypt_sealed_wrap(&wrap_token, key.expose_secret(), key_usage, message, cipher.as_ref())?
+            decrypt_sealed_wrap(&wrap_token, key.expose_secret(), key_usage, message, cipher_suite)?
         };
         self.remote_gss_seq_number = self.remote_gss_seq_number.wrapping_add(1);
 
@@ -1287,12 +1284,11 @@ impl Pku2u {
                             "dh server nonce is not set"
                         ),
                     }),
-                    check_if_empty!(
+                    &check_if_empty!(
                         self.encryption_params.encryption_type.as_ref(),
                         "encryption type is not set"
                     )
-                    .cipher()
-                    .as_ref(),
+                    .key_generator(),
                 )?;
                 trace!(?session_key, "Session key generated from DH components");
 
@@ -1319,7 +1315,7 @@ impl Pku2u {
                     .encryption_type
                     .as_ref()
                     .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-                let checksum_suite = enc_type.cipher().checksum_type();
+                let checksum_suite = enc_type.checksum_type();
                 let mut rand = StdRng::try_from_rng(&mut SysRng)?;
                 let authenticator_sub_key = generate_random_symmetric_key(enc_type, &mut rand);
                 let mut checksum_value = ChecksumValues::default();
@@ -1372,8 +1368,9 @@ impl Pku2u {
                     check_if_empty!(self.auth_scheme, "auth_scheme is not set"),
                     u32::from(&checksum_suite),
                     checksum_suite
-                        .hasher()
-                        .checksum(&authenticator_sub_key, INITIATOR_SIGN, &self.negoex_messages)?,
+                        .hasher(&authenticator_sub_key, INITIATOR_SIGN)?
+                        .checksum(&self.negoex_messages)
+                        .to_vec(),
                 );
                 verify.encode(&mut mech_token)?;
 
@@ -1448,7 +1445,6 @@ impl Pku2u {
                     .encryption_type
                     .as_ref()
                     .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-                    .cipher()
                     .checksum_type();
                 if checksum_suite != expected_checksum_suite {
                     return Err(Error::new(
@@ -1458,16 +1454,17 @@ impl Pku2u {
                         ),
                     ));
                 }
-                let acceptor_checksum = checksum_suite.hasher().checksum(
-                    check_if_empty!(
-                        self.encryption_params.sub_session_key.as_ref(),
-                        "sub-session key is not set"
-                    )
-                    .expose_secret(),
-                    ACCEPTOR_SIGN,
-                    &self.negoex_messages,
-                )?;
-                if acceptor_verify.checksum.checksum_value != acceptor_checksum {
+                let acceptor_checksum = checksum_suite
+                    .hasher(
+                        check_if_empty!(
+                            self.encryption_params.sub_session_key.as_ref(),
+                            "sub-session key is not set"
+                        )
+                        .expose_secret(),
+                        ACCEPTOR_SIGN,
+                    )?
+                    .checksum(&self.negoex_messages);
+                if !constant_time_eq(&acceptor_verify.checksum.checksum_value, &acceptor_checksum) {
                     return Err(Error::new(
                         ErrorKind::MessageAltered,
                         "bad verify message signature from server",
@@ -1568,6 +1565,7 @@ mod tests {
     use picky_krb::negoex::{NegoexMessage, RANDOM_ARRAY_SIZE};
     use rand::rngs::{StdRng, SysRng};
     use rand_core::{Rng as _, SeedableRng as _};
+    use rstest::rstest;
     use secrecy::ExposeSecret;
     use uuid::Uuid;
 
@@ -2075,6 +2073,59 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
                 .error_type,
             ErrorKind::InvalidToken
         );
+    }
+
+    // oracle: spec SecBuffer structure (sspi.h) - a `SECBUFFER_READONLY` buffer is sent "for computing the checksum",
+    // and the package "cannot modify it".
+    #[rstest]
+    #[case::readonly(SecurityBufferFlags::SECBUFFER_READONLY)]
+    #[case::readonly_with_checksum(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM)]
+    fn sealed_message_with_read_only_buffers_is_decrypted(#[case] flags: SecurityBufferFlags) {
+        let (mut client, mut server) = minimal_pku2u_pair();
+        let mut token = [0; 128];
+        let mut header = *b"header";
+        let mut data = *b"some plain message";
+        let mut trailer = *b"trailer";
+        let mut message = [
+            SecurityBufferRef::token_buf(&mut token),
+            SecurityBufferRef::data_buf(&mut header).with_flags(flags),
+            SecurityBufferRef::data_buf(&mut data),
+            SecurityBufferRef::data_buf(&mut trailer).with_flags(flags),
+        ];
+
+        server.encrypt_message(EncryptionFlags::empty(), &mut message).unwrap();
+        assert_eq!(message[1].data(), b"header");
+        assert_ne!(message[2].data(), b"some plain message");
+        assert_eq!(message[3].data(), b"trailer");
+
+        client.decrypt_message(&mut message).unwrap();
+        assert_eq!(message[1].data(), b"header");
+        assert_eq!(message[2].data(), b"some plain message");
+        assert_eq!(message[3].data(), b"trailer");
+    }
+
+    // oracle: spec SecBuffer structure (sspi.h) - a `SECBUFFER_READONLY` buffer is sent "for computing the checksum".
+    #[rstest]
+    #[case::readonly(SecurityBufferFlags::SECBUFFER_READONLY)]
+    #[case::readonly_with_checksum(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM)]
+    fn sealed_message_with_an_altered_read_only_buffer_is_rejected(#[case] flags: SecurityBufferFlags) {
+        let (mut client, mut server) = minimal_pku2u_pair();
+        let mut token = [0; 128];
+        let mut header = *b"header";
+        let mut data = *b"some plain message";
+        let mut message = [
+            SecurityBufferRef::token_buf(&mut token),
+            SecurityBufferRef::data_buf(&mut header).with_flags(flags),
+            SecurityBufferRef::data_buf(&mut data),
+        ];
+
+        server.encrypt_message(EncryptionFlags::empty(), &mut message).unwrap();
+
+        let mut altered_header = *b"Header";
+        message[1] = SecurityBufferRef::data_buf(&mut altered_header).with_flags(flags);
+
+        let error = client.decrypt_message(&mut message).unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::MessageAltered);
     }
 
     /// Drives one `initialize_security_context` leg for `client`, feeding back `input` (the peer's

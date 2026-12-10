@@ -1,13 +1,15 @@
 use std::io::Write;
 
 use picky_krb::constants::key_usages::{ACCEPTOR_SIGN, INITIATOR_SIGN};
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
+use picky_krb::crypto::CipherSuite;
 use picky_krb::gss_api::MicToken;
 use serde::Serialize;
 
+use crate::kerberos::DEFAULT_ENCRYPTION_TYPE;
 use crate::kerberos::encryption_params::EncryptionParams;
 use secrecy::{ExposeSecret, SecretSlice};
 
+use crate::utils::constant_time_eq;
 use crate::{Error, ErrorKind, Result};
 
 pub(crate) fn serialize_message<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>> {
@@ -83,17 +85,14 @@ pub(crate) fn validate_mic_token(
         return Err(Error::new(ErrorKind::DecryptFailure, "unable to obtain decryption key"));
     };
 
-    let checksum = checksum_sha_aes(
-        key.expose_secret(),
-        key_usage,
-        &payload,
-        &params
-            .active_key_aes_size()
-            .or_else(|| params.aes_size())
-            .unwrap_or(AesSize::Aes256),
-    )?;
+    let checksum = params
+        .active_key_cipher_suite()
+        .or_else(|| params.encryption_type.clone())
+        .unwrap_or(DEFAULT_ENCRYPTION_TYPE)
+        .hasher(key.expose_secret(), key_usage)?
+        .checksum(&payload);
 
-    if checksum != token.checksum {
+    if !constant_time_eq(&token.checksum, &checksum) {
         return Err(Error::new(ErrorKind::MessageAltered, "bad checksum of the mic token"));
     }
 
@@ -105,7 +104,7 @@ pub(crate) fn generate_mic_token(
     seq_number: u64,
     mut payload: Vec<u8>,
     session_key: &SecretSlice<u8>,
-    aes_size: &AesSize,
+    cipher_suite: &CipherSuite,
 ) -> Result<Vec<u8>> {
     let (mic_token, key_usage) = if is_client {
         (MicToken::with_initiator_flags(), INITIATOR_SIGN)
@@ -117,12 +116,12 @@ pub(crate) fn generate_mic_token(
 
     payload.extend_from_slice(&mic_token.header());
 
-    mic_token.set_checksum(checksum_sha_aes(
-        session_key.expose_secret(),
-        key_usage,
-        &payload,
-        aes_size,
-    )?);
+    mic_token.set_checksum(
+        cipher_suite
+            .hasher(session_key.expose_secret(), key_usage)?
+            .checksum(&payload)
+            .to_vec(),
+    );
 
     let mut mic_token_raw = Vec::new();
     mic_token.encode(&mut mic_token_raw)?;

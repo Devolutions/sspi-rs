@@ -135,6 +135,7 @@ tracing-subscriber = { version = "0.3", optional = true, default-features = fals
 serde = "1"
 byteorder = "1.5"
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
+ctutils = "0.4"
 hmac = "0.13"
 widestring = "1.2"
 # ECDH key agreement for PKINIT with EC smart card certificates.
@@ -240,7 +241,9 @@ opt-level = 3
 opt-level = 3
 [profile.ffi-production.package.ctr]
 opt-level = 3
-[profile.ffi-production.package.cbc]
+[profile.ffi-production.package.cts]
+opt-level = 3
+[profile.ffi-production.package.ecb]
 opt-level = 3
 [profile.ffi-production.package.des]
 opt-level = 3

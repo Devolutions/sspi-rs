@@ -43,9 +43,9 @@ use super::FILETIME_UNIX_EPOCH_OFFSET_SECONDS;
 use super::session::RemoteGuardSession;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 
-use super::wrap::constant_time_eq;
 use crate::crypto::{compute_hmac_md5, compute_md4};
 use crate::ntlm::NTLM_HASH_PREFIX;
+use crate::utils::constant_time_eq;
 use crate::{CredentialsBuffers, Error, ErrorKind, Utf16String, Utf16StringExt};
 
 /// Name of the security package in the NTLM `TSRemoteGuardPackageCred` (MS-CSSP 2.2.1.2.3.1).

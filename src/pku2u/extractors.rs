@@ -296,8 +296,9 @@ mod as_rep_regressions {
             })),
             enc_part: ExplicitContextTag6::from(encrypted(
                 CipherSuite::Aes256CtsHmacSha196
-                    .cipher()
-                    .encrypt(&LONG_TERM_KEY, AS_REP_ENC, &plaintext)
+                    .encryptor(&LONG_TERM_KEY, AS_REP_ENC)
+                    .unwrap()
+                    .encrypt(&plaintext)
                     .unwrap(),
             )),
         })

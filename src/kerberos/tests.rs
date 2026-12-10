@@ -1,7 +1,7 @@
 use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL, INITIATOR_SIGN};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::gss_api::MicToken;
+use rstest::rstest;
 
 use crate::kerberos::config::KdcResolution;
 use crate::kerberos::{EncryptionParams, KerberosConfig, KerberosState, test_data, utils};
@@ -187,6 +187,55 @@ fn rpc_request_encryption() {
     assert_eq!(trailer[..], message[2].data()[..]);
 }
 
+// oracle: spec SecBuffer structure (sspi.h) - a `SECBUFFER_READONLY` buffer is sent "for computing the checksum",
+// and the package "cannot modify it".
+#[rstest]
+#[case::readonly(SecurityBufferFlags::SECBUFFER_READONLY)]
+#[case::readonly_with_checksum(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM)]
+fn sealed_message_with_a_read_only_header_is_decrypted(#[case] flags: SecurityBufferFlags) {
+    let mut header = *b"header";
+    let mut data = *b"some plain message";
+    let mut token = [0; 1024];
+    let mut message = [
+        SecurityBufferRef::data_buf(&mut header).with_flags(flags),
+        SecurityBufferRef::data_buf(&mut data),
+        SecurityBufferRef::token_buf(&mut token),
+    ];
+
+    test_data::fake_client()
+        .encrypt_message(EncryptionFlags::empty(), &mut message)
+        .unwrap();
+    test_data::fake_server().decrypt_message(&mut message).unwrap();
+
+    assert_eq!(message[0].data(), b"header");
+    assert_eq!(message[1].data(), b"some plain message");
+}
+
+// oracle: spec SecBuffer structure (sspi.h) - a `SECBUFFER_READONLY` buffer is sent "for computing the checksum".
+#[rstest]
+#[case::readonly(SecurityBufferFlags::SECBUFFER_READONLY)]
+#[case::readonly_with_checksum(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM)]
+fn sealed_message_with_an_altered_read_only_header_is_rejected(#[case] flags: SecurityBufferFlags) {
+    let mut header = *b"header";
+    let mut data = *b"some plain message";
+    let mut token = [0; 1024];
+    let mut message = [
+        SecurityBufferRef::data_buf(&mut header).with_flags(flags),
+        SecurityBufferRef::data_buf(&mut data),
+        SecurityBufferRef::token_buf(&mut token),
+    ];
+
+    test_data::fake_client()
+        .encrypt_message(EncryptionFlags::empty(), &mut message)
+        .unwrap();
+
+    let mut altered_header = *b"Header";
+    message[0] = SecurityBufferRef::data_buf(&mut altered_header).with_flags(flags);
+
+    let error = test_data::fake_server().decrypt_message(&mut message).unwrap_err();
+    assert_eq!(error.error_type, ErrorKind::MessageAltered);
+}
+
 #[test]
 fn integrity_only_wrap_decryption() {
     // A standards-compliant SASL/GSSAPI peer (RFC 4752 / RFC 4121 §4.2.4) may
@@ -196,7 +245,6 @@ fn integrity_only_wrap_decryption() {
     // zeroing for the checksum input, and checksum validation) by feeding a
     // known-good token built the way a compliant sender would and asserting the
     // cleartext is recovered.
-    use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
     use picky_krb::gss_api::WrapToken;
 
     // Arbitrary AES-256 session key.
@@ -210,7 +258,6 @@ fn integrity_only_wrap_decryption() {
     // The acceptor sends the token; a client (initiator) decrypts it with the
     // ACCEPTOR_SEAL key usage. Wrap tokens — sealed or not — use the SEAL usage.
     let key_usage = ACCEPTOR_SEAL;
-    let aes_size = AesSize::Aes256;
 
     // The checksum is computed over `plaintext | header`, with the EC and RRC
     // fields of the 16-octet header zeroed.
@@ -223,7 +270,10 @@ fn integrity_only_wrap_decryption() {
 
     let mut to_sign = plaintext.to_vec();
     to_sign.extend_from_slice(&wrap_token.header());
-    let checksum = checksum_sha_aes(&session_key, key_usage, &to_sign, &aes_size).unwrap();
+    let checksum = CipherSuite::Aes256CtsHmacSha196
+        .hasher(&session_key, key_usage)
+        .unwrap()
+        .checksum(&to_sign);
 
     // For unsealed tokens, EC encodes the trailing checksum length (RFC 4121
     // §4.2.3). The sender right-rotates `plaintext | checksum` by RRC.
@@ -279,7 +329,7 @@ fn integrity_only_wrap_decryption() {
     assert_eq!(message[1].data(), plaintext);
 }
 
-fn assert_mic_uses_aes_size(encryption_type: CipherSuite, aes_size: AesSize, key: &[u8]) {
+fn assert_mic_uses_key_suite(encryption_type: CipherSuite, key_suite: CipherSuite, key: &[u8]) {
     let data = b"SPNEGO mechTypes";
     let mut client = test_data::fake_client();
     client.encryption_params.encryption_type = Some(encryption_type.clone());
@@ -292,7 +342,7 @@ fn assert_mic_uses_aes_size(encryption_type: CipherSuite, aes_size: AesSize, key
 
     let mut checksum_input = data.to_vec();
     checksum_input.extend_from_slice(&mic_token.header());
-    let expected_checksum = checksum_sha_aes(key, INITIATOR_SIGN, &checksum_input, &aes_size).unwrap();
+    let expected_checksum = key_suite.hasher(key, INITIATOR_SIGN).unwrap().checksum(&checksum_input);
     assert_eq!(mic_token.checksum, expected_checksum);
 
     let mut server = test_data::fake_server();
@@ -310,7 +360,7 @@ fn aes128_mic_uses_aes128_checksum() {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
     ];
 
-    assert_mic_uses_aes_size(CipherSuite::Aes128CtsHmacSha196, AesSize::Aes128, &key);
+    assert_mic_uses_key_suite(CipherSuite::Aes128CtsHmacSha196, CipherSuite::Aes128CtsHmacSha196, &key);
 }
 
 #[test]
@@ -320,7 +370,7 @@ fn aes256_mic_preserves_aes256_checksum() {
         0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
     ];
 
-    assert_mic_uses_aes_size(CipherSuite::Aes256CtsHmacSha196, AesSize::Aes256, &key);
+    assert_mic_uses_key_suite(CipherSuite::Aes256CtsHmacSha196, CipherSuite::Aes256CtsHmacSha196, &key);
 }
 
 #[test]
@@ -329,7 +379,7 @@ fn aes128_subkey_mic_uses_subkey_size_with_aes256_ticket_enctype() {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
     ];
 
-    assert_mic_uses_aes_size(CipherSuite::Aes256CtsHmacSha196, AesSize::Aes128, &key);
+    assert_mic_uses_key_suite(CipherSuite::Aes256CtsHmacSha196, CipherSuite::Aes128CtsHmacSha196, &key);
 }
 
 #[test]
@@ -339,7 +389,14 @@ fn initiator_accepts_mic_token_with_invalid_seq_number() {
 
     let data = b"SPNEGO mechTypes";
     let sub_session_key = client.encryption_params.sub_session_key.clone().unwrap();
-    let mic_token = utils::generate_mic_token(false, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+    let mic_token = utils::generate_mic_token(
+        false,
+        0,
+        data.to_vec(),
+        &sub_session_key,
+        &CipherSuite::Aes256CtsHmacSha196,
+    )
+    .unwrap();
 
     client
         .verify_mic_token(&mic_token, data, crate::private::Sealed)
@@ -353,7 +410,14 @@ fn acceptor_rejects_mic_token_with_invalid_seq_number() {
 
     let data = b"SPNEGO mechTypes";
     let sub_session_key = server.encryption_params.sub_session_key.clone().unwrap();
-    let mic_token = utils::generate_mic_token(true, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+    let mic_token = utils::generate_mic_token(
+        true,
+        0,
+        data.to_vec(),
+        &sub_session_key,
+        &CipherSuite::Aes256CtsHmacSha196,
+    )
+    .unwrap();
 
     assert_eq!(
         server
@@ -376,7 +440,7 @@ mod sealed_wrap_rotation {
     /// It is independent of the `rrc` header field, so a test can build a token whose header and rotation disagree.
     fn sealed_token(server: &Kerberos, plaintext: &[u8], ec: u16, rrc: u16, rotation: usize) -> Vec<u8> {
         let key = server.encryption_params.sub_session_key.clone().unwrap();
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
 
         let mut wrap_token = WrapToken::with_seq_number(0);
         // Sealed (0x02), sent by the initiator (SentByAcceptor clear).
@@ -389,8 +453,10 @@ mod sealed_wrap_rotation {
         payload.extend_from_slice(&vec![0; usize::from(ec)]);
         payload.extend_from_slice(&wrap_token.header());
 
-        let mut body = cipher
-            .encrypt(secrecy::ExposeSecret::expose_secret(&key), INITIATOR_SEAL, &payload)
+        let mut body = cipher_suite
+            .encryptor(secrecy::ExposeSecret::expose_secret(&key), INITIATOR_SEAL)
+            .unwrap()
+            .encrypt(&payload)
             .unwrap();
         let body_len = body.len();
         body.rotate_right(rotation % body_len);

@@ -77,22 +77,24 @@ fn verify_iakerb_checksum(ap_req_token: &[u8], service_key: &[u8], expected_tran
         .krb_msg;
 
     let ticket_enc_data = &ap_req.0.ticket.0.0.enc_part.0;
-    let ticket_cipher = CipherSuite::try_from(ticket_enc_data.etype.0.0.as_slice())
-        .expect("invalid ticket etype")
-        .cipher();
-    let ticket_data = ticket_cipher
-        .decrypt(service_key, TICKET_REP, &ticket_enc_data.cipher.0.0)
+    let ticket_cipher_suite =
+        CipherSuite::try_from(ticket_enc_data.etype.0.0.as_slice()).expect("invalid ticket etype");
+    let ticket_data = ticket_cipher_suite
+        .decryptor(service_key, TICKET_REP)
+        .unwrap()
+        .decrypt(&ticket_enc_data.cipher.0.0)
         .expect("service ticket decryption should not fail");
     let ticket: EncTicketPart =
         picky_asn1_der::from_bytes(&ticket_data).expect("EncTicketPart decoding should not fail");
     let session_key = &ticket.0.key.0.key_value.0.0;
 
     let authenticator_enc_data = &ap_req.0.authenticator.0;
-    let authenticator_cipher = CipherSuite::try_from(authenticator_enc_data.etype.0.0.as_slice())
-        .expect("invalid authenticator etype")
-        .cipher();
-    let authenticator_data = authenticator_cipher
-        .decrypt(session_key, AP_REQ_AUTHENTICATOR, &authenticator_enc_data.cipher.0.0)
+    let authenticator_cipher_suite =
+        CipherSuite::try_from(authenticator_enc_data.etype.0.0.as_slice()).expect("invalid authenticator etype");
+    let authenticator_data = authenticator_cipher_suite
+        .decryptor(session_key, AP_REQ_AUTHENTICATOR)
+        .unwrap()
+        .decrypt(&authenticator_enc_data.cipher.0.0)
         .expect("authenticator decryption should not fail");
     let authenticator: Authenticator =
         picky_asn1_der::from_bytes(&authenticator_data).expect("Authenticator decoding should not fail");
@@ -138,11 +140,11 @@ fn verify_iakerb_checksum(ap_req_token: &[u8], service_key: &[u8], expected_tran
 
     let finished: KrbFinished =
         picky_asn1_der::from_bytes(finished_value).expect("KrbFinished decoding should not fail");
-    let checksum_suite = CipherSuite::Aes256CtsHmacSha196.cipher().checksum_type();
+    let checksum_suite = CipherSuite::Aes256CtsHmacSha196.checksum_type();
     let expected_checksum = checksum_suite
-        .hasher()
-        .checksum(&subkey, KEY_USAGE_FINISHED, expected_transcript)
-        .expect("checksum computation should not fail");
+        .hasher(&subkey, KEY_USAGE_FINISHED)
+        .unwrap()
+        .checksum(expected_transcript);
 
     assert_eq!(
         finished.gss_mic.0.checksum.0.0, expected_checksum,

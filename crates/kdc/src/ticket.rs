@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use picky_asn1::bit_string::BitString;
@@ -101,11 +102,9 @@ pub(super) fn make_ticket(params: MakeTicketParams<'_>) -> Result<Ticket, KdcErr
     // > ...the server will encrypt the ciphertext part of the ticket using the encryption key extracted from the server
     // > principal's record in the Kerberos database using the encryption type associated with the server principal's key.
     // > (This choice is NOT affected by the etype field in the request.)
-    let ticket_enc_data = ticket_encryption_etype.cipher().encrypt(
-        ticket_encryption_key,
-        TICKET_REP,
-        &picky_asn1_der::to_vec(&ticket_enc_part)?,
-    )?;
+    let ticket_enc_data = ticket_encryption_etype
+        .encryptor(ticket_encryption_key, TICKET_REP)?
+        .encrypt(&picky_asn1_der::to_vec(&ticket_enc_part)?)?;
 
     Ok(Ticket::from(TicketInner {
         tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -137,7 +136,7 @@ pub(super) fn make_rep_enc_part<const TAG: u8>(
     params: RepEncPartParams,
     encryption_etype: &CipherSuite,
     encryption_key: &[u8],
-    key_usage: i32,
+    key_usage: NonZeroU32,
 ) -> Result<Vec<u8>, KdcError> {
     let RepEncPartParams {
         etype,
@@ -192,8 +191,8 @@ pub(super) fn make_rep_enc_part<const TAG: u8>(
     });
 
     let enc_data = encryption_etype
-        .cipher()
-        .encrypt(encryption_key, key_usage, &picky_asn1_der::to_vec(&enc_part)?)?;
+        .encryptor(encryption_key, key_usage)?
+        .encrypt(&picky_asn1_der::to_vec(&enc_part)?)?;
 
     Ok(enc_data)
 }

@@ -8,11 +8,14 @@
 //! [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121
 //! [2.2 Message Syntax]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpear/
 
+use std::num::NonZeroU32;
+
 use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, ACCEPTOR_SIGN, INITIATOR_SEAL, INITIATOR_SIGN};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::{AES_BLOCK_SIZE, AES_MAC_SIZE, AesSize, checksum_sha_aes};
+use picky_krb::crypto::aes::{AES_BLOCK_SIZE, AES_MAC_SIZE};
 use zeroize::Zeroizing;
 
+use crate::utils::constant_time_eq;
 use crate::{Error, ErrorKind};
 
 const WRAP_TOKEN_ID: [u8; 2] = [0x05, 0x04];
@@ -56,14 +59,14 @@ pub(crate) enum Sender {
 }
 
 impl Sender {
-    fn seal_usage(self) -> i32 {
+    fn seal_usage(self) -> NonZeroU32 {
         match self {
             Sender::Initiator => INITIATOR_SEAL,
             Sender::Acceptor => ACCEPTOR_SEAL,
         }
     }
 
-    fn sign_usage(self) -> i32 {
+    fn sign_usage(self) -> NonZeroU32 {
         match self {
             Sender::Initiator => INITIATOR_SIGN,
             Sender::Acceptor => ACCEPTOR_SIGN,
@@ -78,18 +81,6 @@ impl Sender {
             Sender::Initiator => FLAG_ACCEPTOR_SUBKEY,
             Sender::Acceptor => FLAG_SENT_BY_ACCEPTOR | FLAG_ACCEPTOR_SUBKEY,
         }
-    }
-}
-
-/// Returns the AES size for the cipher suites accepted by the Remote Credential Guard context.
-pub(crate) fn aes_size(cipher_suite: &CipherSuite) -> crate::Result<AesSize> {
-    match cipher_suite {
-        CipherSuite::Aes256CtsHmacSha196 => Ok(AesSize::Aes256),
-        CipherSuite::Aes128CtsHmacSha196 => Ok(AesSize::Aes128),
-        _ => Err(Error::new(
-            ErrorKind::AlgorithmMismatch,
-            "remote credential guard requires an AES Kerberos encryption type",
-        )),
     }
 }
 
@@ -115,17 +106,6 @@ fn check_sequence_number(seq_number: u64) -> crate::Result<()> {
     Ok(())
 }
 
-/// Compares two byte strings without data-dependent early exits.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-
-    std::hint::black_box(diff) == 0
-}
-
 /// Produces a sealed wrap token (RFC 4121 [4.2.4 Encryption and Checksum Operations]).
 ///
 /// The token uses EC=0 and RRC=28, like the Windows RDPEAR tokens.
@@ -138,7 +118,6 @@ pub(crate) fn seal(
     seq_number: u64,
     plaintext: &[u8],
 ) -> crate::Result<Vec<u8>> {
-    aes_size(cipher_suite)?;
     check_sequence_number(seq_number)?;
 
     let flags = sender.flags() | FLAG_SEALED;
@@ -149,7 +128,7 @@ pub(crate) fn seal(
     payload.extend_from_slice(plaintext);
     payload.extend_from_slice(&inner_header);
 
-    let mut encrypted = cipher_suite.cipher().encrypt(key, sender.seal_usage(), &payload)?;
+    let mut encrypted = cipher_suite.encryptor(key, sender.seal_usage())?.encrypt(&payload)?;
     let rotation = usize::from(SEAL_RRC) % encrypted.len();
     encrypted.rotate_right(rotation);
 
@@ -176,7 +155,6 @@ pub(crate) fn unseal(
     expected_seq_number: u64,
     token: &[u8],
 ) -> crate::Result<Zeroizing<Vec<u8>>> {
-    aes_size(cipher_suite)?;
     check_sequence_number(expected_seq_number)?;
 
     if token.len() > MAX_TOKEN_LEN {
@@ -214,18 +192,17 @@ pub(crate) fn unseal(
         ));
     }
 
-    let mut body = body.to_vec();
+    // The body is decrypted in place, so it holds the plaintext afterwards.
+    let mut body = Zeroizing::new(body.to_vec());
     let rotation = rrc % body.len();
     body.rotate_left(rotation);
 
-    let cipher = cipher_suite.cipher();
-    let decrypted = cipher.decrypt_no_checksum(key, sender.seal_usage(), &body)?;
-    let plaintext = Zeroizing::new(decrypted.plaintext);
-    let mut checksum_input = Zeroizing::new(decrypted.confounder);
-    checksum_input.extend_from_slice(&plaintext);
-    let expected_checksum = cipher.encryption_checksum(key, sender.seal_usage(), &checksum_input)?;
+    let mut decryptor = cipher_suite.decryptor(key, sender.seal_usage())?;
+    let decrypted = decryptor.decrypt_no_checksum(&mut body)?;
+    let plaintext = decrypted.plaintext;
+    decryptor.checksum_update(plaintext);
 
-    if !constant_time_eq(&expected_checksum, &decrypted.checksum) {
+    if !constant_time_eq(&decryptor.checksum_finalize(), &decrypted.checksum) {
         return Err(Error::new(
             ErrorKind::MessageAltered,
             "wrap token integrity check failed",
@@ -266,7 +243,6 @@ pub(crate) fn mic(
     seq_number: u64,
     message: &[u8],
 ) -> crate::Result<Vec<u8>> {
-    let aes_size = aes_size(cipher_suite)?;
     check_sequence_number(seq_number)?;
 
     let header = mic_header(sender.flags(), seq_number);
@@ -274,7 +250,7 @@ pub(crate) fn mic(
     payload.extend_from_slice(&header);
 
     let mut token = header.to_vec();
-    token.extend_from_slice(&checksum_sha_aes(key, sender.sign_usage(), &payload, &aes_size)?);
+    token.extend_from_slice(&cipher_suite.hasher(key, sender.sign_usage())?.checksum(&payload));
 
     Ok(token)
 }
@@ -298,7 +274,6 @@ pub(crate) fn verify_mic(
     message: &[u8],
     token: &[u8],
 ) -> crate::Result<()> {
-    let aes_size = aes_size(cipher_suite)?;
     check_sequence_number(expected_seq_number)?;
 
     if token.len() != MIC_TOKEN_LEN {
@@ -332,7 +307,7 @@ pub(crate) fn verify_mic(
 
     let mut payload = message.to_vec();
     payload.extend_from_slice(token_header);
-    let expected_checksum = checksum_sha_aes(key, sender.sign_usage(), &payload, &aes_size)?;
+    let expected_checksum = cipher_suite.hasher(key, sender.sign_usage())?.checksum(&payload);
 
     if !constant_time_eq(&expected_checksum, checksum) {
         return Err(Error::new(
@@ -498,10 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_aes_and_exhausted_sequence_numbers() {
-        let err = seal(&CipherSuite::Des3CbcSha1Kd, &[0; 24], Sender::Initiator, 0, b"x").unwrap_err();
-        assert_eq!(err.error_type, ErrorKind::AlgorithmMismatch);
-
+    fn rejects_exhausted_sequence_numbers() {
         let err = seal(
             &CipherSuite::Aes256CtsHmacSha196,
             &AES256_KEY,
@@ -538,12 +510,5 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_type, ErrorKind::MessageAltered);
-    }
-
-    #[test]
-    fn constant_time_eq_compares_lengths_and_content() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 }
