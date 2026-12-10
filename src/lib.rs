@@ -5,11 +5,17 @@
 //! The purpose of sspi-rs is to clean the original interface from cluttering and provide users with Rust-friendly SSPs for execution under Linux or any other platform that is
 //! able to compile Rust.
 //!
+//! The default `all-ssps` feature includes every platform-independent SSP. Individual
+//! implementations can be selected with the `ntlm`, `kerberos`, `pku2u`, `negotiate`, and
+//! `credssp` features. A FIPS-only build exposes the crypto-provider helper and crypto-neutral
+//! CredSSP wire types, but no authentication protocol implementation.
+//!
 //! # Getting started
 //!
 //! Here is a quick example how to start working with the crate. This is the first stage of the client-server authentication performed on the client side.
 //!
 //! ```rust
+//! # #[cfg(feature = "ntlm")] {
 //! use sspi::Sspi;
 //! use sspi::Username;
 //! use sspi::Ntlm;
@@ -49,42 +55,83 @@
 //!     .expect("InitializeSecurityContext resulted in error");
 //!
 //! println!("Initialized security context with result status: {:?}", result.status);
+//! # }
 //! ```
+
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 #[macro_use]
 extern crate tracing;
 
 pub mod builders;
 pub mod channel_bindings;
+#[cfg(feature = "credssp-types")]
 pub mod credssp;
 pub mod generator;
+#[cfg(feature = "kerberos")]
 pub mod kerberos;
+#[cfg(feature = "negotiate")]
 pub mod negotiate;
 pub mod network_client;
+#[cfg(feature = "ntlm")]
 pub mod ntlm;
+#[cfg(feature = "kerberos")]
 mod pk_init;
+#[cfg(feature = "kerberos")]
 pub mod pku2u;
+#[cfg(feature = "kerberos")]
 pub mod rcg;
 pub mod utf16string;
 
 /// Compatibility re-export; prefer [`rcg`].
+#[cfg(feature = "kerberos")]
 #[doc(no_inline)]
 pub use crate::rcg as remote_guard;
 
 mod auth_identity;
 mod ber;
+#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 mod crypto;
+#[cfg(feature = "kerberos")]
 mod dns;
+#[cfg(feature = "kerberos")]
 mod kdc;
+#[cfg(feature = "kerberos")]
 mod krb;
 #[cfg(any(test, feature = "__test-data"))]
 #[doc(hidden)]
 pub mod log_capture;
+mod nstatus_code;
+#[cfg(feature = "__rustls-used")]
 mod rustls;
 mod security_buffer;
+#[cfg(feature = "scard")]
 mod smartcard;
+#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 mod utils;
 
+#[cfg(all(feature = "fips", feature = "all-ssps"))]
+compile_error!("the fips and all-ssps features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "ntlm"))]
+compile_error!("the fips and ntlm features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "kerberos"))]
+compile_error!("the fips and kerberos features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "pku2u"))]
+compile_error!("the fips and pku2u features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "negotiate"))]
+compile_error!("the fips and negotiate features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "credssp"))]
+compile_error!("the fips and credssp features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "network_client"))]
+compile_error!("the fips and network_client features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "dns_resolver"))]
+compile_error!("the fips and dns_resolver features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "aws-lc-rs"))]
+compile_error!("the fips and aws-lc-rs features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "scard"))]
+compile_error!("the fips and scard features are mutually exclusive");
+#[cfg(all(feature = "fips", feature = "tsssp"))]
+compile_error!("the fips and tsssp features are mutually exclusive");
 #[cfg(all(feature = "tsssp", not(target_os = "windows")))]
 compile_error!("tsssp feature should be used only on Windows");
 
@@ -96,11 +143,14 @@ use credssp::sspi_cred_ssp;
 pub use generator::NetworkRequest;
 use generator::{GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext};
 pub use network_client::NetworkProtocol;
+pub use nstatus_code::NStatusCode;
 use num_derive::{FromPrimitive, ToPrimitive};
 use picky_asn1::restricted_string::CharSetError;
 use picky_asn1_der::Asn1DerError;
 use picky_asn1_x509::Certificate;
+#[cfg(feature = "kerberos")]
 use picky_krb::gss_api::GssApiMessageError;
+#[cfg(feature = "kerberos")]
 use picky_krb::messages::KrbError;
 #[cfg(feature = "__rustls-used")]
 pub use rustls::install_default_crypto_provider_if_necessary;
@@ -109,14 +159,18 @@ pub use security_buffer::SecurityBufferRef;
 pub use utf16string::{
     NonEmpty, U16CStr, U16CString, U16CStringExt, Utf16Str, Utf16String, Utf16StringExt, ZeroizedUtf16String,
 };
+#[cfg(feature = "kerberos")]
 use utils::map_keb_error_code_to_sspi_error;
+#[cfg(feature = "kerberos")]
 pub use utils::modpow;
 #[cfg(feature = "scard")]
 pub use winscard::SecretPrivateKey;
 
+#[cfg(feature = "kerberos")]
+pub use self::auth_identity::KeytabIdentity;
 pub use self::auth_identity::{
-    AuthIdentity, AuthIdentityBuffers, Credentials, CredentialsBuffers, DownLevelLogonNameParts, KeytabIdentity,
-    UserNameFormat, UserPrincipalNameParts, Username, UsernameParts,
+    AuthIdentity, AuthIdentityBuffers, Credentials, CredentialsBuffers, DownLevelLogonNameParts, UserNameFormat,
+    UserPrincipalNameParts, Username, UsernameParts,
 };
 #[cfg(feature = "scard")]
 pub use self::auth_identity::{CertificateRaw, SmartCardIdentity, SmartCardIdentityBuffers, SmartCardType};
@@ -126,14 +180,21 @@ pub use self::builders::{
 use self::builders::{
     ChangePassword, FilledAcceptSecurityContext, FilledAcquireCredentialsHandle, FilledInitializeSecurityContext,
 };
+#[cfg(feature = "kerberos")]
 pub use self::kdc::{detect_kdc_host, detect_kdc_url, detect_kdc_urls};
+#[cfg(feature = "kerberos")]
 pub use self::kerberos::config::{KdcResolution, KerberosConfig, KerberosServerConfig};
+#[cfg(feature = "kerberos")]
 pub use self::kerberos::{KERBEROS_VERSION, Kerberos, KerberosState};
-#[cfg(feature = "__test-data")]
+#[cfg(all(feature = "__test-data", feature = "negotiate"))]
 pub use self::negotiate::client::FALLBACK_ERROR_KINDS;
+#[cfg(feature = "negotiate")]
 pub use self::negotiate::{Negotiate, NegotiateConfig, NegotiatedProtocol};
+#[cfg(feature = "ntlm")]
 pub use self::ntlm::Ntlm;
+#[cfg(feature = "ntlm")]
 pub use self::ntlm::hash::{NTLM_HASH_PREFIX, NtlmHash, NtlmHashError};
+#[cfg(feature = "kerberos")]
 pub use self::pku2u::{Pku2u, Pku2uConfig, Pku2uCredential, Pku2uPrivateKey, Pku2uState};
 use crate::builders::{
     EmptyAcceptSecurityContext, EmptyAcquireCredentialsHandle, EmptyInitializeSecurityContext,
@@ -144,6 +205,7 @@ use crate::builders::{
 pub type Result<T> = result::Result<T, Error>;
 pub type Luid = u64;
 
+#[cfg(feature = "ntlm")]
 const PACKAGE_ID_NONE: u16 = 0xFFFF;
 
 /// Retrieves information about a specified security package. This information includes credentials and contexts.
@@ -156,11 +218,13 @@ const PACKAGE_ID_NONE: u16 = 0xFFFF;
 /// # Example
 ///
 /// ```
+/// # #[cfg(feature = "ntlm")] {
 /// let package_info = sspi::query_security_package_info(sspi::SecurityPackageType::Ntlm)
 ///     .unwrap();
 /// println!("Package info:");
 /// println!("Name: {:?}", package_info.name);
 /// println!("Comment: {}", package_info.comment);
+/// # }
 /// ```
 ///
 /// # MSDN
@@ -168,12 +232,41 @@ const PACKAGE_ID_NONE: u16 = 0xFFFF;
 /// * [QuerySecurityPackageInfoW function](https://docs.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-querysecuritypackageinfow)
 pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<PackageInfo> {
     match package_type {
+        #[cfg(feature = "ntlm")]
         SecurityPackageType::Ntlm => Ok(ntlm::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "ntlm"))]
+        SecurityPackageType::Ntlm => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "NTLM package is not enabled",
+        )),
+        #[cfg(feature = "kerberos")]
         SecurityPackageType::Kerberos => Ok(kerberos::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "kerberos"))]
+        SecurityPackageType::Kerberos => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "Kerberos package is not enabled",
+        )),
+        #[cfg(feature = "negotiate")]
         SecurityPackageType::Negotiate => Ok(negotiate::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "negotiate"))]
+        SecurityPackageType::Negotiate => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "Negotiate package is not enabled",
+        )),
+        #[cfg(feature = "kerberos")]
         SecurityPackageType::Pku2u => Ok(pku2u::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "kerberos"))]
+        SecurityPackageType::Pku2u => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "PKU2U package is not enabled",
+        )),
         #[cfg(feature = "tsssp")]
         SecurityPackageType::CredSsp => Ok(sspi_cred_ssp::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "tsssp"))]
+        SecurityPackageType::CredSsp => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "CredSSP package is not enabled",
+        )),
         SecurityPackageType::Other(s) => Err(Error::new(
             ErrorKind::Unknown,
             format!("queried info about unknown package: {s:?}"),
@@ -204,9 +297,13 @@ pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<
 /// * [EnumerateSecurityPackagesW function](https://docs.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-enumeratesecuritypackagesw)
 pub fn enumerate_security_packages() -> Result<Vec<PackageInfo>> {
     Ok(vec![
+        #[cfg(feature = "negotiate")]
         negotiate::PACKAGE_INFO.clone(),
+        #[cfg(feature = "kerberos")]
         kerberos::PACKAGE_INFO.clone(),
+        #[cfg(feature = "kerberos")]
         pku2u::PACKAGE_INFO.clone(),
+        #[cfg(feature = "ntlm")]
         ntlm::PACKAGE_INFO.clone(),
         #[cfg(feature = "tsssp")]
         sspi_cred_ssp::PACKAGE_INFO.clone(),
@@ -242,6 +339,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     ///
@@ -259,6 +357,7 @@ where
     ///     .with_auth_data(&identity)
     ///     .execute(&mut ntlm)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -290,6 +389,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -326,6 +426,7 @@ where
     ///         .unwrap()
     ///         .resolve_to_result()
     ///         .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -356,6 +457,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -413,6 +515,7 @@ where
     ///     .with_output(&mut output_buffer)
     ///     .execute(&mut ntlm)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -437,6 +540,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -508,6 +612,7 @@ where
     /// let result = ntlm
     ///     .complete_auth_token(&mut output_buffer)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -528,6 +633,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -613,6 +719,7 @@ where
     ///     .encrypt_message(sspi::EncryptionFlags::empty(), &mut msg_buffer).unwrap();
     ///
     /// println!("Encrypted: {:?}", msg_buffer[1].data());
+    /// # }
     /// ```
     ///
     /// # Returns
@@ -645,6 +752,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -730,6 +838,7 @@ where
     ///     .make_signature(0, &mut msg_buffer, 0).unwrap();
     ///
     /// println!("Data signature: {:?}", msg_buffer[0].data());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -751,6 +860,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -845,6 +955,7 @@ where
     ///     .unwrap();
     ///
     /// println!("Signature calculated and verified.");
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -868,6 +979,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -962,6 +1074,7 @@ where
     ///     .unwrap();
     ///
     /// println!("Decrypted message: {:?}", msg_buffer[1].data());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -979,6 +1092,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let sizes = ntlm.query_context_sizes().unwrap();
@@ -986,6 +1100,7 @@ where
     /// println!("Max signature: {}", sizes.max_signature);
     /// println!("Block: {}", sizes.block);
     /// println!("Security trailer: {}", sizes.security_trailer);
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1003,6 +1118,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     ///
@@ -1021,6 +1137,7 @@ where
     /// let names = ntlm.query_context_names().unwrap();
     /// println!("Username: {:?}", names.username.account_name());
     /// println!("Parts: {:?}", names.username.parts());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1050,10 +1167,12 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let info = ntlm.query_context_package_info().unwrap();
     /// println!("Package name: {:?}", info.name);
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1070,9 +1189,11 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let cert_info = ntlm.query_context_package_info().unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1798,7 +1919,6 @@ pub enum SecurityPackageType {
     Kerberos,
     Negotiate,
     Pku2u,
-    #[cfg(feature = "tsssp")]
     CredSsp,
     Other(String),
 }
@@ -1806,12 +1926,11 @@ pub enum SecurityPackageType {
 impl AsRef<str> for SecurityPackageType {
     fn as_ref(&self) -> &str {
         match self {
-            SecurityPackageType::Ntlm => ntlm::PKG_NAME,
-            SecurityPackageType::Kerberos => kerberos::PKG_NAME,
-            SecurityPackageType::Negotiate => negotiate::PKG_NAME,
-            SecurityPackageType::Pku2u => pku2u::PKG_NAME,
-            #[cfg(feature = "tsssp")]
-            SecurityPackageType::CredSsp => sspi_cred_ssp::PKG_NAME,
+            SecurityPackageType::Ntlm => "NTLM",
+            SecurityPackageType::Kerberos => "Kerberos",
+            SecurityPackageType::Negotiate => "Negotiate",
+            SecurityPackageType::Pku2u => "pku2u",
+            SecurityPackageType::CredSsp => "CREDSSP",
             SecurityPackageType::Other(name) => name.as_str(),
         }
     }
@@ -1819,15 +1938,7 @@ impl AsRef<str> for SecurityPackageType {
 
 impl fmt::Display for SecurityPackageType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SecurityPackageType::Ntlm => write!(f, "{}", ntlm::PKG_NAME),
-            SecurityPackageType::Kerberos => write!(f, "{}", kerberos::PKG_NAME),
-            SecurityPackageType::Negotiate => write!(f, "{}", negotiate::PKG_NAME),
-            SecurityPackageType::Pku2u => write!(f, "{}", pku2u::PKG_NAME),
-            #[cfg(feature = "tsssp")]
-            SecurityPackageType::CredSsp => write!(f, "{}", sspi_cred_ssp::PKG_NAME),
-            SecurityPackageType::Other(name) => write!(f, "{name}"),
-        }
+        f.write_str(self.as_ref())
     }
 }
 
@@ -1836,12 +1947,11 @@ impl str::FromStr for SecurityPackageType {
 
     fn from_str(s: &str) -> Result<Self> {
         match s {
-            ntlm::PKG_NAME => Ok(SecurityPackageType::Ntlm),
-            kerberos::PKG_NAME => Ok(SecurityPackageType::Kerberos),
-            negotiate::PKG_NAME => Ok(SecurityPackageType::Negotiate),
-            pku2u::PKG_NAME => Ok(SecurityPackageType::Pku2u),
-            #[cfg(feature = "tsssp")]
-            sspi_cred_ssp::PKG_NAME => Ok(SecurityPackageType::CredSsp),
+            "NTLM" => Ok(SecurityPackageType::Ntlm),
+            "Kerberos" => Ok(SecurityPackageType::Kerberos),
+            "Negotiate" => Ok(SecurityPackageType::Negotiate),
+            "pku2u" => Ok(SecurityPackageType::Pku2u),
+            "CREDSSP" => Ok(SecurityPackageType::CredSsp),
             s => Ok(SecurityPackageType::Other(s.to_string())),
         }
     }
@@ -2211,7 +2321,7 @@ impl From<ErrorKind> for u32 {
 pub struct Error {
     pub error_type: ErrorKind,
     pub description: String,
-    pub nstatus: Option<credssp::NStatusCode>,
+    pub nstatus: Option<NStatusCode>,
 }
 
 /// The success status of SSPI-related operation.
@@ -2238,11 +2348,7 @@ impl Error {
         }
     }
 
-    pub fn new_with_nstatus(
-        error_type: ErrorKind,
-        description: impl Into<String>,
-        status_code: credssp::NStatusCode,
-    ) -> Self {
+    pub fn new_with_nstatus(error_type: ErrorKind, description: impl Into<String>, status_code: NStatusCode) -> Self {
         Self {
             error_type,
             description: description.into(),
@@ -2271,6 +2377,7 @@ impl From<auth_identity::UsernameError> for Error {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<rsa::Error> for Error {
     fn from(value: rsa::Error) -> Self {
         Error::new(
@@ -2286,6 +2393,7 @@ impl From<Asn1DerError> for Error {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<KrbError> for Error {
     fn from(krb_error: KrbError) -> Self {
         let (error_kind, mut description) = map_keb_error_code_to_sspi_error(krb_error.0.error_code.0);
@@ -2308,6 +2416,7 @@ impl From<KrbError> for Error {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<picky_krb::crypto::KerberosCryptoError> for Error {
     fn from(err: picky_krb::crypto::KerberosCryptoError) -> Self {
         use picky_krb::crypto::KerberosCryptoError;
@@ -2352,6 +2461,7 @@ impl From<picky_krb::crypto::KerberosCryptoError> for Error {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<picky_krb::crypto::diffie_hellman::DiffieHellmanError> for Error {
     fn from(error: picky_krb::crypto::diffie_hellman::DiffieHellmanError) -> Self {
         use picky_krb::crypto::diffie_hellman::DiffieHellmanError;
@@ -2369,6 +2479,7 @@ impl From<CharSetError> for Error {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<GssApiMessageError> for Error {
     fn from(err: GssApiMessageError) -> Self {
         match err {
@@ -2394,6 +2505,7 @@ impl From<getrandom::Error> for Error {
     }
 }
 
+#[cfg(feature = "ntlm")]
 impl From<rand::rngs::SysError> for Error {
     fn from(err: rand::rngs::SysError) -> Self {
         Self::new(ErrorKind::InternalError, format!("rand error: {:?}", err))
@@ -2436,6 +2548,7 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
     }
 }
 
+#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 impl From<picky::key::KeyError> for Error {
     fn from(err: picky::key::KeyError) -> Self {
         Self::new(ErrorKind::InternalError, format!("RSA key error: {err:?}"))
@@ -2471,5 +2584,40 @@ impl From<widestring::error::Utf16Error> for Error {
 impl From<widestring::error::ContainsNul<u16>> for Error {
     fn from(value: widestring::error::ContainsNul<u16>) -> Self {
         Self::new(ErrorKind::InvalidParameter, format!("UTF-16 error: {value}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(feature = "credssp-types"))]
+    use super::Error;
+    #[cfg(any(not(feature = "credssp-types"), not(feature = "ntlm")))]
+    use super::ErrorKind;
+    #[cfg(not(feature = "ntlm"))]
+    use super::{SecurityPackageType, query_security_package_info};
+
+    #[cfg(not(feature = "credssp-types"))]
+    #[test]
+    fn error_keeps_nstatus_field_without_credssp_types() {
+        let error = Error::new(ErrorKind::InternalError, "test");
+
+        assert!(error.nstatus.is_none());
+    }
+
+    #[cfg(not(feature = "ntlm"))]
+    #[test]
+    fn ntlm_package_name_is_recognized_without_ntlm_feature() {
+        // oracle: SSPI's canonical package name is "NTLM", regardless of the enabled provider.
+        let package_type = "NTLM".parse::<SecurityPackageType>().unwrap();
+
+        assert!(matches!(package_type, SecurityPackageType::Ntlm));
+    }
+
+    #[cfg(not(feature = "ntlm"))]
+    #[test]
+    fn query_for_disabled_ntlm_package_reports_unsupported() {
+        let error = query_security_package_info(SecurityPackageType::Ntlm).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
     }
 }

@@ -138,6 +138,7 @@ where
     }
 }
 
+#[cfg(feature = "negotiate")]
 impl<'b, CredsHandle, AuthData> FilledAcquireCredentialsHandle<'b, CredsHandle, AuthData> {
     /// Transforms the builder into new one with the other `AuthData` and `CredsHandle` types.
     /// Useful when we need to pass the builder into the security package with other `AuthData` and `CredsHandle` types.

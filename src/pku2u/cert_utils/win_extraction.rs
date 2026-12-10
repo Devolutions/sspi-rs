@@ -13,9 +13,8 @@ use windows::Win32::Security::Cryptography::{
     NCRYPT_KEY_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCryptFreeObject, NCryptSignHash,
 };
 
-use crate::credssp::NStatusCode;
 use crate::pku2u::Pku2uPrivateKey;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, NStatusCode, Result};
 
 #[derive(Debug)]
 struct CngPrivateKey {
@@ -269,7 +268,7 @@ pub(crate) fn extract_client_p2p_cert_and_key() -> Result<(Certificate, Pku2uPri
 
     let cert_store = cert_store.map_err(|error| Error {
         error_type: ErrorKind::InternalError,
-        description: "Cannot initialize certificate store".into(),
+        description: format!("failed to initialize certificate store: {error}"),
         nstatus: NStatusCode::try_from(error.code()).ok(),
     })?;
 

@@ -1,8 +1,11 @@
 use std::fmt;
 use std::ops::Not;
 
+#[cfg(feature = "kerberos")]
 use picky_krb::crypto::CipherSuite;
-use secrecy::{ExposeSecret, SecretBox, SecretSlice, SecretString};
+#[cfg(feature = "kerberos")]
+use secrecy::SecretSlice;
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 
 use crate::utf16string::ZeroizedUtf16String;
 use crate::{Error, Utf16String, Utf16StringExt};
@@ -207,6 +210,7 @@ impl Username {
         })
     }
 
+    #[cfg(feature = "kerberos")]
     pub(crate) fn new_qualified_down_level_logon_name(account_name: &str, netbios_domain_name: &str) -> Self {
         Self {
             value: format!("{netbios_domain_name}\\{account_name}"),
@@ -362,6 +366,7 @@ pub struct AuthIdentity {
 /// string-to-key derivation. This is the credential a service uses when it
 /// acts as a Kerberos *client* (e.g. inter-service authentication) without a
 /// human password.
+#[cfg(feature = "kerberos")]
 #[derive(Debug, Clone)]
 pub struct KeytabIdentity {
     /// Client principal, e.g. `"svc@REALM"` or `"svc/host@REALM"`.
@@ -387,9 +392,9 @@ pub struct AuthIdentityBuffers {
     ///
     /// Must be UTF-16 encoded.
     ///
-    /// If the password is an NT hash, it should be prefixed with [`NTLM_HASH_PREFIX`](crate::NTLM_HASH_PREFIX) followed by the hash in hexadecimal format.
+    /// If the password is an NT hash, prefix it with `NTLM_HASH_PREFIX` followed by the hash in hexadecimal format.
     ///
-    /// See [`NtlmHash`](crate::NtlmHash) for more details.
+    /// See `NtlmHash` for more details.
     pub password: SecretBox<ZeroizedUtf16String>,
 }
 
@@ -421,6 +426,7 @@ impl AuthIdentityBuffers {
     }
 
     /// Creates a new [AuthIdentityBuffers] object based on UTF-8 username and domain, and NT hash for the password.
+    #[cfg(feature = "ntlm")]
     pub fn from_utf8_with_hash(user: &str, domain: &str, nt_hash: &crate::NtlmHash) -> Self {
         Self {
             user: user.into(),
@@ -747,6 +753,7 @@ pub enum CredentialsBuffers {
     /// Raw smart card identity buffers for the smart card based authentication
     SmartCard(SmartCardIdentityBuffers),
     /// Pre-derived Kerberos long-term key for keytab-based client authentication
+    #[cfg(feature = "kerberos")]
     Keytab(KeytabIdentity),
 }
 
@@ -754,6 +761,7 @@ impl CredentialsBuffers {
     pub fn into_auth_identity(self) -> Option<AuthIdentityBuffers> {
         match self {
             CredentialsBuffers::AuthIdentity(identity) => Some(identity),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -761,6 +769,7 @@ impl CredentialsBuffers {
     pub fn to_auth_identity(&self) -> Option<AuthIdentityBuffers> {
         match self {
             CredentialsBuffers::AuthIdentity(identity) => Some(identity.clone()),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -768,6 +777,7 @@ impl CredentialsBuffers {
     pub fn as_auth_identity(&self) -> Option<&AuthIdentityBuffers> {
         match self {
             CredentialsBuffers::AuthIdentity(identity) => Some(identity),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -775,6 +785,7 @@ impl CredentialsBuffers {
     pub fn as_mut_auth_identity(&mut self) -> Option<&mut AuthIdentityBuffers> {
         match self {
             CredentialsBuffers::AuthIdentity(identity) => Some(identity),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -786,6 +797,7 @@ impl CredentialsBuffers {
             }
             #[cfg(feature = "scard")]
             CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.expose_secret().as_ref().to_string(),
+            #[cfg(feature = "kerberos")]
             CredentialsBuffers::Keytab(_keytab) => String::new(),
         })
     }
@@ -800,6 +812,7 @@ pub enum Credentials {
     #[cfg(feature = "scard")]
     SmartCard(Box<SmartCardIdentity>),
     /// Pre-derived Kerberos long-term key for keytab-based client authentication
+    #[cfg(feature = "kerberos")]
     Keytab(KeytabIdentity),
 }
 
@@ -807,6 +820,7 @@ impl Credentials {
     pub fn to_auth_identity(&self) -> Option<AuthIdentity> {
         match self {
             Credentials::AuthIdentity(identity) => Some(identity.clone()),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -814,6 +828,7 @@ impl Credentials {
     pub fn auth_identity(self) -> Option<AuthIdentity> {
         match self {
             Credentials::AuthIdentity(identity) => Some(identity),
+            #[cfg(any(feature = "scard", feature = "kerberos"))]
             _ => None,
         }
     }
@@ -832,6 +847,7 @@ impl From<AuthIdentity> for Credentials {
     }
 }
 
+#[cfg(feature = "kerberos")]
 impl From<KeytabIdentity> for Credentials {
     fn from(value: KeytabIdentity) -> Self {
         Self::Keytab(value)
@@ -846,6 +862,7 @@ impl TryFrom<Credentials> for CredentialsBuffers {
             Credentials::AuthIdentity(identity) => Self::AuthIdentity(identity.into()),
             #[cfg(feature = "scard")]
             Credentials::SmartCard(identity) => Self::SmartCard((*identity).try_into()?),
+            #[cfg(feature = "kerberos")]
             Credentials::Keytab(identity) => Self::Keytab(identity),
         })
     }
