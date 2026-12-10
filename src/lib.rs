@@ -101,6 +101,7 @@ mod krb;
 #[cfg(any(test, feature = "__test-data"))]
 #[doc(hidden)]
 pub mod log_capture;
+mod nstatus_code;
 #[cfg(feature = "__rustls-used")]
 mod rustls;
 mod security_buffer;
@@ -142,6 +143,7 @@ use credssp::sspi_cred_ssp;
 pub use generator::NetworkRequest;
 use generator::{GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext};
 pub use network_client::NetworkProtocol;
+pub use nstatus_code::NStatusCode;
 use num_derive::{FromPrimitive, ToPrimitive};
 use picky_asn1::restricted_string::CharSetError;
 use picky_asn1_der::Asn1DerError;
@@ -232,14 +234,39 @@ pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<
     match package_type {
         #[cfg(feature = "ntlm")]
         SecurityPackageType::Ntlm => Ok(ntlm::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "ntlm"))]
+        SecurityPackageType::Ntlm => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "NTLM package is not enabled",
+        )),
         #[cfg(feature = "kerberos")]
         SecurityPackageType::Kerberos => Ok(kerberos::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "kerberos"))]
+        SecurityPackageType::Kerberos => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "Kerberos package is not enabled",
+        )),
         #[cfg(feature = "negotiate")]
         SecurityPackageType::Negotiate => Ok(negotiate::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "negotiate"))]
+        SecurityPackageType::Negotiate => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "Negotiate package is not enabled",
+        )),
         #[cfg(feature = "kerberos")]
         SecurityPackageType::Pku2u => Ok(pku2u::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "kerberos"))]
+        SecurityPackageType::Pku2u => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "PKU2U package is not enabled",
+        )),
         #[cfg(feature = "tsssp")]
         SecurityPackageType::CredSsp => Ok(sspi_cred_ssp::PACKAGE_INFO.clone()),
+        #[cfg(not(feature = "tsssp"))]
+        SecurityPackageType::CredSsp => Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "CredSSP package is not enabled",
+        )),
         SecurityPackageType::Other(s) => Err(Error::new(
             ErrorKind::Unknown,
             format!("queried info about unknown package: {s:?}"),
@@ -1888,15 +1915,10 @@ pub enum CredentialUse {
 /// Represents the security principal in use.
 #[derive(Debug, Clone)]
 pub enum SecurityPackageType {
-    #[cfg(feature = "ntlm")]
     Ntlm,
-    #[cfg(feature = "kerberos")]
     Kerberos,
-    #[cfg(feature = "negotiate")]
     Negotiate,
-    #[cfg(feature = "kerberos")]
     Pku2u,
-    #[cfg(feature = "tsssp")]
     CredSsp,
     Other(String),
 }
@@ -1904,16 +1926,11 @@ pub enum SecurityPackageType {
 impl AsRef<str> for SecurityPackageType {
     fn as_ref(&self) -> &str {
         match self {
-            #[cfg(feature = "ntlm")]
-            SecurityPackageType::Ntlm => ntlm::PKG_NAME,
-            #[cfg(feature = "kerberos")]
-            SecurityPackageType::Kerberos => kerberos::PKG_NAME,
-            #[cfg(feature = "negotiate")]
-            SecurityPackageType::Negotiate => negotiate::PKG_NAME,
-            #[cfg(feature = "kerberos")]
-            SecurityPackageType::Pku2u => pku2u::PKG_NAME,
-            #[cfg(feature = "tsssp")]
-            SecurityPackageType::CredSsp => sspi_cred_ssp::PKG_NAME,
+            SecurityPackageType::Ntlm => "NTLM",
+            SecurityPackageType::Kerberos => "Kerberos",
+            SecurityPackageType::Negotiate => "Negotiate",
+            SecurityPackageType::Pku2u => "pku2u",
+            SecurityPackageType::CredSsp => "CREDSSP",
             SecurityPackageType::Other(name) => name.as_str(),
         }
     }
@@ -1921,19 +1938,7 @@ impl AsRef<str> for SecurityPackageType {
 
 impl fmt::Display for SecurityPackageType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            #[cfg(feature = "ntlm")]
-            SecurityPackageType::Ntlm => write!(f, "{}", ntlm::PKG_NAME),
-            #[cfg(feature = "kerberos")]
-            SecurityPackageType::Kerberos => write!(f, "{}", kerberos::PKG_NAME),
-            #[cfg(feature = "negotiate")]
-            SecurityPackageType::Negotiate => write!(f, "{}", negotiate::PKG_NAME),
-            #[cfg(feature = "kerberos")]
-            SecurityPackageType::Pku2u => write!(f, "{}", pku2u::PKG_NAME),
-            #[cfg(feature = "tsssp")]
-            SecurityPackageType::CredSsp => write!(f, "{}", sspi_cred_ssp::PKG_NAME),
-            SecurityPackageType::Other(name) => write!(f, "{name}"),
-        }
+        f.write_str(self.as_ref())
     }
 }
 
@@ -1942,16 +1947,11 @@ impl str::FromStr for SecurityPackageType {
 
     fn from_str(s: &str) -> Result<Self> {
         match s {
-            #[cfg(feature = "ntlm")]
-            ntlm::PKG_NAME => Ok(SecurityPackageType::Ntlm),
-            #[cfg(feature = "kerberos")]
-            kerberos::PKG_NAME => Ok(SecurityPackageType::Kerberos),
-            #[cfg(feature = "negotiate")]
-            negotiate::PKG_NAME => Ok(SecurityPackageType::Negotiate),
-            #[cfg(feature = "kerberos")]
-            pku2u::PKG_NAME => Ok(SecurityPackageType::Pku2u),
-            #[cfg(feature = "tsssp")]
-            sspi_cred_ssp::PKG_NAME => Ok(SecurityPackageType::CredSsp),
+            "NTLM" => Ok(SecurityPackageType::Ntlm),
+            "Kerberos" => Ok(SecurityPackageType::Kerberos),
+            "Negotiate" => Ok(SecurityPackageType::Negotiate),
+            "pku2u" => Ok(SecurityPackageType::Pku2u),
+            "CREDSSP" => Ok(SecurityPackageType::CredSsp),
             s => Ok(SecurityPackageType::Other(s.to_string())),
         }
     }
@@ -2321,8 +2321,7 @@ impl From<ErrorKind> for u32 {
 pub struct Error {
     pub error_type: ErrorKind,
     pub description: String,
-    #[cfg(feature = "credssp-types")]
-    pub nstatus: Option<credssp::NStatusCode>,
+    pub nstatus: Option<NStatusCode>,
 }
 
 /// The success status of SSPI-related operation.
@@ -2345,17 +2344,11 @@ impl Error {
         Self {
             error_type,
             description: description.to_string(),
-            #[cfg(feature = "credssp-types")]
             nstatus: None,
         }
     }
 
-    #[cfg(feature = "credssp-types")]
-    pub fn new_with_nstatus(
-        error_type: ErrorKind,
-        description: impl Into<String>,
-        status_code: credssp::NStatusCode,
-    ) -> Self {
+    pub fn new_with_nstatus(error_type: ErrorKind, description: impl Into<String>, status_code: NStatusCode) -> Self {
         Self {
             error_type,
             description: description.into(),
@@ -2370,11 +2363,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}: {}", self.error_type, self.description)?;
 
-        #[cfg(feature = "credssp-types")]
-        {
-            if let Some(nstatus) = self.nstatus {
-                write!(f, "; status is {nstatus}")?;
-            }
+        if let Some(nstatus) = self.nstatus {
+            write!(f, "; status is {nstatus}")?;
         }
 
         Ok(())
@@ -2594,5 +2584,40 @@ impl From<widestring::error::Utf16Error> for Error {
 impl From<widestring::error::ContainsNul<u16>> for Error {
     fn from(value: widestring::error::ContainsNul<u16>) -> Self {
         Self::new(ErrorKind::InvalidParameter, format!("UTF-16 error: {value}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(feature = "credssp-types"))]
+    use super::Error;
+    #[cfg(any(not(feature = "credssp-types"), not(feature = "ntlm")))]
+    use super::ErrorKind;
+    #[cfg(not(feature = "ntlm"))]
+    use super::{SecurityPackageType, query_security_package_info};
+
+    #[cfg(not(feature = "credssp-types"))]
+    #[test]
+    fn error_keeps_nstatus_field_without_credssp_types() {
+        let error = Error::new(ErrorKind::InternalError, "test");
+
+        assert!(error.nstatus.is_none());
+    }
+
+    #[cfg(not(feature = "ntlm"))]
+    #[test]
+    fn ntlm_package_name_is_recognized_without_ntlm_feature() {
+        // oracle: SSPI's canonical package name is "NTLM", regardless of the enabled provider.
+        let package_type = "NTLM".parse::<SecurityPackageType>().unwrap();
+
+        assert!(matches!(package_type, SecurityPackageType::Ntlm));
+    }
+
+    #[cfg(not(feature = "ntlm"))]
+    #[test]
+    fn query_for_disabled_ntlm_package_reports_unsupported() {
+        let error = query_security_package_info(SecurityPackageType::Ntlm).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
     }
 }

@@ -392,9 +392,9 @@ pub struct AuthIdentityBuffers {
     ///
     /// Must be UTF-16 encoded.
     ///
-    /// If the password is an NT hash, it should be prefixed with [`NTLM_HASH_PREFIX`](crate::NTLM_HASH_PREFIX) followed by the hash in hexadecimal format.
+    /// If the password is an NT hash, prefix it with `NTLM_HASH_PREFIX` followed by the hash in hexadecimal format.
     ///
-    /// See [`NtlmHash`](crate::NtlmHash) for more details.
+    /// See `NtlmHash` for more details.
     pub password: SecretBox<ZeroizedUtf16String>,
 }
 

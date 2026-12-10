@@ -117,6 +117,9 @@ kerberos = [
   "dep:rsa",
   "dep:sha1",
   "dep:sha2",
+  "dep:async-dnssd",
+  "dep:futures",
+  "dep:tokio",
 ]
 pku2u = ["kerberos"]
 negotiate = ["kerberos", "pku2u"]
@@ -129,7 +132,7 @@ fips = ["credssp-types", "__rustls-used", "rustls/fips", "rustls/aws-lc-rs"]
 # Enable reqwest for HTTP requests.
 network_client = ["negotiate", "dep:reqwest", "dep:portpicker", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "__rustls-used"]
 # KDC discovery by querying DNS records.
-dns_resolver = ["kerberos", "dep:hickory-resolver", "dep:hickory-proto","dep:tokio"]
+dns_resolver = ["kerberos", "dep:hickory-resolver", "dep:hickory-proto"]
 # TSSSP should be used only on Windows as a native CredSSP replacement.
 tsssp = ["credssp", "dep:rustls", "__rustls-used"]
 # Turns on Kerberos smart card logon.
@@ -160,7 +163,7 @@ picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
 picky-krb = { version = "0.13.3", optional = true }
 
 uuid = { version = "1.23", default-features = true, features = ["v4"] }
-# `rt-multi-thread` feature is required for `tokio::task::block_in_place` function.
+# `rt-multi-thread` is required for `tokio::task::block_in_place`.
 tokio = { version = "1.52", optional = true, features = ["time", "rt", "rt-multi-thread"] }
 winscard = { workspace = true, optional = true }
 secrecy = "0.10"
@@ -209,9 +212,8 @@ time = { version = "0.3", features = ["std"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-async-dnssd = "0.5"
-futures = "0.3"
-tokio = { version = "1.52", features = ["time", "rt", "rt-multi-thread"] }
+async-dnssd = { version = "0.5", optional = true }
+futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 base64 = "0.23"

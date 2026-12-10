@@ -170,11 +170,16 @@ jobs:
       - name: Reject legacy crypto in FIPS dependency tree
         shell: pwsh
         run: |
-          $tree = cargo tree -p sspi --no-default-features --features fips --edges normal --prefix none
+          $trees = @(
+            (cargo tree -p sspi --no-default-features --features fips --edges normal --prefix none) -join "`n"
+            (cargo tree -p sspi --target aarch64-apple-darwin --no-default-features --features fips --edges normal --prefix none) -join "`n"
+          )
           $banned = @(
             'crypto-bigint',
             'crypto-mac',
+            'async-dnssd',
             'chacha20',
+            'futures',
             'hmac',
             'md-5',
             'md4',
@@ -184,11 +189,14 @@ jobs:
             'rand',
             'rsa',
             'sha1',
-            'sha2'
+            'sha2',
+            'tokio'
           )
           foreach ($crate in $banned) {
-            if ($tree -match "(?m)^$([regex]::Escape($crate)) v") {
-              throw "FIPS dependency tree contains banned crate: $crate"
+            foreach ($tree in $trees) {
+              if ($tree -match "(?m)^$([regex]::Escape($crate)) v") {
+                throw "FIPS dependency tree contains banned crate: $crate"
+              }
             }
           }
           $rustlsFeatures = (cargo tree -p sspi --no-default-features --features fips --edges features -i rustls) -join "`n"
