@@ -1235,9 +1235,7 @@ impl Pku2u {
 
                 self.gss_api_messages.extend_from_slice(&acceptor_exchange.exchange);
 
-                let (as_rep, _): (picky_krb::data_types::KrbResult<AsRep>, _) =
-                    extract_krb_result(&acceptor_exchange.exchange)?;
-                let as_rep = as_rep.map_err(Error::from)?;
+                let as_rep: AsRep = extract_krb_result(&acceptor_exchange.exchange)??;
 
                 let dh_rep_info = match extract_pa_pk_as_rep(&as_rep)? {
                     PaPkAsRep::DhInfo(dh) => dh.0,
@@ -1426,7 +1424,7 @@ impl Pku2u {
                 check_sequence_number!(acceptor_verify.header.sequence_num, self.next_seq_number());
                 check_auth_scheme!(acceptor_verify.auth_scheme, self.auth_scheme);
 
-                let (ap_rep, _): (ApRep, _) = extract_krb_rep(&acceptor_exchange.exchange)?;
+                let ap_rep: ApRep = extract_krb_rep(&acceptor_exchange.exchange)?;
 
                 let ap_rep_enc_part = decrypt_ap_rep(
                     &ap_rep,

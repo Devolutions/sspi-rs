@@ -24,8 +24,8 @@ num-traits = { version = "0.2", default-features = true }
 uuid = { version = "1.23", default-features = false, features = ["std"] }
 picky-asn1 = "0.10"
 picky-asn1-der = "0.5"
-picky-krb = "0.13"
-picky-asn1-x509 = { version = "0.15", features = ["pkcs7"] }
+picky-krb = "0.13.3"
+picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
 sha1 = { version = "0.11", default-features = false }
 sha2 = "0.11"
 rand = "0.10"
@@ -56,11 +56,6 @@ thiserror = "2.0"
 regex = "1.12"
 
 getrandom = "0.4"
-
-# Pin transitive dependencies
-# TODO: Remove when stable versions will be released
-pkcs1 = "=0.8.0-rc.4"
-rsa = { version = "=0.10.0-rc.18", default-features = false }
 
 [dev-dependencies]
 paste = "1.0"
