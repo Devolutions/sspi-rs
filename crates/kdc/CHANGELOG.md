@@ -8,56 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [[0.2.0](https://github.com/Devolutions/sspi-rs/compare/kdc-v0.1.2...kdc-v0.2.0)] - 2026-12-10
 
-### <!-- 1 -->Features
+### <!-- 0 -->Security
 
-- [**breaking**] Make `DEBUG` logging safe in production ([#792](https://github.com/Devolutions/sspi-rs/issues/792)) ([2f447436fe](https://github.com/Devolutions/sspi-rs/commit/2f447436fe6ff696aab9284bd18ab5f6410de5c1)) 
-
-  Hi,
-  
-  I made it safe to enable the `DEBUG` log level in production. Logging at
-  the `DEBUG` log level doesn't leak secrets, private keys, passwords, or
-  PIN codes.
-  
-  Notable changes:
-  
-  * Since we use secrets all over the codebase, I moved the `sspi::Secret`
-  type to a separate crate: `crates/secret`. Now `sspi`, `dpapi`,
-  `winscard`, and many other crates reuse the same `Secret` type
-  implementation.
-  
-  > [!WARNING]
-  > Do not enable `TRACE` log level in production. `TRACE` log level can
-  leak unencrypted data.
-  
-  ---------
-
-- [**breaking**] Align exchanges with RFC 4120 ([#795](https://github.com/Devolutions/sspi-rs/issues/795)) ([0d80ea0328](https://github.com/Devolutions/sspi-rs/commit/0d80ea0328aabc1990c7395503b29ef5b74d95b2)) 
-
-  Correct AS and TGS exchange behavior, including ticket encryption, reply
-  encryption, ticket flags, and validity times.
-  
-  Add broad tests for successful and rejected exchanges, plus a fuzz target
-  for KDC proxy messages.
+- Redact secrets from `DEBUG` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792))
 
 ### <!-- 4 -->Bug Fixes
 
-- [**breaking**] Replace secret crate with secrecy ([#823](https://github.com/Devolutions/sspi-rs/issues/823)) ([b05eb3aa26](https://github.com/Devolutions/sspi-rs/commit/b05eb3aa2610fd8bc2fdc95d92909dd508a679c7)) 
+- [**breaking**] Correct AS and TGS exchange encryption, ticket flags, and validity times to better align with RFC 4120. ([#795](https://github.com/Devolutions/sspi-rs/issues/795))
 
-  Published crates (`sspi`, `winscard`, and `kdc`) cannot depend on an
-  unpublished workspace crate, and `secret` on crates.io belongs to an
-  unrelated package, which blocked crate releases.
-  
-  Remove `crates/secret` and adopt `secrecy` 0.10 (`SecretString`,
-  `SecretSlice<u8>`, and `SecretBox<T>`) across the workspace without
-  re-exporting `secrecy`.
-  Keep `SecretPrivateKey` in `winscard` (and re-export it from `sspi`
-  under `scard`) with redacted `Debug` and `ExposeSecret<PrivateKey>`
-  because `picky::key::PrivateKey` does not implement `Zeroize` and
-  derives an unredacted `Debug`.
-  Drop `PartialEq` and `Eq` on public secret-bearing credential and
-  configuration types, matching `secrecy`'s non-equatable design.
+### <!-- 7 -->Build
 
-- [**breaking**] Upgrade Picky and preserve PKU2U decoding ([#824](https://github.com/Devolutions/sspi-rs/issues/824)) ([9526c8bcbb](https://github.com/Devolutions/sspi-rs/commit/9526c8bcbbd84d5e599a2600909cf1ed545e04c4)) 
+- [**breaking**] `DomainUser` and `KerberosServer` use `secrecy` 0.10 for passwords and keys and no longer implement `PartialEq` or `Eq`. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
 
 
 

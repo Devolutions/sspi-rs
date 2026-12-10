@@ -8,64 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [[0.5.0](https://github.com/Devolutions/sspi-rs/compare/winscard-v0.4.1...winscard-v0.5.0)] - 2026-12-10
 
+### <!-- 0 -->Security
+
+- Redact secrets from `DEBUG` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792))
+
 ### <!-- 1 -->Features
 
-- [**breaking**] Make `DEBUG` logging safe in production ([#792](https://github.com/Devolutions/sspi-rs/issues/792)) ([2f447436fe](https://github.com/Devolutions/sspi-rs/commit/2f447436fe6ff696aab9284bd18ab5f6410de5c1)) 
+- Support emulated ECDH smart-card logon; the target Windows server must have the YubiKey Smart Card Minidriver installed. ([#793](https://github.com/Devolutions/sspi-rs/issues/793))
 
-  Hi,
-  
-  I made it safe to enable the `DEBUG` log level in production. Logging at
-  the `DEBUG` log level doesn't leak secrets, private keys, passwords, or
-  PIN codes.
-  
-  Notable changes:
-  
-  * Since we use secrets all over the codebase, I moved the `sspi::Secret`
-  type to a separate crate: `crates/secret`. Now `sspi`, `dpapi`,
-  `winscard`, and many other crates reuse the same `Secret` type
-  implementation.
-  
-  > [!WARNING]
-  > Do not enable `TRACE` log level in production. `TRACE` log level can
-  leak unencrypted data.
-  
-  ---------
+### <!-- 7 -->Build
 
-- [**breaking**] Emulated ECDH smart card logon support ([#793](https://github.com/Devolutions/sspi-rs/issues/793)) ([efb9a7d8e3](https://github.com/Devolutions/sspi-rs/commit/efb9a7d8e31a70489b9695a56e4335276b7aded1)) 
-
-  Adds emulated ECDH smart card logon support.
-  
-  An emulated ECDH smart card is different from an RSA-based one. The
-  Windows built-in Smart Card Minidriver does not support ECC. It supports
-  only RSA 1024 and RSA 2048. We cannot use the Windows built-in Smart
-  Card Minidriver for ECC.
-  
-  I found another solution: we can use the YubiKey Smart Card Minidriver.
-  The implemented approach expects the target machine (only the target
-  one) to have the YubiKey Smart Card Minidriver installed
-  (https://www.yubico.com/support/download/smart-card-drivers-tools/).
-  When our emulated smart card detects an EC private key, it will
-  automatically act as a YubiKey smart card.
-
-### <!-- 4 -->Bug Fixes
-
-- [**breaking**] Replace secret crate with secrecy ([#823](https://github.com/Devolutions/sspi-rs/issues/823)) ([b05eb3aa26](https://github.com/Devolutions/sspi-rs/commit/b05eb3aa2610fd8bc2fdc95d92909dd508a679c7)) 
-
-  Published crates (`sspi`, `winscard`, and `kdc`) cannot depend on an
-  unpublished workspace crate, and `secret` on crates.io belongs to an
-  unrelated package, which blocked crate releases.
-  
-  Remove `crates/secret` and adopt `secrecy` 0.10 (`SecretString`,
-  `SecretSlice<u8>`, and `SecretBox<T>`) across the workspace without
-  re-exporting `secrecy`.
-  Keep `SecretPrivateKey` in `winscard` (and re-export it from `sspi`
-  under `scard`) with redacted `Debug` and `ExposeSecret<PrivateKey>`
-  because `picky::key::PrivateKey` does not implement `Zeroize` and
-  derives an unredacted `Debug`.
-  Drop `PartialEq` and `Eq` on public secret-bearing credential and
-  configuration types, matching `secrecy`'s non-equatable design.
-
-- [**breaking**] Upgrade Picky and preserve PKU2U decoding ([#824](https://github.com/Devolutions/sspi-rs/issues/824)) ([9526c8bcbb](https://github.com/Devolutions/sspi-rs/commit/9526c8bcbbd84d5e599a2600909cf1ed545e04c4)) 
+- [**breaking**] Smart-card credentials use `secrecy` 0.10 for PINs and `SecretPrivateKey` for private keys. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
+- [**breaking**] Update `picky` to `=7.0.0-rc.31`; callers passing Picky keys to smart-card APIs must use the matching version. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
 
 
 
