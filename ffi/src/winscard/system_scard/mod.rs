@@ -89,10 +89,18 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
             // - We've checked the `winscard_module` handle above.
             // - `$func_name` is correct and hardcoded in the code.
             let fn_handle = unsafe { GetProcAddress(winscard_module, func_name) };
+            // A missing function must never be transmuted: Rust function pointers are never null.
+            if fn_handle.is_none() {
+                return Err(Error::new(
+                    ErrorKind::InternalError,
+                    concat!("winscard module does not export ", $func_name),
+                ));
+            }
             // SAFETY:
             // - FARPROC is a C-function pointer. It has the same layout as other C function pointers.
             //   Thus, we can safely transmute it to another C function pointer.
-            // - FARPROC will never be `None` in this context, because all function names are hardcoded in the code and are valid.
+            // - `fn_handle` is not `None` due to the prior check, so the resulting function pointer is non-null.
+            // - The target type is our defined WinSCard C function, and we are responsible for its signature.
             unsafe {
                 // Not great to silent, but mostly fine in this context.
                 #[expect(clippy::missing_transmute_annotations)]
@@ -110,16 +118,22 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
             // - We've checked the `winscard_module` handle above.
             // - `$req_name` is correct and hardcoded in the code.
             let req_handle = unsafe { GetProcAddress(winscard_module, req_name) };
+            // A missing variable must never be dereferenced.
+            if req_handle.is_none() {
+                return Err(Error::new(
+                    ErrorKind::InternalError,
+                    concat!("winscard module does not export ", $req_name),
+                ));
+            }
             // SAFETY:
             // - FARPROC is a C-function pointer. But it can also mean variable pointer. [GetProcAddress](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress):
             //   > If the function succeeds, the return value is the address of the exported function or variable.
             //   Thus, we can safely transmute it to another C structure pointer.
-            // - FARPROC will never be `None` in this context, because all names are hardcoded in the code and are valid.
             let send_pci = unsafe {
                 transmute::<windows::Win32::Foundation::FARPROC, LpCScardIoRequest>(req_handle)
             };
             // SAFETY:
-            // - `send_pci` is not NULL and valid, because its initial handle is valid, because library variable names are valid and hardcoded in the code.
+            // - `send_pci` is not NULL, because `GetProcAddress` found the exported variable.
             // - We never call the `FreeLibrary` function, so the pointer will remain valid for the `'static` lifetime.
             unsafe { &*send_pci }
         }};
