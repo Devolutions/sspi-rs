@@ -1,5 +1,8 @@
+#[cfg(test)]
+mod tests;
+
 use std::borrow::Cow;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::{LazyLock, Mutex};
@@ -54,7 +57,7 @@ static WINSCARD_API: LazyLock<SCardApiFunctionTable> = LazyLock::new(|| {
     crate::winscard::system_scard::init_scard_api_table().expect("winscard module loading should not fail")
 });
 
-fn save_context(context: ScardContext) {
+pub(super) fn save_context(context: ScardContext) {
     SCARD_CONTEXTS
         .lock()
         .expect("SCARD_CONTEXTS mutex locking should not fail")
@@ -68,11 +71,18 @@ fn is_present(context: ScardContext) -> bool {
         .contains(&context)
 }
 
-fn release_context(context: ScardContext) {
-    SCARD_CONTEXTS
+/// Removes `context` from the active contexts and returns whether it was active.
+fn release_context(context: ScardContext) -> bool {
+    let mut contexts = SCARD_CONTEXTS
         .lock()
-        .expect("SCARD_CONTEXTS mutex locking should not fail")
-        .retain(|ctx| *ctx != context)
+        .expect("SCARD_CONTEXTS mutex locking should not fail");
+
+    if let Some(index) = contexts.iter().position(|ctx| *ctx == context) {
+        contexts.swap_remove(index);
+        true
+    } else {
+        false
+    }
 }
 
 fn create_emulated_smart_card_context() -> WinScardResult<Box<dyn WinScardContext>> {
@@ -148,14 +158,16 @@ pub unsafe extern "system" fn SCardEstablishContext(
 pub unsafe extern "system" fn SCardReleaseContext(context: ScardContext) -> ScardStatus {
     check_handle!(context);
 
-    if is_present(context) {
+    // UNTESTED: The handle must be removed before the context is freed.
+    // Otherwise, another thread can establish a context at the freed address, and its handle is removed instead.
+    // When changing this, check that no handle of a freed context is in `SCARD_CONTEXTS`.
+    if release_context(context) {
         let context_ptr: *mut WinScardContextHandle = ptr::with_exposed_provenance_mut(context);
         // SAFETY:
         // - `context` is guaranteed to be non-null due to the prior check.
         // - `context` is allocated by `SCardEstablishContext` function.
         //   It guarantees that the pointer was allocated using `Box::into_raw`.
         let _ = unsafe { Box::from_raw(context_ptr) };
-        release_context(context);
 
         info!("Scard context has been successfully released");
 
@@ -328,6 +340,83 @@ unsafe fn guids_to_uuids(guids: LpCGuid, len: u32) -> WinScardResult<Option<Vec<
     })
 }
 
+/// Maximum length of an ATR, including TS.
+const MAX_ATR_LEN: usize = 33;
+
+/// Returns the ATR that starts at `pb_atr`, with the length the ATR itself encodes.
+///
+/// `SCardListCards` receives the ATR without its length, so the length is derived from the ATR structure
+/// defined in ISO/IEC 7816-3:2006 section 8.2 "Answer-to-Reset":
+///
+/// - TS, the initial character.
+/// - T0, whose high nibble Y1 flags the presence of TA1, TB1, TC1, and TD1 (bits 5 to 8),
+///   and whose low nibble K is the number of historical bytes.
+/// - The interface bytes. Each present TDi flags the presence of TA(i+1) to TD(i+1) in its high nibble
+///   and indicates a protocol T in its low nibble.
+/// - K historical bytes.
+/// - TCK, the check byte, which is present unless only T=0 is indicated.
+///
+/// The bytes are read one at a time, and a byte is read only once the bytes before it prove that it belongs to the ATR,
+/// so a buffer holding exactly one ATR is never read past its end.
+///
+/// # Safety
+///
+/// `pb_atr` must be non-null and point to a valid ATR, readable for its whole length.
+unsafe fn atr_from_ptr<'a>(pb_atr: LpCByte) -> WinScardResult<&'a [u8]> {
+    const TD_PRESENT: u8 = 0x80;
+    const TA_TB_TC_PRESENT: u8 = 0x70;
+
+    let too_long = || {
+        Error::new(
+            ErrorKind::InvalidParameter,
+            format!("ATR is longer than {MAX_ATR_LEN} bytes"),
+        )
+    };
+    let read = |index: usize| {
+        if !(index < MAX_ATR_LEN) {
+            return Err(too_long());
+        }
+
+        // SAFETY: Every byte before `index` belongs to the ATR and announces the byte at `index`,
+        // so it is part of the ATR the caller guarantees to be readable.
+        let byte = unsafe { pb_atr.add(index) };
+        // SAFETY: `byte` points into the ATR, as stated above.
+        Ok(unsafe { byte.read() })
+    };
+
+    // T0 follows TS.
+    let t0 = read(1)?;
+    let historical_len = usize::from(t0 & 0x0F);
+    let mut indicator = t0;
+    let mut tck_present = false;
+    let mut len = 1 /* TS */ + 1 /* T0 */;
+
+    loop {
+        len += usize::try_from((indicator & TA_TB_TC_PRESENT).count_ones())?;
+
+        if indicator & TD_PRESENT == 0 {
+            break;
+        }
+
+        let td = read(len)?;
+        len += 1 /* TDi */;
+        tck_present |= td & 0x0F != 0;
+        indicator = td;
+    }
+
+    len += historical_len;
+    if tck_present {
+        len += 1 /* TCK */;
+    }
+
+    if !(len <= MAX_ATR_LEN) {
+        return Err(too_long());
+    }
+
+    // SAFETY: `len` is the length of the ATR, which the caller guarantees to be readable.
+    Ok(unsafe { from_raw_parts(pb_atr, len) })
+}
+
 /// The `SCardListCardsA` function searches the `smart card database` and provides a list of named cards
 /// previously introduced to the system by the user.
 ///
@@ -336,7 +425,7 @@ unsafe fn guids_to_uuids(guids: LpCGuid, len: u32) -> WinScardResult<Option<Vec<
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
-/// - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+/// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
@@ -351,8 +440,6 @@ pub unsafe extern "system" fn SCardListCardsA(
     msz_cards: *mut u8,
     pcch_cards: LpDword,
 ) -> ScardStatus {
-    use std::slice::from_raw_parts;
-
     check_handle!(context);
     check_null!(msz_cards);
     check_null!(pcch_cards);
@@ -370,10 +457,12 @@ pub unsafe extern "system" fn SCardListCardsA(
     let atr = if pb_atr.is_null() {
         None
     } else {
-        // SAFETY:
-        // - `pb_attr` is guaranteed to be non-null due to the prior check.
-        // - `pb_attr` is valid for reads for 32 bytes.
-        Some(unsafe { from_raw_parts(pb_atr, 32) })
+        Some(try_execute!(
+            // SAFETY:
+            // - `pb_atr` is guaranteed to be non-null due to the prior check.
+            // - `pb_atr` points to a valid ATR, readable for its whole length.
+            unsafe { atr_from_ptr(pb_atr) }
+        ))
     };
     let required_interfaces = try_execute!(
         // SAFETY:
@@ -391,7 +480,7 @@ pub unsafe extern "system" fn SCardListCardsA(
         unsafe { save_out_buf(out_buf, msz_cards, pcch_cards) }
     );
 
-    ErrorKind::UnsupportedFeature.into()
+    ErrorKind::Success.into()
 }
 
 /// The `SCardListCardsW` function searches the `smart card database` and provides a list of named cards
@@ -402,7 +491,7 @@ pub unsafe extern "system" fn SCardListCardsA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
-/// - `pb_atr` must be valid for both reads and writes for 32 bytes, and it must be properly aligned.
+/// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
@@ -417,8 +506,6 @@ pub unsafe extern "system" fn SCardListCardsW(
     msz_cards: *mut u16,
     pcch_cards: LpDword,
 ) -> ScardStatus {
-    use std::slice::from_raw_parts;
-
     check_handle!(context);
     check_null!(msz_cards);
     check_null!(pcch_cards);
@@ -436,10 +523,12 @@ pub unsafe extern "system" fn SCardListCardsW(
     let atr = if pb_atr.is_null() {
         None
     } else {
-        // SAFETY:
-        // - `pb_attr` is guaranteed to be non-null due to the prior check.
-        // - `pb_attr` is valid for reads for 32 bytes.
-        Some(unsafe { from_raw_parts(pb_atr, 32) })
+        Some(try_execute!(
+            // SAFETY:
+            // - `pb_atr` is guaranteed to be non-null due to the prior check.
+            // - `pb_atr` points to a valid ATR, readable for its whole length.
+            unsafe { atr_from_ptr(pb_atr) }
+        ))
     };
     let required_interfaces = try_execute!(
         // SAFETY:
@@ -550,14 +639,20 @@ pub unsafe extern "system" fn SCardGetCardTypeProviderNameA(
 
     let context = context_handle.scard_context();
     let provider_name =
-        try_execute!(context.get_card_type_provider_name(card_name, try_execute!(dw_provide_id.try_into())))
-            .to_string();
+        try_execute!(context.get_card_type_provider_name(card_name, try_execute!(dw_provide_id.try_into())));
+    // Some providers return the name with its terminator and some without, so the terminator is added here.
+    let provider_name = try_execute!(
+        CString::new(provider_name.trim_end_matches('\0')).map_err(|_| Error::new(
+            ErrorKind::InternalError,
+            "card type provider name contains a null character"
+        ))
+    );
 
     let buffer_type = try_execute!(
         // SAFETY: `szProvider` is valid for both reads and writes for `*pcch_provider` many elements.
         unsafe { build_buf_request_type(szProvider, pcch_provider) }
     );
-    let out_buf = try_execute!(context_handle.write_to_out_buf(provider_name.as_bytes(), buffer_type));
+    let out_buf = try_execute!(context_handle.write_to_out_buf(provider_name.as_bytes_with_nul(), buffer_type));
 
     try_execute!(
         // SAFETY:
@@ -1055,8 +1150,11 @@ pub unsafe extern "system" fn SCardGetStatusChangeA(
                     // - The memory region `c_reader.sz_reader` points to is valid for reads of bytes up to and including null-terminator.
                     reader_name: unsafe { CStr::from_ptr(c_reader.sz_reader.cast()) }.to_string_lossy(),
                     user_data: c_reader.pv_user_data.expose_provenance(),
-                    current_state: CurrentState::from_bits(c_reader.dw_current_state).unwrap_or_default(),
-                    event_state: CurrentState::from_bits(c_reader.dw_event_state).unwrap_or_default(),
+                    // UNTESTED: The upper 16 bits hold the card event count, which `CurrentState` does not declare.
+                    // Callers pass the previous `dwEventState` back as `dwCurrentState`, so dropping unknown bits would turn
+                    // a known state into `SCARD_STATE_UNAWARE` and make the call return immediately on every poll.
+                    current_state: CurrentState::from_bits_retain(c_reader.dw_current_state),
+                    event_state: CurrentState::from_bits_retain(c_reader.dw_event_state),
                     atr_len: c_reader.cb_atr.try_into()?,
                     atr: c_reader.rgb_atr,
                 })
@@ -1128,8 +1226,11 @@ pub unsafe extern "system" fn SCardGetStatusChangeW(
                             .map_err(Error::from)?,
                     ),
                     user_data: c_reader.pv_user_data.expose_provenance(),
-                    current_state: CurrentState::from_bits(c_reader.dw_current_state).unwrap_or_default(),
-                    event_state: CurrentState::from_bits(c_reader.dw_event_state).unwrap_or_default(),
+                    // UNTESTED: The upper 16 bits hold the card event count, which `CurrentState` does not declare.
+                    // Callers pass the previous `dwEventState` back as `dwCurrentState`, so dropping unknown bits would turn
+                    // a known state into `SCARD_STATE_UNAWARE` and make the call return immediately on every poll.
+                    current_state: CurrentState::from_bits_retain(c_reader.dw_current_state),
+                    event_state: CurrentState::from_bits_retain(c_reader.dw_event_state),
                     atr_len: c_reader.cb_atr.try_into()?,
                     atr: c_reader.rgb_atr,
                 })

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::ptr;
 use std::slice::from_raw_parts_mut;
 
@@ -163,11 +166,11 @@ pub(super) unsafe fn save_out_buf_wide(out_buf: OutBuffer<'_>, p_buf: LpWStr, pc
             }
 
             // We allocated a new memory for the requested data, so we need to save the buffer and buffer length.
+            // The caller can pass a misaligned pointer, as described in `save_out_buf`.
             //
             // SAFETY: The `p_buf` is guaranteed to be non-null due to the prior check.
             unsafe {
-                let p_buf_typed = p_buf.cast::<*mut u8>();
-                *p_buf_typed = data.as_mut_ptr();
+                ptr::write_unaligned(p_buf.cast::<*mut u8>(), data.as_mut_ptr());
             }
             // SAFETY: The `p_buf` is guaranteed to be non-null due to the prior check.
             unsafe {

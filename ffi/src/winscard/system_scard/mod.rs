@@ -51,6 +51,9 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
     use std::ffi::CString;
     use std::mem::transmute;
 
+    use ffi_types::winscard::functions::{
+        GetOpenCardNameAFn, GetOpenCardNameWFn, SCardUIDlgSelectCardAFn, SCardUIDlgSelectCardWFn,
+    };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     use windows::core::PCSTR;
     use winscard::{Error, ErrorKind};
@@ -89,15 +92,53 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
             // - We've checked the `winscard_module` handle above.
             // - `$func_name` is correct and hardcoded in the code.
             let fn_handle = unsafe { GetProcAddress(winscard_module, func_name) };
+            // A missing function must never be transmuted: Rust function pointers are never null.
+            if fn_handle.is_none() {
+                return Err(Error::new(
+                    ErrorKind::InternalError,
+                    concat!("winscard module does not export ", $func_name),
+                ));
+            }
             // SAFETY:
             // - FARPROC is a C-function pointer. It has the same layout as other C function pointers.
             //   Thus, we can safely transmute it to another C function pointer.
-            // - FARPROC will never be `None` in this context, because all function names are hardcoded in the code and are valid.
+            // - `fn_handle` is not `None` due to the prior check, so the resulting function pointer is non-null.
+            // - The target type is our defined WinSCard C function, and we are responsible for its signature.
             unsafe {
                 // Not great to silent, but mostly fine in this context.
                 #[expect(clippy::missing_transmute_annotations)]
                 transmute::<windows::Win32::Foundation::FARPROC, _>(fn_handle)
             }
+        }};
+    }
+
+    // Microsoft documents these functions as exports of `Scarddlg.dll`, so `WinSCard.dll` may not export them.
+    // A missing one is replaced by `fallback`, which returns `SCARD_E_UNSUPPORTED_FEATURE`.
+    macro_rules! load_optional_fn {
+        ($func_name:literal, $fn_type:ty, $fallback:expr) => {{
+            let func_name = CString::new($func_name).expect("func_name is valid to pass to CString::new");
+            let func_name = PCSTR::from_raw(func_name.as_ptr().cast());
+
+            // SAFETY:
+            // - We've checked the `winscard_module` handle above.
+            // - `$func_name` is correct and hardcoded in the code.
+            let fn_handle = unsafe { GetProcAddress(winscard_module, func_name) };
+            let function: $fn_type = if fn_handle.is_none() {
+                debug!(
+                    function = $func_name,
+                    "winscard module does not export the function, so it is reported as unsupported"
+                );
+                $fallback
+            } else {
+                // SAFETY:
+                // - FARPROC is a C-function pointer. It has the same layout as other C function pointers.
+                //   Thus, we can safely transmute it to another C function pointer.
+                // - `fn_handle` is not `None` due to the prior check, so the resulting function pointer is non-null.
+                // - The target type is our defined WinSCard C function, and we are responsible for its signature.
+                unsafe { transmute::<windows::Win32::Foundation::FARPROC, $fn_type>(fn_handle) }
+            };
+
+            function
         }};
     }
 
@@ -110,16 +151,22 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
             // - We've checked the `winscard_module` handle above.
             // - `$req_name` is correct and hardcoded in the code.
             let req_handle = unsafe { GetProcAddress(winscard_module, req_name) };
+            // A missing variable must never be dereferenced.
+            if req_handle.is_none() {
+                return Err(Error::new(
+                    ErrorKind::InternalError,
+                    concat!("winscard module does not export ", $req_name),
+                ));
+            }
             // SAFETY:
             // - FARPROC is a C-function pointer. But it can also mean variable pointer. [GetProcAddress](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress):
             //   > If the function succeeds, the return value is the address of the exported function or variable.
             //   Thus, we can safely transmute it to another C structure pointer.
-            // - FARPROC will never be `None` in this context, because all names are hardcoded in the code and are valid.
             let send_pci = unsafe {
                 transmute::<windows::Win32::Foundation::FARPROC, LpCScardIoRequest>(req_handle)
             };
             // SAFETY:
-            // - `send_pci` is not NULL and valid, because its initial handle is valid, because library variable names are valid and hardcoded in the code.
+            // - `send_pci` is not NULL, because `GetProcAddress` found the exported variable.
             // - We never call the `FreeLibrary` function, so the pointer will remain valid for the `'static` lifetime.
             unsafe { &*send_pci }
         }};
@@ -184,10 +231,26 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
         SCardControl: load_fn!("SCardControl"),
         SCardGetAttrib: load_fn!("SCardGetAttrib"),
         SCardSetAttrib: load_fn!("SCardSetAttrib"),
-        SCardUIDlgSelectCardA: load_fn!("SCardUIDlgSelectCardA"),
-        SCardUIDlgSelectCardW: load_fn!("SCardUIDlgSelectCardW"),
-        GetOpenCardNameA: load_fn!("GetOpenCardNameA"),
-        GetOpenCardNameW: load_fn!("GetOpenCardNameW"),
+        SCardUIDlgSelectCardA: load_optional_fn!(
+            "SCardUIDlgSelectCardA",
+            SCardUIDlgSelectCardAFn,
+            crate::winscard::scard::SCardUIDlgSelectCardA
+        ),
+        SCardUIDlgSelectCardW: load_optional_fn!(
+            "SCardUIDlgSelectCardW",
+            SCardUIDlgSelectCardWFn,
+            crate::winscard::scard::SCardUIDlgSelectCardW
+        ),
+        GetOpenCardNameA: load_optional_fn!(
+            "GetOpenCardNameA",
+            GetOpenCardNameAFn,
+            crate::winscard::scard::GetOpenCardNameA
+        ),
+        GetOpenCardNameW: load_optional_fn!(
+            "GetOpenCardNameW",
+            GetOpenCardNameWFn,
+            crate::winscard::scard::GetOpenCardNameW
+        ),
         SCardReadCacheA: load_fn!("SCardReadCacheA"),
         SCardReadCacheW: load_fn!("SCardReadCacheW"),
         SCardWriteCacheA: load_fn!("SCardWriteCacheA"),

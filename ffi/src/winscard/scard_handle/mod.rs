@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::iter::once;
 use std::mem::size_of;
 use std::slice::from_raw_parts_mut;
@@ -253,11 +256,12 @@ impl WinScardContextHandle {
             RequestedBufferType::Length => OutBuffer::DataLen(data.len()),
             RequestedBufferType::Allocate => {
                 let allocated = self.allocate_buffer(data.len())?;
-                // SAFETY: The `allocated` pointer has been returned from the [WinScardContextHandle]
-                // internal method, so it's safe to create a slice.
+                // The allocation is uninitialized, so it is filled through the raw pointer before a slice refers to it.
+                //
+                // SAFETY: `allocated` was just allocated with room for `data.len()` bytes, so it cannot overlap `data`.
+                unsafe { allocated.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+                // SAFETY: The `data.len()` bytes at `allocated` are allocated and initialized by the copy above.
                 let buf = unsafe { from_raw_parts_mut(allocated, data.len()) };
-
-                buf.copy_from_slice(data);
 
                 OutBuffer::Allocated(buf)
             }
@@ -396,7 +400,16 @@ impl WinScardHandle {
         let context = self.context()?;
 
         let readers = context.write_multi_string(&readers, readers_buf_type)?;
-        let atr = context.write_to_out_buf(status.atr.as_ref(), atr_but_type)?;
+        let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
+            Ok(atr) => atr,
+            Err(err) => {
+                // The caller does not free the buffers of a failed call.
+                if let OutBuffer::Allocated(readers) = readers {
+                    context.free_buffer(readers.as_ptr().cast());
+                }
+                return Err(err);
+            }
+        };
 
         Ok(FfiScardStatus {
             readers,
@@ -418,7 +431,16 @@ impl WinScardHandle {
         let context = self.context()?;
 
         let readers = context.write_multi_string_wide(&readers, readers_buf_type)?;
-        let atr = context.write_to_out_buf(status.atr.as_ref(), atr_but_type)?;
+        let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
+            Ok(atr) => atr,
+            Err(err) => {
+                // The caller does not free the buffers of a failed call.
+                if let OutBuffer::Allocated(readers) = readers {
+                    context.free_buffer(readers.as_ptr().cast());
+                }
+                return Err(err);
+            }
+        };
 
         Ok(FfiScardStatus {
             readers,
@@ -530,13 +552,20 @@ pub(super) unsafe fn scard_context_to_winscard_context<'a>(
 
 /// Copies data from the Rust [IoRequest] to the C `SCARD_IO_REQUEST` ([LpScardIoRequest]).
 ///
+/// [SCARD_IO_REQUEST](https://learn.microsoft.com/en-us/windows/win32/api/winscard/ns-winscard-scard_io_request):
+/// "cbPciLength: Length, in bytes, of the SCARD_IO_REQUEST structure plus any following PCI-specific information."
+///
 /// # Safety
 ///
-/// `scard_io_request` must be a pointer to a valid `ScardIoRequest` structure.
+/// `scard_io_request` must point to a valid `ScardIoRequest` structure, and the structure together with the PCI bytes
+/// that follow it must be valid for writes of `cb_pci_length` bytes.
 pub(super) unsafe fn copy_io_request_to_scard_io_request(
     io_request: &IoRequest,
     scard_io_request: LpScardIoRequest,
 ) -> WinScardResult<()> {
+    const HEADER_LEN: usize = 4 /* dwProtocol */ + 4 /* cbPciLength */;
+    const _: () = assert!(size_of::<ScardIoRequest>() == HEADER_LEN);
+
     if scard_io_request.is_null() {
         return Err(Error::new(
             ErrorKind::InvalidParameter,
@@ -545,15 +574,18 @@ pub(super) unsafe fn copy_io_request_to_scard_io_request(
     }
 
     let pci_info_len = io_request.pci_info.len();
+    let required_len = HEADER_LEN
+        .checked_add(pci_info_len)
+        .ok_or_else(|| Error::new(ErrorKind::InsufficientBuffer, "PCI info is too long"))?;
     // SAFETY: `scard_io_request` is guaranteed to be non-null due to the prior check.
     let cb_pci_length = unsafe { (*scard_io_request).cb_pci_length };
-    let scard_pci_info_len = usize::try_from(cb_pci_length)?;
+    let available_len = usize::try_from(cb_pci_length)?;
 
-    if pci_info_len > scard_pci_info_len {
+    if !(required_len <= available_len) {
         return Err(Error::new(
             ErrorKind::InsufficientBuffer,
             format!(
-                "ScardIoRequest::cb_pci_length is too small. Expected at least {pci_info_len} but got {scard_pci_info_len}"
+                "ScardIoRequest::cb_pci_length is too small: expected at least {required_len} but got {available_len}"
             ),
         ));
     }
@@ -565,16 +597,24 @@ pub(super) unsafe fn copy_io_request_to_scard_io_request(
 
     // SAFETY: `scard_io_request` is guaranteed to be non-null due to the prior check.
     unsafe {
-        (*scard_io_request).cb_pci_length = pci_info_len.try_into()?;
+        (*scard_io_request).cb_pci_length = required_len.try_into()?;
     }
 
-    // SAFETY: According to the documentation, the `pci_buffer` data is placed right after the `ScardIoRequest` structure.
-    // SAFETY: `scard_io_request` is a valid non-null pointer to a `ScardIoRequest` and per the
-    // documentation the pci data immediately follows the struct in memory.
-    let pci_buffer_ptr = unsafe { (scard_io_request.cast::<u8>()).add(size_of::<ScardIoRequest>()) };
-    // SAFETY: According to the documentation, it's safe to create a slice of the pci data.
+    // SAFETY: `scard_io_request` is a valid non-null pointer to a `ScardIoRequest`, and the PCI data
+    // immediately follows the structure in memory.
+    let pci_buffer_ptr = unsafe { (scard_io_request.cast::<u8>()).add(HEADER_LEN) };
+    // SAFETY: The caller provides `cb_pci_length - HEADER_LEN` writable bytes after the structure,
+    // and `pci_info_len` does not exceed that due to the prior check.
     let pci_buffer = unsafe { from_raw_parts_mut(pci_buffer_ptr, pci_info_len) };
     pci_buffer.copy_from_slice(&io_request.pci_info);
 
     Ok(())
+}
+
+#[cfg(test)]
+impl WinScardContextHandle {
+    /// Returns the number of buffers allocated in this context and not yet freed.
+    pub(super) fn allocation_count(&self) -> usize {
+        self.allocations.len()
+    }
 }
