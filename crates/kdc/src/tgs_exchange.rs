@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use argon2::password_hash::rand_core::{OsRng, RngCore as _};
@@ -18,6 +19,7 @@ use picky_krb::data_types::{
 use picky_krb::messages::{ApReq, ApReqInner, KdcRep, KdcReq, KdcReqBody, TgsRep, TgsReq};
 use secrecy::ExposeSecret;
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use crate::config::KerberosServer;
 use crate::error::KdcError;
@@ -57,7 +59,7 @@ struct TgsPreAuth {
     /// Encryption key usage.
     ///
     /// The key usage depends on whether the PA-DATA ApReq Authenticator sub-key was specified or not.
-    tgs_rep_key_usage: i32,
+    tgs_rep_key_usage: NonZeroU32,
 }
 
 /// Validates a TGT presented to the TGS (in the PA-TGS-REQ or as an additional ticket) and decrypts it.
@@ -91,13 +93,14 @@ fn open_tgt(
     // * The second string in sname must be equal to KDC realm.
     validate_request_sname(&sname.0, &[TGT_SERVICE_NAME, realm])?;
 
-    let cipher = supported_cipher_suite(enc_part.0.etype.0.0.as_slice())?.cipher();
+    let cipher_suite = supported_cipher_suite(enc_part.0.etype.0.0.as_slice())?;
 
-    let ticket_enc_part: EncTicketPart = picky_asn1_der::from_bytes(
-        &cipher
-            .decrypt(krbtgt_key, TICKET_REP, &enc_part.0.cipher.0.0)
+    let ticket_enc_part: EncTicketPart = picky_asn1_der::from_bytes(&Zeroizing::new(
+        cipher_suite
+            .decryptor(krbtgt_key, TICKET_REP)
+            .and_then(|decryptor| decryptor.decrypt(&enc_part.0.cipher.0.0))
             .map_err(|_| KdcError::Modified("TGT ticket"))?,
-    )
+    ))
     .map_err(|_| KdcError::PreAuthFailed("failed to decode TGT enc part"))?;
     let enc_part = ticket_enc_part.0;
 
@@ -141,7 +144,7 @@ fn verify_authenticator_checksum(
     // > the user-supplied checksum in the Authenticator MUST be verified against the contents of the request,
     // > and the message MUST be rejected if the checksums do not match (with an error code of KRB_AP_ERR_MODIFIED)
     // > or if the checksum is not collision-proof (with an error code of KRB_AP_ERR_INAPP_CKSUM).
-    let cipher = supported_cipher_suite(session_key_type)?.cipher();
+    let cipher_suite = supported_cipher_suite(session_key_type)?;
     let checksum = &authenticator
         .cksum
         .0
@@ -158,21 +161,16 @@ fn verify_authenticator_checksum(
         .0
         .iter()
         .fold(0usize, |acc, byte| (acc << 8) | usize::from(*byte));
-    if cksumtype != usize::from(cipher.checksum_type()) {
+    if cksumtype != usize::from(cipher_suite.checksum_type()) {
         return Err(KdcError::InappropriateChecksum(
             "the TGS_REQ authenticator checksum is not keyed with the session key",
         ));
     }
 
-    let expected = cipher
-        .checksum_type()
-        .hasher()
-        .checksum(
-            session_key,
-            TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
-            &picky_asn1_der::to_vec(req_body)?,
-        )
-        .map_err(|_| KdcError::InternalError("failed to compute the TGS_REQ authenticator checksum"))?;
+    let expected = cipher_suite
+        .hasher(session_key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM)
+        .map_err(|_| KdcError::InternalError("failed to compute the TGS_REQ authenticator checksum"))?
+        .checksum(&picky_asn1_der::to_vec(req_body)?);
     if checksum.checksum.0.0 != expected {
         return Err(KdcError::Modified(
             "the TGS_REQ does not match the authenticator checksum",
@@ -234,17 +232,14 @@ fn tgs_preauth(
     let session_key = key.0.key_value.0.0;
 
     let authenticator_enc_data = authenticator.0;
-    let cipher = supported_cipher_suite(authenticator_enc_data.etype.0.0.as_slice())?.cipher();
+    let cipher_suite = supported_cipher_suite(authenticator_enc_data.etype.0.0.as_slice())?;
 
-    let authenticator: Authenticator = picky_asn1_der::from_bytes(
-        &cipher
-            .decrypt(
-                &session_key,
-                TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
-                &authenticator_enc_data.cipher.0.0,
-            )
+    let authenticator: Authenticator = picky_asn1_der::from_bytes(&Zeroizing::new(
+        cipher_suite
+            .decryptor(&session_key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR)
+            .and_then(|decryptor| decryptor.decrypt(&authenticator_enc_data.cipher.0.0))
             .map_err(|_| KdcError::Modified("TGS_REQ authenticator"))?,
-    )
+    ))
     .map_err(|_| KdcError::PreAuthFailed("failed to decode TGS_REQ PA-DATA Authenticator"))?;
 
     verify_authenticator_checksum(&authenticator.0, &session_key, &session_key_type, req_body)?;
@@ -444,7 +439,6 @@ pub(super) fn handle_tgs_req(
         .iter()
         .find_map(|offered| supported_cipher_suite(&offered.0).ok())
         .ok_or(KdcError::NoSuitableEtype)?;
-    let cipher = etype.cipher();
     let realm = realm_asn1.0.clone();
 
     // RFC 4120 Generation of KRB_TGS_REP Message (https://www.rfc-editor.org/rfc/rfc4120#section-3.3.3):
@@ -463,7 +457,7 @@ pub(super) fn handle_tgs_req(
     }
 
     let mut rng = OsRng;
-    let mut session_key = vec![0; cipher.key_size()];
+    let mut session_key = vec![0; etype.key_generator().key_size()];
     rng.fill_bytes(&mut session_key);
 
     let tgs_rep_enc_part = make_rep_enc_part::<ENC_TGS_REP_PART_TYPE>(

@@ -36,12 +36,9 @@ pub(super) fn generate_ap_rep(
         seq_number: Optional::from(Some(ExplicitContextTag3::from(u32_to_asn1(seq_number)))),
     });
 
-    let cipher = encryption_type.cipher();
-    let enc_data = cipher.encrypt(
-        session_key.expose_secret(),
-        AP_REP_ENC,
-        &picky_asn1_der::to_vec(&enc_part)?,
-    )?;
+    let enc_data = encryption_type
+        .encryptor(session_key.expose_secret(), AP_REP_ENC)?
+        .encrypt(&picky_asn1_der::to_vec(&enc_part)?)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),

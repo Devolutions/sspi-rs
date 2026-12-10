@@ -35,6 +35,7 @@ use picky_krb::messages::{
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng, SeedableRng as _};
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use crate::channel_bindings::ChannelBindings;
 use crate::crypto::compute_md5_channel_bindings_hash;
@@ -135,8 +136,6 @@ fn encode_enc_timestamp_pa_data(
     encryption_type: &CipherSuite,
     current_date: OffsetDateTime,
 ) -> Result<PaData> {
-    let cipher = encryption_type.cipher();
-
     let microseconds = current_date.microsecond().min(MAX_MICROSECONDS);
 
     let timestamp = PaEncTsEnc {
@@ -147,7 +146,9 @@ fn encode_enc_timestamp_pa_data(
 
     trace!(?encryption_type, "AS timestamp encryption params",);
 
-    let encrypted_timestamp = cipher.encrypt(key, PA_ENC_TIMESTAMP_KEY_USAGE, &timestamp_bytes)?;
+    let encrypted_timestamp = encryption_type
+        .encryptor(key, PA_ENC_TIMESTAMP_KEY_USAGE)?
+        .encrypt(&timestamp_bytes)?;
 
     trace!(
         ?current_date,
@@ -197,9 +198,11 @@ pub(crate) fn generate_pa_datas_for_as_req_at(
 
     if *with_pre_auth {
         let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-        let key = encryption_type
-            .cipher()
-            .generate_key_from_password(password.expose_secret().as_bytes(), salt)?;
+        let key = Zeroizing::new(
+            encryption_type
+                .key_generator()
+                .generate_key_from_password(password.expose_secret().as_bytes(), salt),
+        );
         pa_datas.push(encode_enc_timestamp_pa_data(&key, encryption_type, timestamp)?);
     }
 
@@ -464,18 +467,16 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     // against the request body. The checksum is keyed with the TGT session key (key usage 6) and uses the checksum
     // of the etype that encrypts the authenticator, so a KDC accepts it.
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-    let checksum_type = encryption_type.cipher().checksum_type();
-    let checksum = checksum_type.hasher().checksum(
-        session_key.expose_secret(),
-        TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
-        &picky_asn1_der::to_vec(&req_body)?,
-    )?;
+    let checksum_type = encryption_type.checksum_type();
+    let checksum = checksum_type
+        .hasher(session_key.expose_secret(), TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM)?
+        .checksum(&picky_asn1_der::to_vec(&req_body)?);
 
     authenticator.0.cksum = Optional::from(Some(ExplicitContextTag3::from(Checksum {
         cksumtype: ExplicitContextTag0::from(IntegerAsn1::from_bytes_be_signed(
             u32::from(checksum_type).to_be_bytes().to_vec(),
         )),
-        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum)),
+        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum.to_vec())),
     })));
 
     let pa_tgs_req =
@@ -778,11 +779,10 @@ pub fn generate_ap_rep(
         seq_number: Optional::from(Some(ExplicitContextTag3::from(IntegerAsn1::from(seq_number)))),
     });
 
-    let cipher = encryption_type.cipher();
-
     let encoded_enc_ap_rep_part = picky_asn1_der::to_vec(&enc_ap_rep_part)?;
-    let encrypted_enc_ap_rep_part =
-        cipher.encrypt(session_key.expose_secret(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
+    let encrypted_enc_ap_rep_part = encryption_type
+        .encryptor(session_key.expose_secret(), AP_REP_ENC)?
+        .encrypt(&encoded_enc_ap_rep_part)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -802,14 +802,11 @@ pub fn generate_tgs_ap_req(
     enc_params: &EncryptionParams,
 ) -> Result<ApReq> {
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-    let cipher = encryption_type.cipher();
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
-    let encrypted_authenticator = cipher.encrypt(
-        session_key.expose_secret(),
-        TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
-        &encoded_authenticator,
-    )?;
+    let encrypted_authenticator = encryption_type
+        .encryptor(session_key.expose_secret(), TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR)?
+        .encrypt(&encoded_authenticator)?;
 
     trace!(
         ?session_key,
@@ -847,14 +844,11 @@ pub fn generate_ap_req(
     options: ApOptionsFlags,
 ) -> Result<ApReq> {
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-    let cipher = encryption_type.cipher();
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
-    let encrypted_authenticator = cipher.encrypt(
-        session_key.expose_secret(),
-        AP_REQ_AUTHENTICATOR,
-        &encoded_authenticator,
-    )?;
+    let encrypted_authenticator = encryption_type
+        .encryptor(session_key.expose_secret(), AP_REQ_AUTHENTICATOR)?
+        .encrypt(&encoded_authenticator)?;
 
     trace!(encrypted = ?encrypted_authenticator, "AP_REQ authenticator");
 
@@ -905,12 +899,13 @@ pub fn generate_krb_priv_request(
     });
 
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-    let cipher = encryption_type.cipher();
 
     let encryption_key = &authenticator.0.subkey.0.as_ref().unwrap().key_value.0;
     let encoded_krb_priv = picky_asn1_der::to_vec(&enc_part)?;
 
-    let enc_part = cipher.encrypt(encryption_key, KRB_PRIV_ENC_PART, &encoded_krb_priv)?;
+    let enc_part = encryption_type
+        .encryptor(encryption_key, KRB_PRIV_ENC_PART)?
+        .encrypt(&encoded_krb_priv)?;
 
     trace!(?encryption_type, "KRB_PRIV encryption params",);
     trace!(encrypted = ?enc_part, "KRB_PRIV encrypted part");
@@ -1153,8 +1148,9 @@ mod tests {
 
         let encrypted: EncryptedData = picky_asn1_der::from_bytes(&pa_datas[0].padata_data.0.0).unwrap();
         let decrypted = CipherSuite::Aes256CtsHmacSha196
-            .cipher()
-            .decrypt(&key, PA_ENC_TIMESTAMP_KEY_USAGE, &encrypted.cipher.0.0)
+            .decryptor(&key, PA_ENC_TIMESTAMP_KEY_USAGE)
+            .unwrap()
+            .decrypt(&encrypted.cipher.0.0)
             .unwrap();
         let decoded: PaEncTsEnc = picky_asn1_der::from_bytes(&decrypted).unwrap();
         assert_eq!(

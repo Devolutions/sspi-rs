@@ -2313,10 +2313,9 @@ impl From<picky_krb::crypto::KerberosCryptoError> for Error {
         use picky_krb::crypto::KerberosCryptoError;
 
         match err {
-            KerberosCryptoError::KeyLength(actual, expected) => Self::new(
-                ErrorKind::InvalidParameter,
-                format!("invalid key length. actual: {actual}. expected: {expected}"),
-            ),
+            KerberosCryptoError::KeyLength(actual) => {
+                Self::new(ErrorKind::InvalidParameter, format!("invalid key length: {actual}"))
+            }
             KerberosCryptoError::CipherLength(actual, expected) => Self::new(
                 ErrorKind::InvalidParameter,
                 format!("invalid cipher length. actual: {actual}. expected: {expected}"),
@@ -2327,11 +2326,8 @@ impl From<picky_krb::crypto::KerberosCryptoError> for Error {
             ),
             KerberosCryptoError::IntegrityCheck => Self::new(ErrorKind::MessageAltered, err.to_string()),
             KerberosCryptoError::CipherError(description) => Self::new(ErrorKind::InvalidParameter, description),
-            KerberosCryptoError::CipherPad(description) => {
-                Self::new(ErrorKind::InvalidParameter, description.to_string())
-            }
-            KerberosCryptoError::CipherUnpad(description) => {
-                Self::new(ErrorKind::InvalidParameter, description.to_string())
+            KerberosCryptoError::MessageSmallerThanCipherBlock => {
+                Self::new(ErrorKind::InvalidParameter, err.to_string())
             }
             KerberosCryptoError::SeedBitLen(description) => Self::new(ErrorKind::InvalidParameter, description),
             KerberosCryptoError::AlgorithmIdentifierData(identifier) => Self::new(
@@ -2341,13 +2337,6 @@ impl From<picky_krb::crypto::KerberosCryptoError> for Error {
             KerberosCryptoError::RandError(rand) => {
                 Self::new(ErrorKind::InvalidParameter, format!("random error: {rand:?}"))
             }
-            KerberosCryptoError::TooSmallBuffer(inout) => {
-                Self::new(ErrorKind::InvalidParameter, format!("too small buffer: {inout:?}"))
-            }
-            KerberosCryptoError::ArrayTryFromSliceError(array) => Self::new(
-                ErrorKind::InvalidParameter,
-                format!("array try from slice error: {array:?}"),
-            ),
         }
     }
 }

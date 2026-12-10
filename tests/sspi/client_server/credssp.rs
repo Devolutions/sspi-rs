@@ -1,4 +1,5 @@
 use std::mem;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use picky_asn1::restricted_string::IA5String;
@@ -445,8 +446,9 @@ fn credssp_kerberos_replay_and_sequence_flags_are_remote_guard_only() {
                 let encrypted = &tickets[0].0.enc_part.0;
                 let plaintext = CipherSuite::try_from(encrypted.etype.0.0.as_slice())
                     .unwrap()
-                    .cipher()
-                    .decrypt(&tgt_key, TICKET_REP, &encrypted.cipher.0.0)
+                    .decryptor(&tgt_key, TICKET_REP)
+                    .unwrap()
+                    .decrypt(&encrypted.cipher.0.0)
                     .unwrap();
                 let ticket: EncTicketPart = picky_asn1_der::from_bytes(&plaintext).unwrap();
                 *captured_key.lock().unwrap() = Some(ticket.0.key.0.key_value.0.0);
@@ -955,8 +957,9 @@ fn inspecting_environment() -> (
                 let encrypted = &tickets.0.0[0].0.enc_part.0;
                 let decrypted = CipherSuite::try_from(encrypted.etype.0.0.as_slice())
                     .unwrap()
-                    .cipher()
-                    .decrypt(&decrypt_tgt, TICKET_REP, &encrypted.cipher.0.0)
+                    .decryptor(&decrypt_tgt, TICKET_REP)
+                    .unwrap()
+                    .decrypt(&encrypted.cipher.0.0)
                     .unwrap();
                 let ticket: EncTicketPart = picky_asn1_der::from_bytes(&decrypted).unwrap();
                 *captured_key.lock().unwrap() = ticket.0.key.0.key_value.0.0;
@@ -1180,8 +1183,9 @@ fn check_remote_guard_auth_info(
     assert_eq!(service.0.sname.0.name_string.0.0[0].0.as_bytes(), b"HOST");
     let ticket = &service.0.enc_part.0;
     let ticket = CipherSuite::Aes256CtsHmacSha196
-        .cipher()
-        .decrypt(&[0x5a; 32], TICKET_REP, &ticket.cipher.0.0)
+        .decryptor(&[0x5a; 32], TICKET_REP)
+        .unwrap()
+        .decrypt(&ticket.cipher.0.0)
         .unwrap();
     let ticket: EncTicketPart = picky_asn1_der::from_bytes(&ticket).unwrap();
     let computer_key = ticket.0.key.0.key_value.0.0;
@@ -1190,9 +1194,11 @@ fn check_remote_guard_auth_info(
     assert_eq!(forwarded.0.message_type.0.0, [22]);
     assert_eq!(forwarded.0.tickets.0.0.len(), 1);
     assert_eq!(forwarded.0.encrypted.0.etype.0.0, [18]);
+    // oracle: spec RFC 4120 §7.5.1 - key usage 14 encrypts the KRB-CRED encrypted part.
     let protected = CipherSuite::Aes256CtsHmacSha196
-        .cipher()
-        .decrypt(&computer_key, 14, &forwarded.0.encrypted.0.cipher.0.0)
+        .decryptor(&computer_key, NonZeroU32::new(14).unwrap())
+        .unwrap()
+        .decrypt(&forwarded.0.encrypted.0.cipher.0.0)
         .unwrap();
     let info = der_content(
         der_content(der_content(der_content(&protected, 0x7D), 0x30), 0xA0),
@@ -1205,8 +1211,9 @@ fn check_remote_guard_auth_info(
     assert_eq!(handle.len(), 32);
     let raw_tgt = &forwarded.0.tickets.0.0[0].0.enc_part.0;
     let plaintext = CipherSuite::Aes256CtsHmacSha196
-        .cipher()
-        .decrypt(&peer.tgt_key, TICKET_REP, &raw_tgt.cipher.0.0)
+        .decryptor(&peer.tgt_key, TICKET_REP)
+        .unwrap()
+        .decrypt(&raw_tgt.cipher.0.0)
         .unwrap();
     let raw_tgt: EncTicketPart = picky_asn1_der::from_bytes(&plaintext).unwrap();
     let raw_key = raw_tgt.0.key.0.key_value.0.0;
@@ -1226,9 +1233,13 @@ fn check_remote_guard_auth_info(
         })
         .unwrap();
     let checksum: picky_krb::data_types::Checksum = picky_asn1_der::from_bytes(&checksum).unwrap();
+    // oracle: spec RFC 4120 §7.5.1 - key usage 6 keys the TGS-REQ authenticator checksum.
     assert_eq!(
         checksum.checksum.0.0,
-        picky_krb::crypto::aes::checksum_sha_aes(&raw_key, 6, &body, &picky_krb::crypto::aes::AesSize::Aes256).unwrap()
+        CipherSuite::Aes256CtsHmacSha196
+            .hasher(&raw_key, NonZeroU32::new(6).unwrap())
+            .unwrap()
+            .checksum(&body)
     );
     assert_eq!(
         session

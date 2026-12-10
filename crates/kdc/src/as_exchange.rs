@@ -30,15 +30,11 @@ use crate::{
 };
 
 /// Derives the long-term key of the user for `etype` from the password.
-fn derive_user_key(domain_user: &DomainUser, etype: &CipherSuite) -> Result<Zeroizing<Vec<u8>>, KdcError> {
-    etype
-        .cipher()
-        .generate_key_from_password(
-            domain_user.password.expose_secret().as_bytes(),
-            domain_user.salt.as_bytes(),
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| KdcError::InternalError("failed to generate user's key"))
+fn derive_user_key(domain_user: &DomainUser, etype: &CipherSuite) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(etype.key_generator().generate_key_from_password(
+        domain_user.password.expose_secret().as_bytes(),
+        domain_user.salt.as_bytes(),
+    ))
 }
 
 /// Validates AS-REQ PA-DATAs.
@@ -67,15 +63,11 @@ fn validate_pa_data_timestamp(
         picky_asn1_der::from_bytes(pa_data).map_err(|_| KdcError::PreAuthFailed("unable to decode pa-data value"))?;
 
     let etype = supported_cipher_suite(encrypted_timestamp.etype.0.0.as_slice())?;
-    let cipher = etype.cipher();
-    let key = derive_user_key(domain_user, &etype)?;
+    let key = derive_user_key(domain_user, &etype);
 
-    let timestamp_data = cipher
-        .decrypt(
-            key.as_ref(),
-            PA_ENC_TIMESTAMP_KEY_USAGE,
-            &encrypted_timestamp.cipher.0.0,
-        )
+    let timestamp_data = etype
+        .decryptor(key.as_ref(), PA_ENC_TIMESTAMP_KEY_USAGE)
+        .and_then(|decryptor| decryptor.decrypt(&encrypted_timestamp.cipher.0.0))
         .map_err(|_| KdcError::PreAuthFailed("PA_ENC_TIMESTAMP decryption failed: wrong key"))?;
     let timestamp: PaEncTsEnc = picky_asn1_der::from_bytes(&timestamp_data)
         .map_err(|_| KdcError::PreAuthFailed("unable to decode PaEncTsEnc value"))?;
@@ -180,14 +172,13 @@ pub(super) fn handle_as_req(as_req: &AsReq, kdc_config: &KerberosServer) -> Resu
         .iter()
         .find_map(|offered| supported_cipher_suite(&offered.0).ok())
         .ok_or(KdcError::NoSuitableEtype)?;
-    let user_key = derive_user_key(domain_user, &etype)?;
+    let user_key = derive_user_key(domain_user, &etype);
     let etype_raw = [u8::from(etype.clone())];
-    let cipher = etype.cipher();
     let realm = realm_asn1.0.clone();
     let (auth_time, end_time) = validate_request_from_and_till(from.0.as_deref(), &till.0, kdc_config.max_time_skew)?;
 
     let mut rng = OsRng;
-    let mut session_key = vec![0; cipher.key_size()];
+    let mut session_key = vec![0; etype.key_generator().key_size()];
     rng.fill_bytes(&mut session_key);
 
     let as_rep_enc_data = make_rep_enc_part::<ENC_AS_REP_PART_TYPE>(
@@ -260,20 +251,18 @@ mod tests {
     };
 
     fn encrypted_timestamp(user: &DomainUser, client_time: OffsetDateTime) -> PaData {
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
-        let key = cipher
-            .generate_key_from_password(user.password.expose_secret().as_bytes(), user.salt.as_bytes())
-            .unwrap();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
+        let key = cipher_suite
+            .key_generator()
+            .generate_key_from_password(user.password.expose_secret().as_bytes(), user.salt.as_bytes());
         let timestamp = PaEncTsEnc {
             patimestamp: ExplicitContextTag0::from(KerberosTime::from(GeneralizedTime::from(client_time))),
             pausec: Optional::from(None),
         };
-        let encrypted = cipher
-            .encrypt(
-                &key,
-                PA_ENC_TIMESTAMP_KEY_USAGE,
-                &picky_asn1_der::to_vec(&timestamp).unwrap(),
-            )
+        let encrypted = cipher_suite
+            .encryptor(&key, PA_ENC_TIMESTAMP_KEY_USAGE)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&timestamp).unwrap())
             .unwrap();
 
         PaData {

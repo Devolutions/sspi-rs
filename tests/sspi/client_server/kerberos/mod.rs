@@ -269,24 +269,22 @@ pub(super) fn ap_req_authenticator(token: &[u8], service_key: &[u8]) -> Authenti
         .0
         .krb_msg;
     let encrypted_ticket = &ap_req.0.ticket.0.0.enc_part.0;
-    let ticket_cipher = CipherSuite::try_from(encrypted_ticket.etype.0.0.as_slice())
-        .expect("supported ticket encryption type")
-        .cipher();
-    let ticket_data = ticket_cipher
-        .decrypt(service_key, TICKET_REP, &encrypted_ticket.cipher.0.0)
+    let ticket_cipher_suite =
+        CipherSuite::try_from(encrypted_ticket.etype.0.0.as_slice()).expect("supported ticket encryption type");
+    let ticket_data = ticket_cipher_suite
+        .decryptor(service_key, TICKET_REP)
+        .unwrap()
+        .decrypt(&encrypted_ticket.cipher.0.0)
         .expect("service decrypts the ticket");
     let ticket: EncTicketPart = picky_asn1_der::from_bytes(&ticket_data).expect("valid ticket");
 
     let encrypted_authenticator = &ap_req.0.authenticator.0;
-    let authenticator_cipher = CipherSuite::try_from(encrypted_authenticator.etype.0.0.as_slice())
-        .expect("supported authenticator encryption type")
-        .cipher();
-    let authenticator_data = authenticator_cipher
-        .decrypt(
-            &ticket.0.key.0.key_value.0.0,
-            AP_REQ_AUTHENTICATOR,
-            &encrypted_authenticator.cipher.0.0,
-        )
+    let authenticator_cipher_suite = CipherSuite::try_from(encrypted_authenticator.etype.0.0.as_slice())
+        .expect("supported authenticator encryption type");
+    let authenticator_data = authenticator_cipher_suite
+        .decryptor(&ticket.0.key.0.key_value.0.0, AP_REQ_AUTHENTICATOR)
+        .unwrap()
+        .decrypt(&encrypted_authenticator.cipher.0.0)
         .expect("session key decrypts the authenticator");
     picky_asn1_der::from_bytes(&authenticator_data).expect("valid authenticator")
 }
@@ -742,9 +740,8 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
     let user_key = {
         let user = users.values().next().expect("the environment has one user");
         CipherSuite::Aes256CtsHmacSha196
-            .cipher()
+            .key_generator()
             .generate_key_from_password(&user.password, user.salt.as_bytes())
-            .unwrap()
     };
 
     let identity_1 = credentials.to_auth_identity().unwrap();
@@ -1450,24 +1447,20 @@ mod salt_regressions {
             let aes256 = [u8::try_from(picky_krb::constants::etypes::AES256_CTS_HMAC_SHA1_96).unwrap()];
             assert_eq!(ap_req.0.authenticator.0.etype.0.0, aes256);
             assert_eq!(message.krb_priv.0.enc_part.0.etype.0.0, aes256);
-            let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+            let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
             let ticket: EncTicketPart = picky_asn1_der::from_bytes(
-                &cipher
-                    .decrypt(
-                        &self.service_key,
-                        TICKET_REP,
-                        &ap_req.0.ticket.0.0.enc_part.0.cipher.0.0,
-                    )
+                &cipher_suite
+                    .decryptor(&self.service_key, TICKET_REP)
+                    .unwrap()
+                    .decrypt(&ap_req.0.ticket.0.0.enc_part.0.cipher.0.0)
                     .unwrap(),
             )
             .unwrap();
             let authenticator: Authenticator = picky_asn1_der::from_bytes(
-                &cipher
-                    .decrypt(
-                        &ticket.0.key.0.key_value.0.0,
-                        AP_REQ_AUTHENTICATOR,
-                        &ap_req.0.authenticator.0.cipher.0.0,
-                    )
+                &cipher_suite
+                    .decryptor(&ticket.0.key.0.key_value.0.0, AP_REQ_AUTHENTICATOR)
+                    .unwrap()
+                    .decrypt(&ap_req.0.authenticator.0.cipher.0.0)
                     .unwrap(),
             )
             .unwrap();
@@ -1477,12 +1470,10 @@ mod salt_regressions {
                 .0
                 .expect("password-change authenticator carries a subkey");
             let private: EncKrbPrivPart = picky_asn1_der::from_bytes(
-                &cipher
-                    .decrypt(
-                        &subkey.0.key_value.0.0,
-                        KRB_PRIV_ENC_PART,
-                        &message.krb_priv.0.enc_part.0.cipher.0.0,
-                    )
+                &cipher_suite
+                    .decryptor(&subkey.0.key_value.0.0, KRB_PRIV_ENC_PART)
+                    .unwrap()
+                    .decrypt(&message.krb_priv.0.enc_part.0.cipher.0.0)
                     .unwrap(),
             )
             .unwrap();

@@ -19,9 +19,9 @@ use picky_krb::crypto::CipherSuite;
 use rand::rngs::StdRng;
 use rand_core::Rng as _;
 
-use super::wrap::{aes_size, constant_time_eq};
 use secrecy::{ExposeSecret, SecretSlice};
 
+use crate::utils::constant_time_eq;
 use crate::{Error, ErrorKind};
 
 /// Upper bound on keys held by one Remote Credential Guard session.
@@ -67,9 +67,7 @@ impl KeyStore {
         role: KeyRole,
         rng: &mut StdRng,
     ) -> crate::Result<Vec<u8>> {
-        aes_size(&cipher_suite)?;
-
-        let key_size = cipher_suite.cipher().key_size();
+        let key_size = cipher_suite.key_generator().key_size();
         if key.expose_secret().len() != key_size {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
@@ -240,8 +238,8 @@ mod tests {
             let mut store = KeyStore::default();
             let mut rng = rng();
             let etype = i32::from(u8::from(&suite));
-            let service = vec![0x55; suite.cipher().key_size()];
-            let tgt = vec![0x66; suite.cipher().key_size()];
+            let service = vec![0x55; suite.key_generator().key_size()];
+            let tgt = vec![0x66; suite.key_generator().key_size()];
             assert_eq!(store.len(), 0);
             assert_eq!(
                 store.get(etype, &service, KeyRole::Service).err().unwrap().error_type,
@@ -314,11 +312,11 @@ mod tests {
                     let mut store = KeyStore::default();
                     let mut rng = rng();
                     let etype = i32::from(u8::from(&suite));
-                    let original = vec![0x31; suite.cipher().key_size()];
+                    let original = vec![0x31; suite.key_generator().key_size()];
                     let unrelated = store
                         .insert(
                             suite.clone(),
-                            SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
+                            SecretSlice::from(vec![0x11; suite.key_generator().key_size()]),
                             existing_role,
                             &mut rng,
                         )
@@ -342,10 +340,10 @@ mod tests {
                     assert_eq!(retained.role, existing_role);
                     assert_eq!(
                         store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
-                        vec![0x11; suite.cipher().key_size()]
+                        vec![0x11; suite.key_generator().key_size()]
                     );
 
-                    let distinct = vec![0x72; suite.cipher().key_size()];
+                    let distinct = vec![0x72; suite.key_generator().key_size()];
                     let next = store
                         .insert(suite.clone(), SecretSlice::from(distinct.clone()), new_role, &mut rng)
                         .unwrap();
@@ -367,11 +365,11 @@ mod tests {
                 let mut store = KeyStore::default();
                 let mut rng = rng();
                 let etype = i32::from(u8::from(&suite));
-                let original = vec![0x31; suite.cipher().key_size()];
+                let original = vec![0x31; suite.key_generator().key_size()];
                 let unrelated = store
                     .insert(
                         suite.clone(),
-                        SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
+                        SecretSlice::from(vec![0x11; suite.key_generator().key_size()]),
                         existing_role,
                         &mut rng,
                     )
@@ -404,7 +402,7 @@ mod tests {
                 );
                 assert_eq!(
                     store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
-                    vec![0x11; suite.cipher().key_size()]
+                    vec![0x11; suite.key_generator().key_size()]
                 );
                 if existing_role == KeyRole::Service {
                     assert_eq!(
@@ -413,7 +411,7 @@ mod tests {
                     );
                 }
 
-                let distinct = vec![0x72; suite.cipher().key_size()];
+                let distinct = vec![0x72; suite.key_generator().key_size()];
                 let next = store
                     .insert(suite.clone(), SecretSlice::from(distinct.clone()), new_role, &mut rng)
                     .unwrap();
@@ -430,7 +428,7 @@ mod tests {
                 let mut store = KeyStore::default();
                 let mut rng = rng();
                 let etype = i32::from(u8::from(&suite));
-                let original = vec![0x31; suite.cipher().key_size()];
+                let original = vec![0x31; suite.key_generator().key_size()];
                 let first = store
                     .insert(suite.clone(), SecretSlice::from(original.clone()), role, &mut rng)
                     .unwrap();
@@ -465,7 +463,7 @@ mod tests {
                 let mut prediction = rng();
                 let candidates: Vec<Vec<u8>> = (0..5)
                     .map(|_| {
-                        let mut value = vec![0; suite.cipher().key_size()];
+                        let mut value = vec![0; suite.key_generator().key_size()];
                         prediction.fill_bytes(&mut value);
                         value
                     })
@@ -479,7 +477,7 @@ mod tests {
                 let unrelated = store
                     .insert(
                         suite.clone(),
-                        SecretSlice::from(vec![0x11; suite.cipher().key_size()]),
+                        SecretSlice::from(vec![0x11; suite.key_generator().key_size()]),
                         existing_role,
                         &mut rng,
                     )
@@ -511,7 +509,7 @@ mod tests {
                 assert!(!store.contains_handle(&candidates[3]));
                 assert_eq!(
                     store.get(etype, &unrelated, existing_role).unwrap().key.expose_secret(),
-                    vec![0x11; suite.cipher().key_size()]
+                    vec![0x11; suite.key_generator().key_size()]
                 );
                 assert_eq!(
                     store.get(etype, &first, existing_role).unwrap().key.expose_secret(),
@@ -547,16 +545,6 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error_type, ErrorKind::InvalidParameter);
-
-        let err = store
-            .insert(
-                CipherSuite::Des3CbcSha1Kd,
-                SecretSlice::from(vec![0; 24]),
-                KeyRole::Service,
-                &mut rng,
-            )
-            .unwrap_err();
-        assert_eq!(err.error_type, ErrorKind::AlgorithmMismatch);
 
         let mut last_handle = Vec::new();
         for n in 0..MAX_KEYS {

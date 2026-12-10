@@ -1,5 +1,6 @@
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd, Resize};
+use ctutils::CtEq as _;
 use picky_krb::crypto::CipherSuite;
 use rand::rngs::StdRng;
 use rand_core::Rng as _;
@@ -36,8 +37,18 @@ pub(crate) fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
-pub(crate) fn generate_random_symmetric_key(cipher: &CipherSuite, rnd: &mut StdRng) -> Vec<u8> {
-    let key_size = cipher.cipher().key_size();
+/// Compares two byte strings in time that does not depend on their content.
+///
+/// The length is not protected: strings of different lengths are rejected at once.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    // UNTESTED: the running time does not depend on where the inputs differ.
+    // Otherwise, a peer that forges a keyed checksum could learn how many leading octets are right.
+    // When changing this, check that the replacement documents a constant-time comparison of byte slices.
+    a.ct_eq(b).to_bool()
+}
+
+pub(crate) fn generate_random_symmetric_key(cipher_suite: &CipherSuite, rnd: &mut StdRng) -> Vec<u8> {
+    let key_size = cipher_suite.key_generator().key_size();
     let mut key = vec![0; key_size];
     rnd.fill_bytes(&mut key);
 
@@ -401,7 +412,7 @@ fn reduce_vartime(n: &BoxedUint, p: &BoxedMontyParams) -> BoxedMontyForm {
 mod tests {
     use rstest::rstest;
 
-    use super::{map_keb_error_code_to_sspi_error, parse_target_name};
+    use super::{constant_time_eq, map_keb_error_code_to_sspi_error, parse_target_name};
     use crate::ErrorKind;
 
     // RFC 4556 §3.1 and §3.2.4: the errors of the PKINIT exchange.
@@ -437,5 +448,12 @@ mod tests {
         assert!(parse_target_name("/p10").is_err());
         assert!(parse_target_name("/").is_err());
         assert!(parse_target_name("").is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_compares_lengths_and_content() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 }

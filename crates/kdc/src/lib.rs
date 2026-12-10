@@ -140,7 +140,7 @@ pub(crate) const KDC_OPTION_ENC_TKT_IN_SKEY: usize = 28;
 /// Returns the cipher suite for the etype number from the network if the KDC issues keys of it.
 ///
 /// Only AES256 and AES128 (CTS-HMAC-SHA1-96) are issued, because [RFC 4120 §3.1.3](https://datatracker.ietf.org/doc/html/rfc4120#section-3.1.3) forbids weak session key etypes.
-/// The etype of untrusted data must be checked before decrypting with it, because unsupported ciphers (for example DES3 in `picky-krb`) panic on malformed input.
+/// The suites are listed explicitly so that a weaker suite added to `picky-krb` is not accepted.
 fn supported_cipher_suite(etype: &[u8]) -> Result<CipherSuite, KdcError> {
     CipherSuite::try_from(etype)
         .ok()

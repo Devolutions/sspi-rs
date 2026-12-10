@@ -10,6 +10,7 @@
 #![expect(clippy::panic, reason = "test helpers fail the test by panicking")]
 #![expect(clippy::large_enum_variant, reason = "test-only reply wrapper")]
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use kdc::config::{DomainUser, KerberosServer};
@@ -119,9 +120,8 @@ pub fn etype_byte(etype: usize) -> u8 {
 
 pub fn user_key(etype: &CipherSuite) -> Vec<u8> {
     etype
-        .cipher()
+        .key_generator()
         .generate_key_from_password(PASSWORD.as_bytes(), SALT.as_bytes())
-        .unwrap()
 }
 
 pub fn etype_list(etypes: &[CipherSuite]) -> Asn1SequenceOf<IntegerAsn1> {
@@ -178,7 +178,7 @@ pub fn enc_timestamp(etype: &CipherSuite, key: &[u8], client_time: OffsetDateTim
         pausec: Optional::from(None),
     })
     .unwrap();
-    let cipher = etype.cipher().encrypt(key, AS_REQ_TIMESTAMP, &plain).unwrap();
+    let cipher = etype.encryptor(key, AS_REQ_TIMESTAMP).unwrap().encrypt(&plain).unwrap();
 
     PaData {
         padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ENC_TIMESTAMP.to_vec())),
@@ -271,7 +271,7 @@ pub fn decrypt_as_rep_part(rep: &AsRep, key: &[u8]) -> EncKdcRepPart {
         .0
 }
 
-pub fn decrypt_tgs_rep_part(rep: &TgsRep, key: &[u8], key_usage: i32) -> EncKdcRepPart {
+pub fn decrypt_tgs_rep_part(rep: &TgsRep, key: &[u8], key_usage: NonZeroU32) -> EncKdcRepPart {
     let enc = &rep.0.enc_part.0;
     let plain = decrypt(&enc.etype.0.0, key, key_usage, &enc.cipher.0.0);
     picky_asn1_der::from_bytes::<ApplicationTag<EncKdcRepPart, ENC_TGS_REP_PART_TYPE>>(&plain)
@@ -285,11 +285,12 @@ pub fn decrypt_ticket(ticket: &Ticket, key: &[u8]) -> EncTicketPartInner {
     picky_asn1_der::from_bytes::<EncTicketPart>(&plain).unwrap().0
 }
 
-fn decrypt(etype: &[u8], key: &[u8], usage: i32, cipher: &[u8]) -> Vec<u8> {
+fn decrypt(etype: &[u8], key: &[u8], usage: NonZeroU32, cipher: &[u8]) -> Vec<u8> {
     CipherSuite::try_from(etype)
         .unwrap()
-        .cipher()
-        .decrypt(key, usage, cipher)
+        .decryptor(key, usage)
+        .unwrap()
+        .decrypt(cipher)
         .unwrap()
 }
 
@@ -364,12 +365,9 @@ impl Tgt {
             authorization_data: Optional::from(None),
         });
         let cipher = CipherSuite::Aes256CtsHmacSha196
-            .cipher()
-            .encrypt(
-                &self.krbtgt_key,
-                TICKET_REP,
-                &picky_asn1_der::to_vec(&enc_part).unwrap(),
-            )
+            .encryptor(&self.krbtgt_key, TICKET_REP)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&enc_part).unwrap())
             .unwrap();
 
         Ticket::from(TicketInner {
@@ -416,12 +414,9 @@ impl Tgt {
             authorization_data: Optional::from(None),
         });
         let cipher = CipherSuite::Aes256CtsHmacSha196
-            .cipher()
-            .encrypt(
-                auth_key,
-                TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
-                &picky_asn1_der::to_vec(&authenticator).unwrap(),
-            )
+            .encryptor(auth_key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&authenticator).unwrap())
             .unwrap();
 
         let ap_req = ApReq::from(ApReqInner {
@@ -461,21 +456,17 @@ pub fn padata_field(list: Vec<PaData>) -> Optional<Option<ExplicitContextTag3<As
 ///
 /// RFC 4120 (https://www.rfc-editor.org/rfc/rfc4120#section-7.5.1): key usage 6 is the PA-TGS-REQ authenticator checksum.
 pub fn checksum_of_body(etype: u8, key: &[u8], body: &KdcReqBody) -> Checksum {
-    let checksum_type = CipherSuite::try_from(&[etype][..]).unwrap().cipher().checksum_type();
+    let checksum_type = CipherSuite::try_from(&[etype][..]).unwrap().checksum_type();
     let value = checksum_type
-        .hasher()
-        .checksum(
-            key,
-            TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
-            &picky_asn1_der::to_vec(body).unwrap(),
-        )
-        .unwrap();
+        .hasher(key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM)
+        .unwrap()
+        .checksum(&picky_asn1_der::to_vec(body).unwrap());
 
     Checksum {
         cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(vec![
             u8::try_from(usize::from(checksum_type)).unwrap(),
         ])),
-        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(value)),
+        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(value.to_vec())),
     }
 }
 
