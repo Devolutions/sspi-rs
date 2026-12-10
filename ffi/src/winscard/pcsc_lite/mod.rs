@@ -375,6 +375,8 @@ fn load_pcsc_lite_symbols(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_pointer_width = "64")]
+    use std::mem::offset_of;
     use std::ptr;
 
     use winscard::winscard::{CurrentState, ReaderState};
@@ -390,6 +392,19 @@ mod tests {
             atr_len,
             atr: core::array::from_fn(|i| u8::try_from(i).expect("index fits in u8")),
         }
+    }
+
+    /// Returns the offsets of `szReader`, `pvUserData`, `dwCurrentState`, `dwEventState`, `cbAtr` and `rgbAtr`.
+    #[cfg(target_pointer_width = "64")]
+    fn reader_state_field_offsets() -> [usize; 6] {
+        [
+            offset_of!(ScardReaderState, sz_reader),
+            offset_of!(ScardReaderState, pv_user_data),
+            offset_of!(ScardReaderState, dw_current_state),
+            offset_of!(ScardReaderState, dw_event_state),
+            offset_of!(ScardReaderState, cb_atr),
+            offset_of!(ScardReaderState, rgb_atr),
+        ]
     }
 
     #[test]
@@ -426,7 +441,21 @@ mod tests {
             + 4 /* dwEventState */
             + 4 /* cbAtr */
             + 33 /* rgbAtr */;
-        assert_eq!(size_of::<super::ScardReaderState>(), expected);
+        assert_eq!(size_of::<ScardReaderState>(), expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reader_state_field_offsets_match_pcsc_framework() {
+        // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
+        assert_eq!(reader_state_field_offsets(), [0, 8, 16, 20, 24, 28]);
+    }
+
+    #[cfg(all(not(target_os = "macos"), target_pointer_width = "64"))]
+    #[test]
+    fn reader_state_field_offsets_match_64_bit_pcsc_lite() {
+        // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_READERSTATE
+        assert_eq!(reader_state_field_offsets(), [0, 8, 16, 24, 32, 40]);
     }
 
     #[cfg(target_os = "macos")]

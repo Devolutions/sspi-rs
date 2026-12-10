@@ -776,31 +776,89 @@ impl WinScardContext for SystemScardContext {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use std::ffi::{CStr, c_char, c_void};
+    use std::process::abort;
+    use std::ptr::null;
 
     use winscard::winscard::{CurrentState, ReaderState, WinScardContext};
 
     use super::SystemScardContext;
-    use crate::winscard::pcsc_lite::{ScardReaderState, initialize_pcsc_lite_api};
+    use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
+    use crate::winscard::pcsc_lite::{Dword, ScardContext, ScardReaderState, ScardStatus};
 
-    #[repr(C, packed)]
+    #[cfg(target_os = "macos")]
+    type NativeDword = u32;
+    #[cfg(not(target_os = "macos"))]
+    type NativeDword = std::ffi::c_ulong;
+
+    #[cfg_attr(target_os = "macos", repr(C, packed))]
+    #[cfg_attr(not(target_os = "macos"), repr(C))]
     #[derive(Clone, Copy)]
     struct NativeReaderState {
         reader: *const c_char,
         user_data: *mut c_void,
-        current_state: u32,
-        event_state: u32,
-        atr_len: u32,
+        current_state: NativeDword,
+        event_state: NativeDword,
+        atr_len: NativeDword,
         atr: [u8; 33],
     }
 
-    unsafe extern "system" fn release_context(_: i32) -> u32 {
+    unsafe extern "system" fn release_context(_: ScardContext) -> ScardStatus {
         0
     }
 
-    unsafe extern "system" fn get_status_change(_: i32, _: u32, states: *mut ScardReaderState, count: u32) -> u32 {
+    unsafe extern "system" fn unexpected_call() -> ScardStatus {
+        abort()
+    }
+
+    /// Builds a function table that does not need an installed pcsc-lite library.
+    fn fake_api() -> PcscLiteApiFunctionTable {
+        macro_rules! unexpected {
+            () => {{
+                #[expect(
+                    clippy::missing_transmute_annotations,
+                    reason = "the table field supplies the function type"
+                )]
+                // SAFETY: Both types are non-null function pointers, and the test never calls the resulting one.
+                unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> ScardStatus, _>(unexpected_call)
+                }
+            }};
+        }
+
+        PcscLiteApiFunctionTable {
+            SCardEstablishContext: unexpected!(),
+            SCardReleaseContext: release_context,
+            SCardConnect: unexpected!(),
+            SCardReconnect: unexpected!(),
+            SCardDisconnect: unexpected!(),
+            SCardBeginTransaction: unexpected!(),
+            SCardEndTransaction: unexpected!(),
+            SCardStatus: unexpected!(),
+            SCardGetStatusChange: get_status_change,
+            SCardControl: unexpected!(),
+            SCardGetAttrib: unexpected!(),
+            SCardSetAttrib: unexpected!(),
+            SCardTransmit: unexpected!(),
+            SCardListReaders: unexpected!(),
+            SCardListReaderGroups: unexpected!(),
+            SCardCancel: unexpected!(),
+            SCardIsValidContext: unexpected!(),
+
+            g_rgSCardT0Pci: null(),
+            g_rgSCardT1Pci: null(),
+            g_rgSCardRawPci: null(),
+        }
+    }
+
+    unsafe extern "system" fn get_status_change(
+        _: ScardContext,
+        _: Dword,
+        states: *mut ScardReaderState,
+        count: Dword,
+    ) -> ScardStatus {
         if count != 2 || size_of::<ScardReaderState>() != size_of::<NativeReaderState>() {
             return 0x8010_0004;
         }
@@ -835,10 +893,11 @@ mod tests {
     #[test]
     fn two_reader_status_changes_preserve_native_atrs() {
         // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
-        let mut api = initialize_pcsc_lite_api().expect("PCSC framework loads");
-        api.SCardGetStatusChange = get_status_change;
-        api.SCardReleaseContext = release_context;
-        let mut context = SystemScardContext { h_context: 1, api };
+        // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_READERSTATE
+        let mut context = SystemScardContext {
+            h_context: 1,
+            api: fake_api(),
+        };
         let mut states = [
             ReaderState {
                 reader_name: "SafeNet Token JC".into(),
