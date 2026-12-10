@@ -10,9 +10,7 @@ pub use ffi_types::sspi::{
 };
 use ffi_types::sspi::{SecWChar, SecurityStatus};
 use libc::c_void;
-#[cfg(any(target_os = "windows", feature = "tsssp"))]
-use secrecy::ExposeSecretMut;
-use secrecy::{ExposeSecret, SecretBox, SecretSlice};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretSlice};
 use sspi::utf16string::ZeroizedUtf16String;
 use sspi::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Utf16String, Utf16StringExt};
 #[cfg(feature = "scard")]
@@ -491,13 +489,21 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 #[cfg(feature = "scard")]
 const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
 
-/// Converts a UTF-8 password to UTF-16LE. The intermediate UTF-16 string is zeroized on drop.
+/// Converts a UTF-8 password to UTF-16LE without leaving unzeroized copies behind.
 fn password_to_utf16le(password: &SecretSlice<u8>) -> Result<SecretSlice<u8>> {
-    let utf16 = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(
-        password.expose_secret(),
-    )?)));
+    // Validation borrows the secret, so it makes no copy.
+    let password = std::str::from_utf8(password.expose_secret()).map_err(Error::from)?;
 
-    Ok(utf16.expose_secret().0.to_bytes_le().into())
+    // UNTESTED: The output is allocated once with its final size and kept in `SecretSlice` before it is filled,
+    // so no reallocation frees an unzeroed copy of a prefix of the secret.
+    // Keep the size exact and every intermediate buffer in a secret type when changing the encoding.
+    let mut utf16 = SecretSlice::from(vec![0_u8; password.encode_utf16().count() * size_of::<u16>()]);
+    let (code_units, _) = utf16.expose_secret_mut().as_chunks_mut::<{ size_of::<u16>() }>();
+    for (dst, code_unit) in code_units.iter_mut().zip(password.encode_utf16()) {
+        *dst = code_unit.to_le_bytes();
+    }
+
+    Ok(utf16)
 }
 
 /// Collects smart card credentials only if the smart card type is selected explicitly.
