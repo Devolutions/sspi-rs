@@ -9,30 +9,32 @@ pub fn install_default_crypto_provider_if_necessary() -> Result<(), ()> {
         static INSTALL: std::sync::OnceLock<Result<(), ()>> = std::sync::OnceLock::new();
 
         let result = INSTALL.get_or_init(|| {
-            // A crypto provider is already installed.
-            if let Some(_provider) = rustls::crypto::CryptoProvider::get_default() {
-                #[cfg(feature = "fips")]
-                return _provider.fips().then_some(()).ok_or(());
-
-                #[cfg(not(feature = "fips"))]
-                return Ok(());
-            }
-
             #[cfg(feature = "fips")]
             {
-                let provider = rustls::crypto::default_fips_provider();
-                if !provider.fips() {
-                    return Err(());
+                if rustls::crypto::CryptoProvider::get_default().is_none() {
+                    let provider = rustls::crypto::default_fips_provider();
+                    if !provider.fips() {
+                        return Err(());
+                    }
+
+                    // Another thread may install first, so validate the provider that won below.
+                    let _ = provider.install_default();
                 }
 
-                provider.install_default().map_err(|_| ())
+                rustls::crypto::CryptoProvider::get_default()
+                    .is_some_and(|provider| provider.fips())
+                    .then_some(())
+                    .ok_or(())
             }
 
             #[cfg(not(feature = "fips"))]
             {
-                rustls::crypto::aws_lc_rs::default_provider()
-                    .install_default()
-                    .map_err(|_| ())
+                if rustls::crypto::CryptoProvider::get_default().is_none() {
+                    // Another thread may install first; validate that provider below.
+                    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                }
+
+                rustls::crypto::CryptoProvider::get_default().map(|_| ()).ok_or(())
             }
         });
 
@@ -143,6 +145,34 @@ mod tests {
                 "--nocapture",
             ])
             .env(NON_FIPS_PROVIDER_CHILD, "1")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "isolated test process failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn fips_profile_accepts_preinstalled_fips_provider() {
+        const PREINSTALLED_FIPS_PROVIDER_CHILD: &str = "SSPI_TEST_PREINSTALLED_FIPS_PROVIDER_CHILD";
+
+        if std::env::var_os(PREINSTALLED_FIPS_PROVIDER_CHILD).is_some() {
+            rustls::crypto::default_fips_provider().install_default().unwrap();
+            assert_eq!(super::install_default_crypto_provider_if_necessary(), Ok(()));
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rustls::tests::fips_profile_accepts_preinstalled_fips_provider",
+                "--nocapture",
+            ])
+            .env(PREINSTALLED_FIPS_PROVIDER_CHILD, "1")
             .output()
             .unwrap();
 

@@ -202,6 +202,7 @@ pub type GeneratorAcceptSecurityContext<'a> =
 
 pub type GeneratorChangePassword<'a> = Generator<'a, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<()>>;
 
+#[cfg(feature = "kerberos")]
 pub(crate) type YieldPointLocal = YieldPoint<NetworkRequest, crate::Result<Vec<u8>>>;
 
 impl<'a, YieldType, ResumeType, OutType, ErrorType> From<Result<OutType, ErrorType>>

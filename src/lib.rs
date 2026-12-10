@@ -14,7 +14,8 @@
 //!
 //! Here is a quick example how to start working with the crate. This is the first stage of the client-server authentication performed on the client side.
 //!
-//! ```ignore
+//! ```rust
+//! # #[cfg(feature = "ntlm")] {
 //! use sspi::Sspi;
 //! use sspi::Username;
 //! use sspi::Ntlm;
@@ -54,10 +55,10 @@
 //!     .expect("InitializeSecurityContext resulted in error");
 //!
 //! println!("Initialized security context with result status: {:?}", result.status);
+//! # }
 //! ```
 
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
-#![cfg_attr(feature = "fips", allow(dead_code, unreachable_pub, unused_imports))]
 
 #[macro_use]
 extern crate tracing;
@@ -91,6 +92,7 @@ mod auth_identity;
 mod ber;
 #[cfg(any(feature = "ntlm", feature = "kerberos"))]
 mod crypto;
+#[cfg(feature = "kerberos")]
 mod dns;
 #[cfg(feature = "kerberos")]
 mod kdc;
@@ -201,6 +203,7 @@ use crate::builders::{
 pub type Result<T> = result::Result<T, Error>;
 pub type Luid = u64;
 
+#[cfg(feature = "ntlm")]
 const PACKAGE_ID_NONE: u16 = 0xFFFF;
 
 /// Retrieves information about a specified security package. This information includes credentials and contexts.
@@ -213,17 +216,18 @@ const PACKAGE_ID_NONE: u16 = 0xFFFF;
 /// # Example
 ///
 /// ```
+/// # #[cfg(feature = "ntlm")] {
 /// let package_info = sspi::query_security_package_info(sspi::SecurityPackageType::Ntlm)
 ///     .unwrap();
 /// println!("Package info:");
 /// println!("Name: {:?}", package_info.name);
 /// println!("Comment: {}", package_info.comment);
+/// # }
 /// ```
 ///
 /// # MSDN
 ///
 /// * [QuerySecurityPackageInfoW function](https://docs.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-querysecuritypackageinfow)
-#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<PackageInfo> {
     match package_type {
         #[cfg(feature = "ntlm")]
@@ -264,7 +268,6 @@ pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<
 /// # MSDN
 ///
 /// * [EnumerateSecurityPackagesW function](https://docs.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-enumeratesecuritypackagesw)
-#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 pub fn enumerate_security_packages() -> Result<Vec<PackageInfo>> {
     Ok(vec![
         #[cfg(feature = "negotiate")]
@@ -287,7 +290,6 @@ pub fn enumerate_security_packages() -> Result<Vec<PackageInfo>> {
 /// # MSDN
 ///
 /// * [SSPI.h](https://docs.microsoft.com/en-us/windows/win32/api/sspi/)
-#[cfg(any(feature = "ntlm", feature = "kerberos"))]
 pub trait Sspi
 where
     Self: Sized + SspiImpl,
@@ -310,6 +312,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     ///
@@ -327,6 +330,7 @@ where
     ///     .with_auth_data(&identity)
     ///     .execute(&mut ntlm)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -358,6 +362,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -394,6 +399,7 @@ where
     ///         .unwrap()
     ///         .resolve_to_result()
     ///         .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -424,6 +430,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -481,6 +488,7 @@ where
     ///     .with_output(&mut output_buffer)
     ///     .execute(&mut ntlm)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -505,6 +513,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -576,6 +585,7 @@ where
     /// let result = ntlm
     ///     .complete_auth_token(&mut output_buffer)
     ///     .unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -596,6 +606,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -681,6 +692,7 @@ where
     ///     .encrypt_message(sspi::EncryptionFlags::empty(), &mut msg_buffer).unwrap();
     ///
     /// println!("Encrypted: {:?}", msg_buffer[1].data());
+    /// # }
     /// ```
     ///
     /// # Returns
@@ -713,6 +725,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -798,6 +811,7 @@ where
     ///     .make_signature(0, &mut msg_buffer, 0).unwrap();
     ///
     /// println!("Data signature: {:?}", msg_buffer[0].data());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -819,6 +833,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -913,6 +928,7 @@ where
     ///     .unwrap();
     ///
     /// println!("Signature calculated and verified.");
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -936,6 +952,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     /// use sspi::builders::EmptyInitializeSecurityContext;
@@ -1030,6 +1047,7 @@ where
     ///     .unwrap();
     ///
     /// println!("Decrypted message: {:?}", msg_buffer[1].data());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1047,6 +1065,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let sizes = ntlm.query_context_sizes().unwrap();
@@ -1054,6 +1073,7 @@ where
     /// println!("Max signature: {}", sizes.max_signature);
     /// println!("Block: {}", sizes.block);
     /// println!("Security trailer: {}", sizes.security_trailer);
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1071,6 +1091,7 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// use sspi::Username;
     ///
@@ -1089,6 +1110,7 @@ where
     /// let names = ntlm.query_context_names().unwrap();
     /// println!("Username: {:?}", names.username.account_name());
     /// println!("Parts: {:?}", names.username.parts());
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1118,10 +1140,12 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let info = ntlm.query_context_package_info().unwrap();
     /// println!("Package name: {:?}", info.name);
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -1138,9 +1162,11 @@ where
     /// # Example
     ///
     /// ```
+    /// # #[cfg(feature = "ntlm")] {
     /// use sspi::Sspi;
     /// let mut ntlm = sspi::Ntlm::new();
     /// let cert_info = ntlm.query_context_package_info().unwrap();
+    /// # }
     /// ```
     ///
     /// # MSDN
@@ -2489,6 +2515,7 @@ impl From<getrandom::Error> for Error {
     }
 }
 
+#[cfg(feature = "ntlm")]
 impl From<rand::rngs::SysError> for Error {
     fn from(err: rand::rngs::SysError) -> Self {
         Self::new(ErrorKind::InternalError, format!("rand error: {:?}", err))

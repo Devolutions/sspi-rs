@@ -20,6 +20,9 @@ preserves the existing protocol surface and enables these positive protocol feat
 - `credssp-types` exposes crypto-neutral CredSSP `TSRequest` framing and delegated password
   credential encoding without enabling an authentication mechanism.
 
+Consumers that set `default-features = false` must now enable `all-ssps` or each SSP they use.
+This is a breaking feature-selection change.
+
 The optional component features retain their existing roles: `network_client` adds the built-in
 network client, `dns_resolver` adds KDC DNS discovery, `scard` adds smart-card logon, and `tsssp`
 adds the Windows native CredSSP replacement. They enable their required protocol features

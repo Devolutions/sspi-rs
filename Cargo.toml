@@ -96,7 +96,16 @@ all-ssps = ["credssp", "negotiate"]
 
 # Individual platform-independent SSP implementations.
 # Kerberos includes PKU2U/PKINIT and Remote Credential Guard, which also needs NTLM hashing.
-ntlm = ["dep:picky", "dep:crypto-mac", "dep:hmac", "dep:md-5", "dep:md4", "dep:sha1"]
+ntlm = [
+  "dep:picky",
+  "dep:crypto-mac",
+  "dep:hmac",
+  "dep:md-5",
+  "dep:md4",
+  "dep:rand",
+  "dep:rand_core",
+  "dep:sha1",
+]
 kerberos = [
   "ntlm",
   "dep:picky",
@@ -107,11 +116,12 @@ kerberos = [
   "dep:picky-krb",
   "dep:rsa",
   "dep:sha1",
+  "dep:sha2",
 ]
 pku2u = ["kerberos"]
 negotiate = ["kerberos", "pku2u"]
 credssp-types = []
-credssp = ["credssp-types", "negotiate"]
+credssp = ["credssp-types", "negotiate", "dep:sha2"]
 
 # Narrow AWS-LC FIPS TLS provider profile. Protocol implementations and Picky are unavailable.
 fips = ["credssp-types", "__rustls-used", "rustls/fips", "rustls/aws-lc-rs"]
@@ -134,12 +144,12 @@ __rustls-used = ["dep:rustls"]
 
 [dependencies]
 bitflags = "2.11"
-rand = "0.10"
-rand_core = "0.10"
+rand = { version = "0.10", optional = true }
+rand_core = { version = "0.10", optional = true }
 getrandom = "0.3"
 cfg-if = "1"
 sha1 = { version = "0.11", default-features = false, optional = true }
-sha2 = "0.11"
+sha2 = { version = "0.11", optional = true }
 num-derive = "0.5"
 num-traits = { version = "0.2", default-features = true }
 

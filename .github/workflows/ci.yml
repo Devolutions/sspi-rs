@@ -163,7 +163,7 @@ jobs:
         shell: pwsh
         run: |
           foreach ($feature in @('ntlm', 'kerberos', 'pku2u', 'negotiate', 'credssp-types', 'credssp')) {
-            cargo check -p sspi --no-default-features --features $feature
+            cargo check -p sspi --all-targets --no-default-features --features $feature
             if ($LASTEXITCODE -ne 0) { throw "feature '$feature' failed to compile" }
           }
 
@@ -174,13 +174,17 @@ jobs:
           $banned = @(
             'crypto-bigint',
             'crypto-mac',
+            'chacha20',
             'hmac',
             'md-5',
             'md4',
+            'p256',
             'picky',
             'picky-krb',
+            'rand',
             'rsa',
-            'sha1'
+            'sha1',
+            'sha2'
           )
           foreach ($crate in $banned) {
             if ($tree -match "(?m)^$([regex]::Escape($crate)) v") {

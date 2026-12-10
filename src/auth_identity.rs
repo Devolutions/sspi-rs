@@ -3,7 +3,9 @@ use std::ops::Not;
 
 #[cfg(feature = "kerberos")]
 use picky_krb::crypto::CipherSuite;
-use secrecy::{ExposeSecret, SecretBox, SecretSlice, SecretString};
+#[cfg(feature = "kerberos")]
+use secrecy::SecretSlice;
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 
 use crate::utf16string::ZeroizedUtf16String;
 use crate::{Error, Utf16String, Utf16StringExt};
@@ -208,6 +210,7 @@ impl Username {
         })
     }
 
+    #[cfg(feature = "kerberos")]
     pub(crate) fn new_qualified_down_level_logon_name(account_name: &str, netbios_domain_name: &str) -> Self {
         Self {
             value: format!("{netbios_domain_name}\\{account_name}"),
