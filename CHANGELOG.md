@@ -6,6 +6,289 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.24.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.1...sspi-v0.24.0)] - 2026-12-10
+
+### <!-- 1 -->Features
+
+- Honour DNS SRV port and fail over across multiple KDCs ([#698](https://github.com/Devolutions/sspi-rs/issues/698)) ([f43059048a](https://github.com/Devolutions/sspi-rs/commit/f43059048a0cbfe750467fa7f6f886d24ffcf325)) 
+
+  Kerberos clients resolved a single KDC and never failed over: the
+  Windows DNS SRV lookup read only the first record and hardcoded port 88,
+  krb5.conf parsing kept only the first `kdc =` line of a realm, and every
+  message of an exchange re-resolved the KDC independently, so round-robin
+  DNS could bounce one authentication between KDCs.
+  
+  - Honour the DNS SRV port on Windows by walking every record
+  `DnsQuery_W` returns, keeping the SRV ones and using their `wPort`.
+  - Add `detect_kdc_urls()`, which returns every candidate in resolution
+  order (`SSPI_KDC_URL_<REALM>`, krb5.conf, DNS SRV); `detect_kdc_url()`
+  keeps returning the first.
+  - Read every `kdc =` line of a realm from krb5.conf, one host per line
+  as the MIT documentation specifies.
+  - Try candidates in order and advance on any send error; any KDC reply,
+  including a KRB-ERROR, is returned as-is.
+  - Pin the KDC that answered for a realm for the rest of the exchange and
+  re-resolve only when it stops answering. A configured KDC URL stays the
+  sole candidate for the home realm; referral realms are always resolved.
+  
+  SRV priority and weight are not applied yet; see #787.
+
+- Ntlm: acceptor authenticates credentials ([#783](https://github.com/Devolutions/sspi-rs/issues/783)) ([fefd5d39a7](https://github.com/Devolutions/sspi-rs/commit/fefd5d39a7709af591e71aa80860a990e35eb792)) 
+
+- System-provided ECDH-based scard logon support ([#781](https://github.com/Devolutions/sspi-rs/issues/781)) ([6d82081224](https://github.com/Devolutions/sspi-rs/commit/6d82081224f4e6d449ad769142bac4284612cd3c)) 
+
+  Hi,
+  
+  I added a system-provided ECDH-based scard logon support in this PR.
+  
+  ---------
+
+- [**breaking**] Make `DEBUG` logging safe in production ([#792](https://github.com/Devolutions/sspi-rs/issues/792)) ([2f447436fe](https://github.com/Devolutions/sspi-rs/commit/2f447436fe6ff696aab9284bd18ab5f6410de5c1)) 
+
+  Hi,
+  
+  I made it safe to enable the `DEBUG` log level in production. Logging at
+  the `DEBUG` log level doesn't leak secrets, private keys, passwords, or
+  PIN codes.
+  
+  Notable changes:
+  
+  * Since we use secrets all over the codebase, I moved the `sspi::Secret`
+  type to a separate crate: `crates/secret`. Now `sspi`, `dpapi`,
+  `winscard`, and many other crates reuse the same `Secret` type
+  implementation.
+  
+  > [!WARNING]
+  > Do not enable `TRACE` log level in production. `TRACE` log level can
+  leak unencrypted data.
+  
+  ---------
+
+- [**breaking**] Kerberos: implement KDC certificate checks ([#794](https://github.com/Devolutions/sspi-rs/issues/794)) ([2cecf7f2da](https://github.com/Devolutions/sspi-rs/commit/2cecf7f2da2e6a18cb4c38fe2cba18f7b9eb3dc2)) 
+
+  Adds KDC certificate validation and verification. Now the KDC
+  certificate is checked for:
+  
+  * valid time period;
+  * valid signed data signature;
+  * the DH key is not expired;
+  * the certificate is verified using the CA cert. You can provide the CA
+  cert explicitly or load it from the system store.
+  
+  ## CA certificate
+  
+  You can configure the CA certificate requirement using the
+  `SSPI_SCARD_ENFORCE_CA` environment variable. If the
+  `SSPI_SCARD_ENFORCE_CA` environment variable is set to `1` or `true`,
+  the client must provide the CA cert manually via an environment variable
+  (`SSPI_SCARD_CA_CERT_DATA` or `SSPI_SCARD_CA_CERT_PATH`) or install it
+  in the system store.
+  
+  If `SSPI_SCARD_ENFORCE_CA` is not set, then the verification is
+  optional. `sspi-rs` will verify the KDC certificate using the CA
+  certificate if it is present. If it is not present or verification
+  fails, then `sspi-rs` will log a warning and continue.
+
+- [**breaking**] Emulated ECDH smart card logon support ([#793](https://github.com/Devolutions/sspi-rs/issues/793)) ([efb9a7d8e3](https://github.com/Devolutions/sspi-rs/commit/efb9a7d8e31a70489b9695a56e4335276b7aded1)) 
+
+  Adds emulated ECDH smart card logon support.
+  
+  An emulated ECDH smart card is different from an RSA-based one. The
+  Windows built-in Smart Card Minidriver does not support ECC. It supports
+  only RSA 1024 and RSA 2048. We cannot use the Windows built-in Smart
+  Card Minidriver for ECC.
+  
+  I found another solution: we can use the YubiKey Smart Card Minidriver.
+  The implemented approach expects the target machine (only the target
+  one) to have the YubiKey Smart Card Minidriver installed
+  (https://www.yubico.com/support/download/smart-card-drivers-tools/).
+  When our emulated smart card detects an EC private key, it will
+  automatically act as a YubiKey smart card.
+
+- [**breaking**] Align exchanges with RFC 4120 ([#795](https://github.com/Devolutions/sspi-rs/issues/795)) ([0d80ea0328](https://github.com/Devolutions/sspi-rs/commit/0d80ea0328aabc1990c7395503b29ef5b74d95b2)) 
+
+  Correct AS and TGS exchange behavior, including ticket encryption, reply
+  encryption, ticket flags, and validity times.
+  
+  Add broad tests for successful and rejected exchanges, plus a fuzz target
+  for KDC proxy messages.
+
+- Let the host app supply the HTTP transport ([#807](https://github.com/Devolutions/sspi-rs/issues/807)) ([3853c66b0e](https://github.com/Devolutions/sspi-rs/commit/3853c66b0e301525cc185b8400b0b5562f0fde39)) 
+
+  Adds `RustSspiSetHttpCallback`. When registered, `http://` and
+  `https://` requests made during SSPI calls, such as Kerberos KDC proxy
+  calls, go through the host application's callback instead of the
+  built-in rustls client. The host controls TLS, certificate trust and any
+  trust prompt, using its platform HTTP stack. Without a callback, or for
+  TCP and UDP, behaviour is unchanged.
+  
+  This fixes KDC proxy calls on Android, where `rustls-native-certs` has
+  no root store, without JNI, an AAR or a Kotlin dependency.
+
+### <!-- 4 -->Bug Fixes
+
+- Handle KDC_ERR_ETYPE_NOSUPP as KDC_ERR_PREAUTH_REQUIRED for smart card AS exchange ([#790](https://github.com/Devolutions/sspi-rs/issues/790)) ([27303f67da](https://github.com/Devolutions/sspi-rs/commit/27303f67da1f336980e453e2d70083e5a9e6c3f7)) 
+
+  ### Problem
+  
+  The KDC on Windows Server 2016 responds to the initial `AS-REQ` (without
+  pre-authentication data) with `KDC_ERR_ETYPE_NOSUPP` instead of expected
+  `KDC_ERR_PREAUTH_REQUIRED`.
+  
+  This error is misleading. If we ignore it and proceed with the next
+  `AS-REQ`, including `PA-PK-AS-REQ` and the default salt, the KDC
+  successfully processes the request and returns a `AS-REP`.
+  
+  ### Root cause
+  
+  This issue was introduced in
+  [a738671](https://github.com/Devolutions/sspi-rs/commit/[[a7386712984473147e9d94636859452b98a6fc8f](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f)](https://github.com/Devolutions/sspi-rs/commit/[a7386712984473147e9d94636859452b98a6fc8f](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))#diff-[[83760691e0de5bc289c19ba0b27f220ae2bce10c](https://github.com/Devolutions/sspi-rs/commit/83760691e0de5bc289c19ba0b27f220ae2bce10c)](https://github.com/Devolutions/sspi-rs/commit/[83760691e0de5bc289c19ba0b27f220ae2bce10c](https://github.com/Devolutions/sspi-rs/commit/83760691e0de5bc289c19ba0b27f220ae2bce10c))2d9744ef2da9b2e3b69b9b35R27-R31)
+  when IAKERB support was added.
+  The change restricted the accepted KDC error codes to
+  `KDC_ERR_PREAUTH_REQUIRED`. As a result, any other error code causes the
+  failure.
+  
+  Previously, `KDC_ERR_ETYPE_NOSUPP` was effectively ignored, so this
+  behavior did not cause a failure before the IAKERB implementation.
+  
+  ### Fix
+  
+  This PR adds workaround to accept `KDC_ERR_ETYPE_NOSUPP` when smart card
+  credentials are used, so that Kerberos authentication flow can proceed.
+
+- Keep secrets out of trace logs ([#789](https://github.com/Devolutions/sspi-rs/issues/789)) ([a53632acb1](https://github.com/Devolutions/sspi-rs/commit/a53632acb1bbc75e2e5d0a4260d40195bf09c321)) 
+
+  The password-change request recorded the new password as a span field,
+  and logged the KRB_PRIV sub-session key and plaintext, which contains
+  the new password.
+  The authenticator, which carries the sub-session key, was also recorded
+  by `generate_ap_req`, both as a span field and as plaintext.
+
+- Trust the system CA store on iOS for KDC proxy ([#800](https://github.com/Devolutions/sspi-rs/issues/800)) ([0ac2282061](https://github.com/Devolutions/sspi-rs/commit/0ac2282061d32380809caf20ab2c0767277c9803)) 
+
+  `rustls-native-certs` has no iOS loader, so on iOS it falls back to
+  reading CA files that do not exist and returns an empty root store.
+  Every server certificate is then rejected, so the HTTPS request to a KDC
+  proxy fails with `UnknownCA`, and Negotiate falls back to NTLM.
+  
+  On iOS, build the KDC proxy HTTP client with `rustls-platform-verifier`,
+  which verifies certificates through the operating system and honours CAs
+  installed through MDM or user profiles. Other targets keep the current
+  root loading.
+  
+  Android has the same empty root store and is not changed here, because
+  the platform verifier needs host-app JNI initialization.
+
+- Order SRV KDC candidates by RFC 2782 ([#798](https://github.com/Devolutions/sspi-rs/issues/798)) ([480bd0289f](https://github.com/Devolutions/sspi-rs/commit/480bd0289f3ee551ed5da50d51437fe4f7b8fcd1)) 
+
+  Implements DNS SRV records ordering as recommended in [RFC
+  2782](https://www.rfc-editor.org/info/rfc2782/).
+  A new records selection algorithm is covered with tests.
+
+- [**breaking**] Make Kerberos implementation RFC 4120 compliant ([#796](https://github.com/Devolutions/sspi-rs/issues/796)) ([c08cb603f5](https://github.com/Devolutions/sspi-rs/commit/c08cb603f518fe99971f751bf2fe75c01317880d)) 
+
+  * Correct selection of encryption type for pa-data and message enc part.
+  * Correct selection of encryption key in edge cases.
+  * Correct checks of nonces in Kerberos messages and key materials.
+  * Improved Kerberos options (ticket flags) handling.
+  * More RFC-compliant error codes.
+  * One authenticator cache for many acceptor contexts.
+
+- Preserve KDC failover in Negotiate ([#822](https://github.com/Devolutions/sspi-rs/issues/822)) ([2f7ed797b4](https://github.com/Devolutions/sspi-rs/commit/2f7ed797b47074c6ffca8b21d25ee998eca93385)) 
+
+  Negotiate treated the first auto-discovered KDC as an explicit override.
+  If that KDC timed out, Kerberos never tried the remaining candidates
+  before Negotiate fell back to NTLM.
+  
+  Pass the ordered home-realm candidates to the existing Kerberos failover
+  loop for password and smart-card logon. Reuse the answering KDC when the
+  authenticated reply confirms a canonical home realm. Explicit KDC and
+  proxy URLs remain pinned.
+
+- [**breaking**] Replace secret crate with secrecy ([#823](https://github.com/Devolutions/sspi-rs/issues/823)) ([b05eb3aa26](https://github.com/Devolutions/sspi-rs/commit/b05eb3aa2610fd8bc2fdc95d92909dd508a679c7)) 
+
+  Published crates (`sspi`, `winscard`, and `kdc`) cannot depend on an
+  unpublished workspace crate, and `secret` on crates.io belongs to an
+  unrelated package, which blocked crate releases.
+  
+  Remove `crates/secret` and adopt `secrecy` 0.10 (`SecretString`,
+  `SecretSlice<u8>`, and `SecretBox<T>`) across the workspace without
+  re-exporting `secrecy`.
+  Keep `SecretPrivateKey` in `winscard` (and re-export it from `sspi`
+  under `scard`) with redacted `Debug` and `ExposeSecret<PrivateKey>`
+  because `picky::key::PrivateKey` does not implement `Zeroize` and
+  derives an unredacted `Debug`.
+  Drop `PartialEq` and `Eq` on public secret-bearing credential and
+  configuration types, matching `secrecy`'s non-equatable design.
+
+- [**breaking**] Upgrade Picky and preserve PKU2U decoding ([#824](https://github.com/Devolutions/sspi-rs/issues/824)) ([9526c8bcbb](https://github.com/Devolutions/sspi-rs/commit/9526c8bcbbd84d5e599a2600909cf1ed545e04c4)) 
+
+### <!-- 6 -->Documentation
+
+- Allow approved intent edits ([#801](https://github.com/Devolutions/sspi-rs/issues/801)) ([46a3b0e671](https://github.com/Devolutions/sspi-rs/commit/46a3b0e671815826a9e14a35787db88cebe25afe)) 
+
+  Allow intent-file edits only when a human has approved the exact text
+  and its placement.
+  Preserve human control over every other change and require conflicts
+  with intent to be resolved by a human.
+
+- Allow upper case acronyms/protocol word to start a sentence ([#769](https://github.com/Devolutions/sspi-rs/issues/769)) ([56d3a6d720](https://github.com/Devolutions/sspi-rs/commit/56d3a6d720ca10ebc1c6cceb5062d6d2215b96e9)) 
+
+- Add Termalin to Projects using sspi-rs ([#817](https://github.com/Devolutions/sspi-rs/issues/817)) ([c2ccdc2d6c](https://github.com/Devolutions/sspi-rs/commit/c2ccdc2d6c0631363c3cd77d5d6bc9e803383473)) 
+
+  Adds Termalin to the "Projects using sspi-rs" list.
+  
+  Termalin (https://termal.in) is an SSH client for Windows, macOS, Linux,
+  iOS and Android that also opens Windows desktops over RDP. Its
+  Connector, a small agent that runs next to the desktops on the user's
+  network, does the RDP sign-in with `sspi` (CredSSP with NTLM, the same
+  way IronRDP's `CredsspSequence` does it). Termalin is also on IronRDP's
+  "Who uses IronRDP" list.
+  
+  Termalin is closed source, like Remote Desktop Manager on the same list.
+
+### <!-- 7 -->Build
+
+- Update reqwest to 0.13 and rustls to 0.23.48 ([#818](https://github.com/Devolutions/sspi-rs/issues/818)) ([c2cdd1518d](https://github.com/Devolutions/sspi-rs/commit/c2cdd1518d2ccc7a6d10d9ae92473f88d95f59a9)) 
+
+  reqwest 0.13 verifies certificates with the platform verifier by default
+  and renames the `rustls-tls-no-provider` feature to
+  `rustls-no-provider`. The `rustls-tls-native-roots` and
+  `rustls-tls-webpki-roots` features no longer exist and are dropped.
+  
+  This change also includes a build fix for the sspi-ffi tests on Windows.
+  `build.rs` was previously emiting `cargo:rustc-link-arg=/DEF:<merged
+  .def file>` which cargo applied to every artifact of the package,
+  including the test executables. On Windows the MSVC linker produced a
+  DLL instead of an exe for the `sspi-ffi` test executable. The sspi-ffi
+  build script now passes the module definition file to the cdylib link
+  only.
+  
+  
+  Certificates are now verified against the native roots only
+  (`tls_certs_only`) on every target except iOS. reqwest 0.13 otherwise
+  falls back to the platform verifier, which needs JVM initialization and
+  a packaged Kotlin helper on Android and would panic there.
+  
+  The lock refresh pulls in crypto-bigint 0.7.11, which deprecates
+  `BoxedUint::bits`. The dpapi-pdu callers use the identical `bit_width`.
+
+- [**breaking**] Remove the ring TLS backend ([#820](https://github.com/Devolutions/sspi-rs/issues/820)) ([c7d307694d](https://github.com/Devolutions/sspi-rs/commit/c7d307694da505be1dc0804b40696c5639a9539c)) 
+
+  Remove the `ring` feature from `sspi` and `sspi-ffi`. Crates that enable
+  it must switch to `aws-lc-rs`, which is the default and now the only
+  rustls crypto provider.
+  
+  The Android native build uses `aws-lc-rs` and installs `bindgen-cli`
+  because aws-lc-sys has pregenerated Android bindings for aarch64 only.
+  Miri runs without a crypto provider, as `aws-lc-rs` cannot run under it.
+
+### <!-- 99 -->Please Sort
+
+- Let keytab-only acceptor support Kerberos U2U ([#774](https://github.com/Devolutions/sspi-rs/issues/774)) ([4b56701e18](https://github.com/Devolutions/sspi-rs/commit/4b56701e18a8600617ae6c081473e7b997add2e6)) 
+
+
+
 ## [[0.23.1](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.0...sspi-v0.23.1)] - 2026-10-27
 
 ### <!-- 0 -->Security
