@@ -14,9 +14,11 @@ mod inner {
     //! The FFI tests should not care about returned data correctness but rather check
     //! for memory corruptions and memory leaks.
 
+    use std::cell::Cell;
     use std::ffi::CStr;
     use std::slice::from_raw_parts_mut;
 
+    use dpapi::gkdi::GkdiError;
     use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
     use dpapi_transport::{ProxyOptions, Transport};
     use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
@@ -24,10 +26,28 @@ mod inner {
     use url::Url;
     use uuid::Uuid;
 
+    thread_local! {
+        static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
+    pub(crate) fn fail_next_call_with_hresult(hresult: u32) {
+        NEXT_HRESULT_ERROR.set(Some(hresult));
+    }
+
+    fn take_hresult_error() -> Result<()> {
+        match NEXT_HRESULT_ERROR.take() {
+            Some(hresult) => Err(GkdiError::BadHresult(hresult).into()),
+            None => Ok(()),
+        }
+    }
+
     #[allow(clippy::extra_unused_type_parameters)]
     pub(crate) async fn n_crypt_unprotect_secret<T: Transport>(
         args: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
     ) -> Result<SecretSlice<u8>> {
+        take_hresult_error()?;
+
         if let Some(ProxyOptions {
             proxy,
             get_session_token,
@@ -49,6 +69,8 @@ mod inner {
     pub(crate) async fn n_crypt_protect_secret<T: Transport>(
         args: CryptProtectSecretArgs<'_, '_, '_>,
     ) -> Result<Vec<u8>> {
+        take_hresult_error()?;
+
         if let Some(ProxyOptions {
             proxy,
             get_session_token,
@@ -92,15 +114,22 @@ mod inner {
         println!("session id: {session_id:?}. destination: {destination:?}.");
 
         let session_token = b"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImN0eSI6IkFTU09DSUFUSU9OIn0.eyJkc3RfaHN0IjoidGNwOi8vMTkyLjE2OC4xLjEwMzoxMzUiLCJleHAiOjE3NDQ1MzQ5NTMsImpldF9haWQiOiIwY2I3M2Y3Yy0wZTA5LTRiNzAtYTVjMy1jMjBjY2IzMDJhYjAiLCJqZXRfYXAiOiJ1bmtub3duIiwiamV0X2NtIjoiZndkIiwiamV0X3JlYyI6Im5vbmUiLCJqdGkiOiJlYmNkNzhmMi0zMTlhLTRlM2UtOGZiOS02MjcyMTIzZTA1YWMiLCJuYmYiOjE3NDQ1MzEzNTN9.BEEaY2Mcm4ubdFBrugen7TEPW2PqxHj9Mi-DdP71C6vJ5YftpxGZns9KS4i_9ayPvpBRTyWW0YhLO1sUdGww6ePID0qP-IEYTY5rJ-pBRwX5eTtU4ci1hgxa2bcGOeWRJtX_Yg_rS49hgxYF1qMJL1CdoZbAx70656ygohQzEyeqOeto_ZpMxz2S_EMJyeXfJI-IgFrBnMvK-6iBLxc9xgc3TmGKdPefoAmlpV24OsyS9AT9U-gqlGpJ-DDAc7ZUvYyeaRG_JnEuBdvydtJyUDAvIvS73kPLAOHJfsOxXzu-izEOdaJQ8nIiSKcN_aKL_mSqSBN02zCiBuWbvAJP8EOlvqzuwRxB_zKpJNwS2fOQFhRd8L4dK034sajh3m485Zg-B5OwcmyPMAbmMpb2vyC9x5Gg9PcWN0ikHkILkNtPngsrt5r4rUTKo7h-KG4gMApfD38fmmIms01h_qh3btSDtf-ok-W8T6Sq0dJS6rhSmjhw5vJQVf_js3eRML1T5NbyGPmk6O9qKvaiGMNNgoVDawTDpCD2Sy9LTZTJajeX2vYkCI11neUkVeOxSCokOekhnVdqQVnWPfME10dtaTgDwBz-nmZg1tWAXcwouZFu2MZPLVH4xM7BqwoY8-Pmvuupr2ctOi8C9DfsKIPXmrbswdBSxKEd28HuZxDB2w8";
-        // SAFETY:
-        // - `token_buf` is guaranteed to be non-null due to the prior check.
-        // - The memory region `token_buf` points to is valid for reads of `token_len` elements.
-        unsafe { from_raw_parts_mut(token_buf, session_token.len()) }.copy_from_slice(session_token);
+        let required_len = Dword::try_from(session_token.len()).unwrap();
 
         // SAFETY: `token_len` is guaranteed to be non-null due to the prior check.
+        let capacity = unsafe { *token_len };
+        // SAFETY: `token_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *token_len = Dword::try_from(session_token.len()).unwrap();
+            *token_len = required_len;
         }
+        if capacity < required_len {
+            return crate::dpapi::NTE_BUFFER_TOO_SMALL;
+        }
+
+        // SAFETY:
+        // - `token_buf` is guaranteed to be non-null due to the prior check.
+        // - The memory region `token_buf` points to is valid for writes of `capacity` bytes, and the token fits into it.
+        unsafe { from_raw_parts_mut(token_buf, session_token.len()) }.copy_from_slice(session_token);
 
         0
     }

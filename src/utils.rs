@@ -48,7 +48,10 @@ pub(crate) fn map_keb_error_code_to_sspi_error(krb_error_code: u32) -> (ErrorKin
     use picky_krb::constants::error_codes::*;
 
     match krb_error_code {
-        KDC_ERR_NONE => (ErrorKind::Unknown, "No error".into()),
+        KDC_ERR_NONE => (
+            ErrorKind::InternalError,
+            "KRB-ERROR message carries no error code".into(),
+        ),
         KDC_ERR_NAME_EXP => (
             ErrorKind::InvalidParameter,
             "client's entry in database has expired".into(),
@@ -249,7 +252,7 @@ pub(crate) fn map_keb_error_code_to_sspi_error(krb_error_code: u32) -> (ErrorKin
             ErrorKind::NoAuthenticatingAuthority,
             "KDC did not respond to the IAKERB proxy".into(),
         ),
-        code => (ErrorKind::Unknown, format!("unknown Kerberos error: {code}")),
+        code => (ErrorKind::InternalError, format!("unknown Kerberos error: {code}")),
     }
 }
 
@@ -399,6 +402,7 @@ fn reduce_vartime(n: &BoxedUint, p: &BoxedMontyParams) -> BoxedMontyForm {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::{map_keb_error_code_to_sspi_error, parse_target_name};
@@ -421,6 +425,29 @@ mod tests {
             actual_description.contains(description),
             "`{actual_description}` must contain `{description}`"
         );
+    }
+
+    /// Returns `true` when the status has the HRESULT severity bit set, which marks a failure.
+    fn is_failure_status(status: u32) -> bool {
+        status & 0x8000_0000 != 0
+    }
+
+    // oracle: spec MS-ERREF §2.1 HRESULT
+    #[test]
+    fn kdc_err_none_maps_to_failure_status() {
+        let (error_kind, _) = map_keb_error_code_to_sspi_error(picky_krb::constants::error_codes::KDC_ERR_NONE);
+
+        assert!(is_failure_status(u32::from(error_kind)));
+    }
+
+    // oracle: spec MS-ERREF §2.1 HRESULT
+    #[test]
+    fn any_kerberos_error_code_maps_to_failure_status() {
+        proptest!(|(krb_error_code: u32)| {
+            let (error_kind, _) = map_keb_error_code_to_sspi_error(krb_error_code);
+
+            prop_assert!(is_failure_status(u32::from(error_kind)));
+        });
     }
 
     #[test]

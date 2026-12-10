@@ -5,6 +5,7 @@ mod network_client;
 mod session_token;
 
 use std::ffi::{CStr, c_void};
+use std::ptr::null_mut;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use dpapi::rpc::auth::AuthError;
@@ -12,7 +13,7 @@ use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
 use dpapi_transport::ProxyOptions;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use tokio::runtime::Builder;
 use url::Url;
 use uuid::Uuid;
@@ -22,9 +23,26 @@ use self::api::{n_crypt_protect_secret, n_crypt_unprotect_secret};
 // https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret#return-value
 const ERROR_SUCCESS: u32 = 0;
 const NTE_INVALID_PARAMETER: u32 = 0x80090027;
+const NTE_BUFFER_TOO_SMALL: u32 = 0x80090028;
 const NTE_INTERNAL_ERROR: u32 = 0x8009002d;
 const NTE_NO_MEMORY: u32 = 0x8009000e;
 const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x80070005;
+
+/// Returns `status` if it is a failure HRESULT, or [NTE_INTERNAL_ERROR] otherwise.
+///
+/// Error codes from the domain or KDC are untrusted, and one without the severity bit set would make a failed call
+/// look successful to a caller checking `FAILED(status)` or `status != ERROR_SUCCESS`.
+fn failure_status(status: u32) -> u32 {
+    const HRESULT_SEVERITY_ERROR: u32 = 0x8000_0000;
+
+    if status & HRESULT_SEVERITY_ERROR == 0 {
+        error!(status, "Error status is not a failure HRESULT");
+
+        NTE_INTERNAL_ERROR
+    } else {
+        status
+    }
+}
 
 /// Type that represents a function for obtaining the session token.
 ///
@@ -33,8 +51,15 @@ const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x80070005;
 /// Parameters:
 /// * `LpCUuid` is the session id.
 /// * `LpCStr` is the destination of the proxied connection.
-/// * `Lpbyte` is the session token buffer. It must be preallocated.
-/// * `LpDword` is the session token buffer length.
+/// * `LpByte` is the session token buffer, allocated by the caller.
+/// * `LpDword` is the session token length.
+///   On input, it is the buffer size in bytes.
+///   On output, it is the length of the UTF-8 session token written to the buffer, without a null terminator.
+///
+/// Returns 0 on success.
+/// When the token does not fit, the callback sets the length to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+/// It is then called once more with a buffer of that size, up to 65536 bytes.
+/// Any other value is a failure.
 type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
 
 /// Encrypts the secret using the DPAPI.
@@ -51,7 +76,7 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 ///
 /// * `secret` must be a non-null, properly-aligned pointer to the secret buffer, valid for reads of `secret_len` bytes.
 /// * `sid` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the SID.
-/// * `root_key` must be a valid, properly-aligned pointer to the root key UUID. This parameter is optional and can be NULL.
+/// * `root_key` must be a valid pointer to the root key UUID, which does not need to be aligned. This parameter is optional and can be NULL.
 /// * `server` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the target server hostname.
 /// * `username` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the username.
 /// * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
@@ -60,9 +85,14 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 /// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
 ///   This parameter can be NULL.
 /// * `get_session_token_fn` must be safe to call provided parameters are valid.
+///   It receives the buffer size in its `token_len` parameter and must not write past it.
+///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more with a buffer of that size, up to 65536 bytes.
 /// * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
+///
+/// On failure, `*blob` is set to NULL and `*blob_len` to 0 whenever both pointers are non-null.
 ///
 /// MSDN:
 /// * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
@@ -83,21 +113,34 @@ pub unsafe extern "system" fn DpapiProtectSecret(
     blob_len: *mut Dword,
 ) -> u32 {
     catch_panic! {
+        check_null!(blob);
+        check_null!(blob_len);
+
+        // Every error path below leaves the outputs defined, so a caller that frees them on failure stays sound.
+        // SAFETY: `blob` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *blob = null_mut();
+        }
+        // SAFETY: `blob_len` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *blob_len = 0;
+        }
+
         check_null!(secret);
         check_null!(sid);
         check_null!(server);
         check_null!(username);
         check_null!(password);
-        check_null!(blob);
-        check_null!(blob_len);
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
-        let secret =
+        // UNTESTED: The secret copy is wrapped in `SecretSlice` before any fallible step, so it is zeroed on every return path.
+        // Keep it wrapped from the moment it is copied when reordering the parameter parsing below.
+        let secret: SecretSlice<u8> =
             // SAFETY:
             // - `secret` is non-null and properly-aligned.
             // - The memory region `secret` points to is valid for reads of `secret_len` elements.
-            unsafe { from_raw_parts(secret, try_execute!(secret_len.try_into(), NTE_INVALID_PARAMETER)) }.to_owned();
+            unsafe { from_raw_parts(secret, try_execute!(secret_len.try_into(), NTE_INVALID_PARAMETER)) }.to_owned().into();
         let sid = try_execute!(
             // SAFETY:
             // - `sid` is guaranteed to be non-null due to the prior check.
@@ -108,8 +151,10 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         )
         .to_owned();
         let root_key_id = if !root_key.is_null() {
-            // SAFETY: `root_key` is guaranteed to be non-null due to the prior check.
-            let id = unsafe { *root_key };
+            // SAFETY:
+            // - `root_key` is guaranteed to be non-null due to the prior check.
+            // - `root_key` points to a valid UUID, which callers may place at an unaligned address in a packed structure.
+            let id = unsafe { root_key.read_unaligned() };
             let root_key = Uuid::from_fields(id.data1, id.data2, id.data3, &id.data4);
 
             Some(root_key)
@@ -132,7 +177,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             unsafe { CStr::from_ptr(username.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         );
-        let password = try_execute!(
+        // UNTESTED: The password copy is wrapped in `SecretString` at once, so it is zeroed on every return path.
+        let password: SecretString = try_execute!(
             // SAFETY:
             // - `password` is guaranteed to be non-null due to the prior check.
             // - The memory region `password` contains a valid null-terminator at the end of string.
@@ -140,7 +186,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             unsafe { CStr::from_ptr(password.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         )
-        .to_owned();
+        .to_owned()
+        .into();
         let client_computer_name = if !computer_name.is_null() {
             Some(
                 try_execute!(
@@ -187,13 +234,13 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         let blob_data = try_execute!(
             runtime.block_on(n_crypt_protect_secret::<NativeTransport>(
                 CryptProtectSecretArgs {
-                    data: secret.into(),
+                    data: secret,
                     sid,
                     root_key_id,
                     server,
                     proxy,
                     username,
-                    password: password.into(),
+                    password,
                     client_computer_name,
                     network_client: &mut network_client,
                     kerberos_config: None,
@@ -206,6 +253,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             error!("Output DPAPI blob is empty");
             return NTE_INTERNAL_ERROR;
         }
+        // Converted before the allocation, so no error path after it leaves `*blob` pointing to the allocation.
+        let blob_data_len = try_execute!(blob_data.len().try_into(), NTE_INTERNAL_ERROR);
 
         // SAFETY: Memory allocation is safe.
         let blob_buf = unsafe { libc::malloc(blob_data.len()).cast::<u8>() };
@@ -227,7 +276,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 
         // SAFETY: `blob_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *blob_len = try_execute!(blob_data.len().try_into(), NTE_INTERNAL_ERROR);
+            *blob_len = blob_data_len;
         }
 
         ERROR_SUCCESS
@@ -255,9 +304,14 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
 ///   This parameter can be NULL.
 /// * `get_session_token_fn` must be safe to call provided parameters are valid.
+///   It receives the buffer size in its `token_len` parameter and must not write past it.
+///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more with a buffer of that size, up to 65536 bytes.
 /// * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
+///
+/// On failure, `*secret` is set to NULL and `*secret_len` to 0 whenever both pointers are non-null.
 ///
 /// MSDN:
 /// * [NCryptUnprotectSecret function (ncryptprotect.h)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptunprotectsecret).
@@ -280,12 +334,23 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     secret_len: *mut Dword,
 ) -> u32 {
     catch_panic! {
+        check_null!(secret);
+        check_null!(secret_len);
+
+        // Every error path below leaves the outputs defined, so a caller that frees them on failure stays sound.
+        // SAFETY: `secret` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *secret = null_mut();
+        }
+        // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
+        unsafe {
+            *secret_len = 0;
+        }
+
         check_null!(blob);
         check_null!(server);
         check_null!(username);
         check_null!(password);
-        check_null!(secret);
-        check_null!(secret_len);
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -309,7 +374,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             unsafe { CStr::from_ptr(username.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         );
-        let password = try_execute!(
+        // UNTESTED: The password copy is wrapped in `SecretString` at once, so it is zeroed on every return path.
+        let password: SecretString = try_execute!(
             // SAFETY:
             // - `password` is guaranteed to be non-null due to the prior check.
             // - The memory region `password` contains a valid null-terminator at the end of string.
@@ -317,7 +383,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             unsafe { CStr::from_ptr(password.cast()) }.to_str(),
             NTE_INVALID_PARAMETER
         )
-        .to_owned();
+        .to_owned()
+        .into();
         let client_computer_name = if !computer_name.is_null() {
             Some(
                 try_execute!(
@@ -367,7 +434,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                     server,
                     proxy,
                     username,
-                    password: password.into(),
+                    password,
                     client_computer_name,
                     kerberos_config: None,
                     network_client: &mut network_client
@@ -376,9 +443,13 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         let secret_data = match secret_data_result {
             Ok(secret_data) => secret_data,
             Err(Error::Auth(AuthError::Sspi(sspi_error))) => {
-                return u32::from(sspi_error.error_type)
+                error!(error = %sspi_error, "Authentication failed");
+                return failure_status(u32::from(sspi_error.error_type));
             },
-            Err(Error::Gkdi(dpapi::gkdi::GkdiError::BadHresult(hresult))) => { return hresult },
+            Err(Error::Gkdi(dpapi::gkdi::GkdiError::BadHresult(hresult))) => {
+                error!(hresult, "GetKey call failed");
+                return failure_status(hresult);
+            },
             Err(Error::Gkdi(dpapi::gkdi::GkdiError::IsNotAuthorized)) => { return HRESULT_ERROR_ACCESS_DENIED },
             Err(err) => {
                 error!(%err, "an error occurred");
@@ -390,6 +461,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             error!("Decrypted secret is empty.");
             return NTE_INTERNAL_ERROR;
         }
+        // Converted before the allocation, so no error path after it leaves `*secret` pointing to the allocation.
+        let secret_data_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
 
         // SAFETY: Memory allocation is safe.
         let secret_buf = unsafe { libc::malloc(secret_data.expose_secret().len()).cast::<u8>() };
@@ -411,7 +484,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
         // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *secret_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
+            *secret_len = secret_data_len;
         }
 
         ERROR_SUCCESS
@@ -420,15 +493,20 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
 /// Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
 ///
+/// Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
+/// so a caller can free the outputs after a failure, which sets them to NULL.
+///
 /// # Safety
 ///
-/// The `data` parameter must be a non-null, valid pointer to the memory allocated by the [DpapiProtectSecret] or
+/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
 /// [DpapiUnprotectSecret] functions.
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
     catch_panic! {
-        check_null!(buf);
+        if buf.is_null() {
+            return ERROR_SUCCESS;
+        }
 
         // SAFETY: `buf` is allocated by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions.
         unsafe {
@@ -450,7 +528,7 @@ mod tests {
     //!
     //! They check only the FFI layer, not the correctness of the DPAPI functions.
 
-    use std::ptr::{null, null_mut};
+    use std::ptr::{NonNull, null, null_mut};
 
     use super::*;
 
@@ -510,6 +588,176 @@ mod tests {
 
         unsafe { DpapiFree(blob) };
         unsafe { DpapiFree(decrypted_secret) };
+    }
+
+    /// Calls `DpapiUnprotectSecret` with outputs pre-set to garbage and returns the status and outputs.
+    fn unprotect_failing_with_hresult(hresult: u32) -> (u32, LpByte, Dword) {
+        let blob = b"DPAPI_blob";
+        let blob_len: u32 = blob.len().try_into().expect("blob length must fit into u32");
+        let mut secret: LpByte = NonNull::dangling().as_ptr();
+        let mut secret_len = Dword::MAX;
+
+        api::fail_next_call_with_hresult(hresult);
+        let status = unsafe {
+            DpapiUnprotectSecret(
+                blob.as_ptr(),
+                blob_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+
+        (status, secret, secret_len)
+    }
+
+    // oracle: spec MS-ERREF §2.1 HRESULT
+    #[test]
+    fn unprotect_secret_never_reports_success_for_server_success_hresult() {
+        for (name, hresult) in [("S_OK", 0), ("S_FALSE", 1)] {
+            let (status, secret, secret_len) = unprotect_failing_with_hresult(hresult);
+
+            assert!(status & 0x8000_0000 != 0, "{name}: status {status:#x} is not a failure");
+            assert!(secret.is_null(), "{name}: secret is not NULL");
+            assert_eq!(secret_len, 0, "{name}: secret length is not 0");
+        }
+    }
+
+    #[test]
+    fn protect_secret_clears_outputs_on_error() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        api::fail_next_call_with_hresult(HRESULT_ERROR_ACCESS_DENIED);
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        assert_ne!(status, ERROR_SUCCESS);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
+    }
+
+    #[test]
+    fn protect_secret_clears_outputs_when_an_input_is_null() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                null(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        // oracle: NCryptProtectSecret documentation, NTE_INVALID_PARAMETER: "One or more parameters are not valid."
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
+    }
+
+    #[test]
+    fn unprotect_secret_clears_outputs_when_an_input_is_null() {
+        let mut secret: LpByte = NonNull::dangling().as_ptr();
+        let mut secret_len = Dword::MAX;
+
+        let status = unsafe {
+            DpapiUnprotectSecret(
+                null(),
+                0,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+
+        // oracle: NCryptUnprotectSecret documentation, NTE_INVALID_PARAMETER: "One or more parameters are not valid."
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+        assert!(secret.is_null());
+        assert_eq!(secret_len, 0);
+    }
+
+    #[test]
+    fn free_accepts_null() {
+        // oracle: LocalFree documentation: "If the hMem parameter is NULL, LocalFree ignores the parameter".
+        assert_eq!(unsafe { DpapiFree(null()) }, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn protect_secret_accepts_unaligned_root_key() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let root_key = ffi_types::Uuid {
+            data1: 0x0102_0304,
+            data2: 0x0506,
+            data3: 0x0708,
+            data4: [9, 10, 11, 12, 13, 14, 15, 16],
+        };
+        // The GUID is placed one byte past an aligned address, as in a packed caller structure.
+        #[repr(C, align(4))]
+        struct AlignedBuf([u8; size_of::<ffi_types::Uuid>() + 1]);
+        let mut root_key_buf = AlignedBuf([0; size_of::<ffi_types::Uuid>() + 1]);
+        let unaligned_root_key = root_key_buf.0[1..].as_mut_ptr().cast::<ffi_types::Uuid>();
+        unsafe { unaligned_root_key.write_unaligned(root_key) };
+        let mut blob: LpByte = null_mut();
+        let mut blob_len = 0;
+
+        let status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                unaligned_root_key,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+
+        assert_eq!(status, ERROR_SUCCESS);
+        unsafe { DpapiFree(blob) };
     }
 
     #[test]
