@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.5.0](https://github.com/Devolutions/sspi-rs/compare/winscard-v0.4.1...winscard-v0.5.0)] - 2026-12-10
+
+### <!-- 0 -->Security
+
+- Redact secrets from `DEBUG` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792))
+
+### <!-- 1 -->Features
+
+- Support emulated ECDH smart-card logon; the target Windows server must have the YubiKey Smart Card Minidriver installed. ([#793](https://github.com/Devolutions/sspi-rs/issues/793))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Smart-card credentials use `secrecy` 0.10 for PINs and `SecretPrivateKey` for private keys. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
+- [**breaking**] Update `picky` to `=7.0.0-rc.31`; callers passing Picky keys to smart-card APIs must use the matching version. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
+
+
+
 ## [[0.4.1](https://github.com/Devolutions/sspi-rs/compare/winscard-v0.4.0...winscard-v0.4.1)] - 2026-10-27
 
 ### <!-- 0 -->Security

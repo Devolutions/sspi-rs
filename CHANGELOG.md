@@ -6,6 +6,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.24.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.1...sspi-v0.24.0)] - 2026-12-10
+
+### <!-- 0 -->Security
+
+- Redact secrets from `DEBUG` logs and remove passwords and keys from affected `TRACE` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792), [#789](https://github.com/Devolutions/sspi-rs/issues/789))
+- [**breaking**] Validate KDC certificates during smart-card authentication.
+  An explicitly supplied CA must verify the certificate; otherwise, verification uses the system store and logs a warning on failure by default.
+  For the FFI, provide a CA through `SSPI_SCARD_CA_CERT_DATA` or `SSPI_SCARD_CA_CERT_PATH`, or set `SSPI_SCARD_ENFORCE_CA` to `1` or `true` to require system-store verification. ([#794](https://github.com/Devolutions/sspi-rs/issues/794))
+
+### <!-- 1 -->Features
+
+- Discover multiple KDCs, honor DNS SRV ports and priority/weight, and fail over when a KDC is unreachable.
+  The responding KDC remains pinned for the exchange unless it stops responding. ([#698](https://github.com/Devolutions/sspi-rs/issues/698), [#798](https://github.com/Devolutions/sspi-rs/issues/798), [#822](https://github.com/Devolutions/sspi-rs/issues/822))
+- Add `detect_kdc_urls` to return all discovered KDC candidates; `detect_kdc_url` still returns the first. ([#698](https://github.com/Devolutions/sspi-rs/issues/698))
+- Authenticate credentials on the NTLM acceptor. ([#783](https://github.com/Devolutions/sspi-rs/issues/783))
+- Support ECDH smart-card logon with system-provided and emulated cards.
+  Emulated cards require the YubiKey Smart Card Minidriver on the target Windows server. ([#781](https://github.com/Devolutions/sspi-rs/issues/781), [#793](https://github.com/Devolutions/sspi-rs/issues/793))
+- Support Kerberos U2U with a keytab-only acceptor. ([#774](https://github.com/Devolutions/sspi-rs/issues/774))
+- Add the FFI `RustSspiSetHttpCallback` to use the host application's HTTP transport for KDC proxy requests.
+  Without a callback, the built-in transport remains in use. ([#807](https://github.com/Devolutions/sspi-rs/issues/807))
+
+### <!-- 4 -->Bug Fixes
+
+- Fix smart-card authentication against Windows Server 2016 KDCs that return `KDC_ERR_ETYPE_NOSUPP` during pre-authentication. ([#790](https://github.com/Devolutions/sspi-rs/issues/790))
+- Trust the system CA store for KDC proxy connections on iOS. ([#800](https://github.com/Devolutions/sspi-rs/issues/800))
+- [**breaking**] Correct Kerberos exchange encryption, ticket flags, validity times, nonce checks, and error handling to better align with RFC 4120. ([#795](https://github.com/Devolutions/sspi-rs/issues/795), [#796](https://github.com/Devolutions/sspi-rs/issues/796))
+- Preserve PKU2U message decoding with the updated Picky dependencies. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Public secret-bearing APIs use `secrecy` 0.10 types; secret-bearing credential and configuration types no longer implement `PartialEq` or `Eq`.
+  Smart-card private keys use `SecretPrivateKey`. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
+- [**breaking**] Update `picky` to `=7.0.0-rc.31`; callers passing Picky keys or certificates must use the matching version. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
+- [**breaking**] Remove the `ring` feature from `sspi` and `sspi-ffi`; use the default `aws-lc-rs` TLS provider instead. ([#820](https://github.com/Devolutions/sspi-rs/issues/820))
+- Update `reqwest` to 0.13 and `rustls` to 0.23.48. ([#818](https://github.com/Devolutions/sspi-rs/issues/818))
+
+
+
 ## [[0.23.1](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.0...sspi-v0.23.1)] - 2026-10-27
 
 ### <!-- 0 -->Security

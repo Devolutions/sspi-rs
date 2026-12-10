@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.2.0](https://github.com/Devolutions/sspi-rs/compare/kdc-v0.1.2...kdc-v0.2.0)] - 2026-12-10
+
+### <!-- 0 -->Security
+
+- Redact secrets from `DEBUG` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] Correct AS and TGS exchange encryption, ticket flags, and validity times to better align with RFC 4120. ([#795](https://github.com/Devolutions/sspi-rs/issues/795))
+
+### <!-- 7 -->Build
+
+- [**breaking**] `DomainUser` and `KerberosServer` use `secrecy` 0.10 for passwords and keys and no longer implement `PartialEq` or `Eq`. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
+
+
+
 ## [[0.1.2](https://github.com/Devolutions/sspi-rs/compare/kdc-v0.1.1...kdc-v0.1.2)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes
