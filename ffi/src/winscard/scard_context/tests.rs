@@ -170,3 +170,46 @@ fn card_type_provider_name_w_is_null_terminated() {
     // SAFETY: `context` is a valid context handle.
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
 }
+
+/// Returns the status of `SCardListReadersA` for `context`.
+fn list_readers_status(context: ScardContext) -> u32 {
+    let mut readers = [0_u8; 64];
+    let mut readers_len = 64;
+
+    // SAFETY: `SCardListReadersA` accepts any `context` value, and `readers` holds `readers_len` bytes.
+    unsafe { SCardListReadersA(context, null(), readers.as_mut_ptr().cast(), &mut readers_len) }
+}
+
+/// A released context handle stays invalid after a new context is established, so it never reaches another context.
+#[test]
+fn released_context_handle_is_rejected() {
+    let released = establish_test_context();
+    // SAFETY: `released` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(released) });
+    let live = establish_test_context();
+
+    // SAFETY: `SCardIsValidContext` and `SCardReleaseContext` accept any handle value.
+    let (is_valid_status, release_status) = unsafe { (SCardIsValidContext(released), SCardReleaseContext(released)) };
+    // oracle: SCardIsValidContext and SCardReleaseContext documentation: an invalid `hContext` returns ERROR_INVALID_HANDLE.
+    assert_eq!(
+        (ERROR_INVALID_HANDLE, ERROR_INVALID_HANDLE),
+        (is_valid_status, release_status)
+    );
+    // oracle: smart card return values, SCARD_E_INVALID_HANDLE: "The supplied handle was not valid."
+    assert_eq!(u32::from(ErrorKind::InvalidHandle), list_readers_status(released));
+
+    // SAFETY: `live` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(live) });
+}
+
+/// A context handle value that `SCardEstablishContext` never returned must not be dereferenced.
+#[test]
+fn forged_context_handle_is_rejected() {
+    let forged = ScardContext::MAX;
+
+    // oracle: smart card return values, SCARD_E_INVALID_HANDLE: "The supplied handle was not valid."
+    assert_eq!(u32::from(ErrorKind::InvalidHandle), list_readers_status(forged));
+    // SAFETY: `SCardReleaseContext` accepts any handle value.
+    // oracle: SCardReleaseContext documentation: an invalid `hContext` returns ERROR_INVALID_HANDLE.
+    assert_eq!(ERROR_INVALID_HANDLE, unsafe { SCardReleaseContext(forged) });
+}

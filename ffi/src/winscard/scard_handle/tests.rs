@@ -48,3 +48,19 @@ fn io_request_without_room_for_pci_is_rejected() {
     assert_eq!(ErrorKind::InsufficientBuffer, err.error_kind);
     assert_eq!(8, request.cb_pci_length);
 }
+
+/// A card handle value passed where a context is expected must not resolve to an unrelated context with the same value.
+#[test]
+fn context_and_card_handle_values_are_distinct() {
+    let mut contexts = HandleRegistry::<u8>::new();
+    let mut cards = HandleRegistry::<u8>::new();
+
+    let context = contexts.register(0).unwrap();
+    let card = cards.register(0).unwrap();
+
+    assert_ne!(context, card);
+    assert!(contexts.get(card).is_err());
+
+    drop(contexts.remove(context));
+    drop(cards.remove(card));
+}

@@ -2,7 +2,6 @@
 mod tests;
 
 use std::ffi::CStr;
-use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 use ffi_types::winscard::{
@@ -18,10 +17,10 @@ use winscard::winscard::{AttributeId, Protocol, ScardConnectData, ShareMode};
 use winscard::{Error, ErrorKind, WinScardResult};
 
 use super::buf_alloc::{build_buf_request_type, build_buf_request_type_wide, save_out_buf, save_out_buf_wide};
-use crate::utils::into_raw_ptr;
 use crate::winscard::scard_handle::{
     WinScardHandle, copy_io_request_to_scard_io_request, raw_scard_context_handle_to_scard_context_handle,
-    raw_scard_handle_to_scard_handle, scard_context_to_winscard_context, scard_handle_to_winscard,
+    raw_scard_handle_to_scard_handle, register_scard, release_scard, scard_context_to_winscard_context,
+    scard_handle_to_winscard,
 };
 
 /// # Safety
@@ -50,15 +49,15 @@ unsafe fn connect(
     let share_mode = dw_share_mode.try_into()?;
     let protocol = Protocol::from_bits(dw_preferred_protocols);
 
-    // SAFETY: `context` is a valid context handle.
+    // SAFETY: `context` is not released during this call.
     let scard_context = unsafe { scard_context_to_winscard_context(context)? };
     let ScardConnectData { handle, protocol } = scard_context.connect(reader_name, share_mode, protocol)?;
 
     let scard = WinScardHandle::new(handle, context);
 
-    let raw_card_handle: ScardHandle = into_raw_ptr(scard).expose_provenance();
+    let raw_card_handle = register_scard(scard)?;
 
-    // SAFETY: `context` is a valid context handle.
+    // SAFETY: `context` is not released during this call.
     let context = unsafe { raw_scard_context_handle_to_scard_context_handle(context) }?;
     context.add_scard(raw_card_handle)?;
 
@@ -84,6 +83,7 @@ unsafe fn connect(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader` must be a non-null pointer to a valid, null-terminated C string.
 /// - `ph_card` must be a properly-aligned pointer, valid for writes.
 /// - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
@@ -141,6 +141,7 @@ pub unsafe extern "system" fn SCardConnectA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader` must be a properly-aligned, non-null pointer to a valid, null-terminated wide character string (UTF-16).
 /// - `ph_card` must be a properly-aligned pointer, valid for writes.
 /// - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
@@ -199,7 +200,8 @@ pub unsafe extern "system" fn SCardConnectW(
 ///
 /// # Safety
 ///
-/// - `context` must be a valid raw scard context handle.
+/// - `handle` must be a valid raw scard handle.
+/// - `handle` must not be released by another thread during this call.
 /// - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardReconnect"))]
 #[instrument(ret)]
@@ -219,7 +221,7 @@ pub unsafe extern "system" fn SCardReconnect(
     let initialization = try_execute!(dw_initialization.try_into(), ErrorKind::InvalidParameter);
 
     let scard = try_execute!(
-        // SAFETY: `context` is a valid context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
     let active_protocol = try_execute!(scard.reconnect(share_mode, protocol, initialization));
@@ -239,7 +241,8 @@ pub unsafe extern "system" fn SCardReconnect(
 ///
 /// # Safety
 ///
-/// The `handle` must be a valid raw scard context handle.
+/// Any `handle` value is accepted: zero, a released, or a never issued handle fails with `SCARD_E_INVALID_HANDLE`.
+/// `handle` and its context must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardDisconnect"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
@@ -247,7 +250,7 @@ pub unsafe extern "system" fn SCardDisconnect(handle: ScardHandle, dw_dispositio
     check_handle!(handle);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { raw_scard_handle_to_scard_handle(handle) }
     );
     try_execute!(
@@ -256,16 +259,17 @@ pub unsafe extern "system" fn SCardDisconnect(handle: ScardHandle, dw_dispositio
             .disconnect(try_execute!(dw_disposition.try_into(), ErrorKind::InvalidParameter))
     );
 
-    let context = try_execute!(scard.context());
+    let context = try_execute!(
+        // SAFETY: `handle` and its context are not released by another thread during this call.
+        unsafe { scard.context() }
+    );
     if !context.remove_scard(handle) {
         warn!(?handle, "ScardHandle does not belong to its context");
 
         return ErrorKind::InvalidHandle.into();
     }
 
-    // SAFETY: `handle` was created by `Box::into_raw` in `connect` and owned by its context until
-    // `remove_scard` above, so it is freed exactly once here.
-    drop(unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<WinScardHandle>(handle)) });
+    release_scard(handle);
     info!(?handle, "Successfully disconnected");
 
     ErrorKind::Success.into()
@@ -278,6 +282,7 @@ pub unsafe extern "system" fn SCardDisconnect(handle: ScardHandle, dw_dispositio
 /// # Safety
 ///
 /// The `handle` must be a valid raw scard context handle.
+/// `handle` and its context must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardBeginTransaction"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
@@ -285,7 +290,7 @@ pub unsafe extern "system" fn SCardBeginTransaction(handle: ScardHandle) -> Scar
     check_handle!(handle);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
 
@@ -302,6 +307,7 @@ pub unsafe extern "system" fn SCardBeginTransaction(handle: ScardHandle) -> Scar
 /// # Safety
 ///
 /// The `handle` must be a valid raw scard context handle.
+/// `handle` and its context must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardEndTransaction"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
@@ -309,7 +315,7 @@ pub unsafe extern "system" fn SCardEndTransaction(handle: ScardHandle, dw_dispos
     check_handle!(handle);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
 
@@ -345,6 +351,7 @@ pub extern "system" fn SCardState(
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `msz_reader_names` must be properly-aligned pointer, valid for both reads and writes for `*pcch_reader_len` many bytes.
 /// - `pcch_reader_len` must be a properly-aligned pointer valid for both reads and writes.
 /// - `pdw_state` must be valid for writes.
@@ -374,7 +381,7 @@ pub unsafe extern "system" fn SCardStatusA(
     check_null!(pcb_atr_len);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { raw_scard_handle_to_scard_handle(handle) }
     );
     let readers_buf_type = try_execute!(
@@ -386,7 +393,10 @@ pub unsafe extern "system" fn SCardStatusA(
         unsafe { build_buf_request_type(pb_atr, pcb_atr_len) }
     );
 
-    let status = try_execute!(scard.status(readers_buf_type, atr_buf_type));
+    let status = try_execute!(
+        // SAFETY: `handle` and its context are not released by another thread during this call.
+        unsafe { scard.status(readers_buf_type, atr_buf_type) }
+    );
 
     // SAFETY: `pdw_state` is guaranteed to be non-null due to the prior check.
     unsafe {
@@ -422,6 +432,7 @@ pub unsafe extern "system" fn SCardStatusA(
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `msz_reader_names` must be properly-aligned pointer, valid for both reads and writes for `*pcch_reader_len` many bytes.
 /// - `pcch_reader_len` must be a properly-aligned pointer valid for both reads and writes.
 /// - `pdw_state` must be valid for writes.
@@ -451,7 +462,7 @@ pub unsafe extern "system" fn SCardStatusW(
     check_null!(pcb_atr_len);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { raw_scard_handle_to_scard_handle(handle) }
     );
     let readers_buf_type = try_execute!(
@@ -463,7 +474,10 @@ pub unsafe extern "system" fn SCardStatusW(
         unsafe { build_buf_request_type(pb_atr, pcb_atr_len) }
     );
 
-    let status = try_execute!(scard.status_wide(readers_buf_type, atr_buf_type));
+    let status = try_execute!(
+        // SAFETY: `handle` and its context are not released by another thread during this call.
+        unsafe { scard.status_wide(readers_buf_type, atr_buf_type) }
+    );
 
     // SAFETY: `pdw_state` is guaranteed to be non-null due to the prior check.
     unsafe {
@@ -500,6 +514,7 @@ pub unsafe extern "system" fn SCardStatusW(
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `pio_send_pci` must be a pointer to a valid `ScardIoRequest` structure.
 /// - `pb_send_buffer` must be valid for reads for `cb_send_length` many bytes, and it must be properly-aligned.
 /// - `pio_recv_pci` can be null. Else, it must point to a valid `ScardIoRequest` structure, and the structure together
@@ -524,7 +539,7 @@ pub unsafe extern "system" fn SCardTransmit(
     check_null!(pcb_recv_length);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
 
@@ -586,6 +601,7 @@ pub extern "system" fn SCardGetTransmitCount(_handle: ScardHandle, pc_transmit_c
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `lp_in_buffer` must be valid for reads for `cb_in_buffer_size` many bytes, and it must be properly-aligned.
 /// - `lp_out_buffer` must be valid for reads for `cb_out_buffer_size` many bytes, and it must be properly-aligned.
 /// - `lp_bytes_returned` must be valid for writes.
@@ -604,7 +620,7 @@ pub unsafe extern "system" fn SCardControl(
     check_handle!(handle);
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
 
@@ -648,6 +664,7 @@ pub unsafe extern "system" fn SCardControl(
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `pb_attr` can be null. If it's non-null, then it must be valid for both reads and writes for `*pcb_attr_len` many bytes,
 ///   and it must be properly-aligned.
 /// - `pcb_attr_len` must be valid for writes.
@@ -669,7 +686,7 @@ pub unsafe extern "system" fn SCardGetAttrib(
     )));
 
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { raw_scard_handle_to_scard_handle(handle) }
     );
     let buffer_type = try_execute!(
@@ -679,7 +696,10 @@ pub unsafe extern "system" fn SCardGetAttrib(
         unsafe { build_buf_request_type(pb_attr, pcb_attr_len) }
     );
 
-    let out_buf = try_execute!(scard.get_attribute(attr_id, buffer_type));
+    let out_buf = try_execute!(
+        // SAFETY: `handle` and its context are not released by another thread during this call.
+        unsafe { scard.get_attribute(attr_id, buffer_type) }
+    );
 
     try_execute!(
         // SAFETY:
@@ -699,6 +719,7 @@ pub unsafe extern "system" fn SCardGetAttrib(
 /// # Safety
 ///
 /// - `handle` must be a valid raw scard context handle.
+/// - `handle` and its context must not be released by another thread during this call.
 /// - `pb_atter` must be valid for reads for `cb_attr_len` many bytes, and it must be properly-aligned.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardSetAttrib"))]
 #[instrument(ret)]
@@ -722,7 +743,7 @@ pub unsafe extern "system" fn SCardSetAttrib(
         format!("Invalid attribute id: {dw_attr_id}")
     )));
     let scard = try_execute!(
-        // SAFETY: `handle` is a valid raw scard context handle.
+        // SAFETY: `handle` is not released during this call.
         unsafe { scard_handle_to_winscard(handle) }
     );
 
