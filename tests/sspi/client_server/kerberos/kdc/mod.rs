@@ -1,3 +1,8 @@
+#[cfg(feature = "scard")]
+pub(crate) mod pki;
+#[cfg(feature = "scard")]
+pub(crate) mod pkinit;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
@@ -19,6 +24,8 @@ use picky_krb::constants::types::{
     AS_REP_MSG_TYPE, KRB_ERROR_MSG_TYPE, PA_ENC_TIMESTAMP, PA_ENC_TIMESTAMP_KEY_USAGE, PA_ETYPE_INFO2_TYPE,
     PA_TGS_REQ_TYPE, TGS_REP_MSG_TYPE,
 };
+#[cfg(feature = "scard")]
+use picky_krb::constants::types::{NT_PRINCIPAL, PA_PK_AS_REQ};
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{
     Authenticator, EncTicketPart, EncTicketPartInner, EncryptedData, EncryptionKey, EtypeInfo2Entry, KerberosFlags,
@@ -34,6 +41,9 @@ use rand_core::{Rng as _, SeedableRng as _};
 use sspi::kerberos::KERBEROS_VERSION;
 use sspi::log_capture::LogCapture;
 use time::{Duration, OffsetDateTime};
+
+#[cfg(feature = "scard")]
+use self::pkinit::{Pkinit, pkinit_hint};
 
 pub(crate) const MAX_TIME_SKEW: StdDuration = StdDuration::from_secs(3);
 pub(crate) const KDC_URL: &str = "tcp://192.168.1.103:88";
@@ -54,6 +64,12 @@ const AES256_ENC_TYPE: u8 = AES256_CTS_HMAC_SHA1_96 as u8;
     reason = "AES128_CTS_HMAC_SHA1_96 constant fits in u8 by definition"
 )]
 const AES128_ENC_TYPE: u8 = AES128_CTS_HMAC_SHA1_96 as u8;
+
+/// The bit number of the `canonicalize` KDC option.
+///
+/// [Name Canonicalization](https://www.rfc-editor.org/rfc/rfc6806#section-6)
+#[cfg(feature = "scard")]
+const CANONICALIZE_OPTION: usize = 15;
 
 /// Represents user credentials in the internal KDC database.
 pub(crate) struct PasswordCreds {
@@ -172,6 +188,18 @@ pub(crate) struct KdcMock {
     preauth_salt_hint: Option<SaltHint>,
     as_rep_salt_hint: Option<SaltHint>,
     as_rep_encryption_salt: Option<String>,
+    /// If set, the AS exchange accepts only a smart card logon.
+    #[cfg(feature = "scard")]
+    pkinit: Option<Pkinit>,
+}
+
+/// How the KDC protects the AS-REP for the authenticated client.
+struct AsReply {
+    /// The key of the AS-REP enc-part.
+    key: Vec<u8>,
+    padata: Option<Vec<PaData>>,
+    /// The client name in the AS-REP and in the ticket.
+    cname: PrincipalName,
 }
 
 impl KdcMock {
@@ -206,7 +234,16 @@ impl KdcMock {
             preauth_salt_hint: None,
             as_rep_salt_hint: None,
             as_rep_encryption_salt: None,
+            #[cfg(feature = "scard")]
+            pkinit: None,
         }
+    }
+
+    /// Requires a smart card logon: the KDC authenticates the client by its certificate and ignores the passwords.
+    #[cfg(feature = "scard")]
+    pub(crate) fn with_pkinit(mut self, pkinit: Pkinit) -> Self {
+        self.pkinit = Some(pkinit);
+        self
     }
 
     pub(crate) fn with_clock_offset(mut self, clock_offset: Duration) -> Self {
@@ -290,6 +327,24 @@ impl KdcMock {
         salt_hint: &SaltHint,
         clock_offset: Duration,
     ) -> KrbError {
+        let mut padata = salt_hint.padata();
+        if !matches!(salt_hint, SaltHint::Absent) {
+            padata.push(PaData {
+                padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ENC_TIMESTAMP.to_vec())),
+                padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(Vec::new())),
+            });
+        }
+
+        Self::make_err_with_padata(ERROR_CODE, sname, realm, Some(padata), clock_offset)
+    }
+
+    fn make_err_with_padata(
+        error_code: u32,
+        sname: PrincipalName,
+        realm: Realm,
+        padata: Option<Vec<PaData>>,
+        clock_offset: Duration,
+    ) -> KrbError {
         let current_date = OffsetDateTime::now_utc() + clock_offset;
         // https://www.rfc-editor.org/rfc/rfc4120#section-5.2.4
         // Microseconds    ::= INTEGER (0..999999)
@@ -302,25 +357,17 @@ impl KdcMock {
             cusec: Optional::from(None),
             stime: ExplicitContextTag4::from(KerberosTime::from(GeneralizedTime::from(current_date))),
             susec: ExplicitContextTag5::from(Microseconds::from(microseconds.to_be_bytes().to_vec())),
-            error_code: ExplicitContextTag6::from(ERROR_CODE),
+            error_code: ExplicitContextTag6::from(error_code),
             crealm: Optional::from(None),
             cname: Optional::from(None),
             realm: ExplicitContextTag9::from(realm),
             sname: ExplicitContextTag10::from(sname),
             e_text: Optional::from(None),
-            e_data: Optional::from(Some(ExplicitContextTag12::from(OctetStringAsn1::from(
-                picky_asn1_der::to_vec(&Asn1SequenceOf::from({
-                    let mut padata = salt_hint.padata();
-                    if !matches!(salt_hint, SaltHint::Absent) {
-                        padata.push(PaData {
-                            padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ENC_TIMESTAMP.to_vec())),
-                            padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(Vec::new())),
-                        });
-                    }
-                    padata
-                }))
-                .unwrap(),
-            )))),
+            e_data: Optional::from(padata.map(|padata| {
+                ExplicitContextTag12::from(OctetStringAsn1::from(
+                    picky_asn1_der::to_vec(&Asn1SequenceOf::from(padata)).unwrap(),
+                ))
+            })),
         })
     }
 
@@ -440,11 +487,117 @@ impl KdcMock {
         })
     }
 
+    /// Authenticates the client by the PA-ENC-TIMESTAMP encrypted with its password key.
+    fn password_reply(
+        &self,
+        cname: PrincipalName,
+        sname: &PrincipalName,
+        realm: &Realm,
+        padata: Option<Asn1SequenceOf<PaData>>,
+        cipher_suite: &CipherSuite,
+    ) -> Result<AsReply, KrbError> {
+        let username = UserName(cname);
+        let creds = self
+            .users
+            .get(&username)
+            .expect("user's credentials is not found in KDC database");
+        let default_hint = if self.aes128_user_key {
+            SaltHint::Aes128Explicit(creds.salt.clone())
+        } else {
+            SaltHint::Explicit(creds.salt.clone())
+        };
+        let preauth_salt_hint = self.preauth_salt_hint.clone().unwrap_or_else(|| default_hint.clone());
+
+        let has_timestamp = padata.as_ref().is_some_and(|pa_datas| {
+            pa_datas
+                .0
+                .iter()
+                .any(|pa_data| pa_data.padata_type.0.0 == PA_ENC_TIMESTAMP)
+        });
+        if !(self.no_preauth_required && !has_timestamp) {
+            Self::validate_timestamp(
+                creds,
+                sname.clone(),
+                realm.clone(),
+                &padata.ok_or_else(|| {
+                    Self::make_err_with_salt_hint::<{ KDC_ERR_PREAUTH_REQUIRED }>(
+                        sname.clone(),
+                        realm.clone(),
+                        &preauth_salt_hint,
+                        self.clock_offset,
+                    )
+                })?,
+                self.clock_offset,
+                &preauth_salt_hint,
+            )?;
+        }
+
+        let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
+
+        Ok(AsReply {
+            key: cipher_suite.key_generator().generate_key_from_password(
+                &creds.password,
+                self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
+            ),
+            padata: (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
+                .then(|| reply_hint.padata()),
+            cname: username.0,
+        })
+    }
+
+    /// Authenticates the client by the PA-PK-AS-REQ signed with its smart card.
+    #[cfg(feature = "scard")]
+    #[expect(clippy::too_many_arguments, reason = "many arguments are acceptable in test helpers")]
+    fn pkinit_reply(
+        &self,
+        pkinit: &Pkinit,
+        encoded_req_body: &[u8],
+        kdc_options: &KerberosFlags,
+        cname: PrincipalName,
+        sname: &PrincipalName,
+        realm: &Realm,
+        padata: Option<Asn1SequenceOf<PaData>>,
+        cipher_suite: &CipherSuite,
+    ) -> Result<AsReply, KrbError> {
+        let make_err = |error_code, padata| {
+            Self::make_err_with_padata(error_code, sname.clone(), realm.clone(), padata, self.clock_offset)
+        };
+
+        let pa_pk_as_req = padata
+            .into_iter()
+            .flat_map(|padata| padata.0)
+            .find(|pa_data| pa_data.padata_type.0.0 == PA_PK_AS_REQ)
+            .ok_or_else(|| make_err(KDC_ERR_PREAUTH_REQUIRED, Some(vec![pkinit_hint()])))?;
+
+        let reply = pkinit
+            .exchange(
+                &pa_pk_as_req.padata_data.0.0,
+                encoded_req_body,
+                &cname,
+                cipher_suite,
+                OffsetDateTime::now_utc() + self.clock_offset,
+            )
+            .map_err(|error_code| make_err(error_code, None))?;
+
+        Ok(AsReply {
+            key: reply.reply_key,
+            padata: Some(vec![reply.pa_data]),
+            cname: if kdc_options.is_set(CANONICALIZE_OPTION) {
+                canonical_name(&cname)
+            } else {
+                cname
+            },
+        })
+    }
+
     /// Performs AS exchange according to the RFC.
     ///
     /// https://www.rfc-editor.org/rfc/rfc4120#section-3.1
     pub(crate) fn as_exchange(&self, as_req: AsReq) -> Result<AsRep, KrbError> {
         (self.validators.as_req)(&as_req);
+
+        #[cfg(feature = "scard")]
+        let encoded_req_body = picky_asn1_der::to_vec(&as_req.0.req_body.0).unwrap();
 
         let KdcReq {
             pvno: _,
@@ -473,44 +626,36 @@ impl KdcMock {
             .get(&UserName(sname.clone()))
             .expect("service's key must present in KDC database");
         let realm = realm.0;
-        let username = UserName(cname.0.expect("cname is missing in AsReq").0);
-        let creds = self
-            .users
-            .get(&username)
-            .expect("user's credentials is not found in KDC database");
-        let default_hint = if self.aes128_user_key {
-            SaltHint::Aes128Explicit(creds.salt.clone())
+        let cname = cname.0.expect("cname is missing in AsReq").0;
+        let padata = padata.0.map(|padata| padata.0);
+        let (user_cipher_suite, user_etype) = if self.aes128_user_key {
+            (CipherSuite::Aes128CtsHmacSha196, AES128_ENC_TYPE)
         } else {
-            SaltHint::Explicit(creds.salt.clone())
+            (CipherSuite::Aes256CtsHmacSha196, AES256_ENC_TYPE)
         };
-        let preauth_salt_hint = self.preauth_salt_hint.clone().unwrap_or_else(|| default_hint.clone());
 
-        let has_timestamp = padata.0.as_ref().is_some_and(|pa_datas| {
-            pa_datas
-                .0
-                .iter()
-                .any(|pa_data| pa_data.padata_type.0.0 == PA_ENC_TIMESTAMP)
-        });
-        if !(self.no_preauth_required && !has_timestamp) {
-            Self::validate_timestamp(
-                creds,
-                sname.clone(),
-                realm.clone(),
-                &padata
-                    .0
-                    .ok_or_else(|| {
-                        Self::make_err_with_salt_hint::<{ KDC_ERR_PREAUTH_REQUIRED }>(
-                            sname.clone(),
-                            realm.clone(),
-                            &preauth_salt_hint,
-                            self.clock_offset,
-                        )
-                    })?
-                    .0,
-                self.clock_offset,
-                &preauth_salt_hint,
-            )?;
-        }
+        #[cfg(feature = "scard")]
+        let reply = if let Some(pkinit) = &self.pkinit {
+            self.pkinit_reply(
+                pkinit,
+                &encoded_req_body,
+                &kdc_options.0,
+                cname,
+                &sname,
+                &realm,
+                padata,
+                &user_cipher_suite,
+            )?
+        } else {
+            self.password_reply(cname, &sname, &realm, padata, &user_cipher_suite)?
+        };
+        #[cfg(not(feature = "scard"))]
+        let reply = self.password_reply(cname, &sname, &realm, padata, &user_cipher_suite)?;
+        let AsReply {
+            key: initial_key,
+            padata: reply_padata,
+            cname,
+        } = reply;
 
         if self.reject_valid_preauth_with_skew {
             return Err(Self::make_err::<{ KRB_AP_ERR_SKEW }>(
@@ -527,16 +672,6 @@ impl KdcMock {
         let mut session_key = vec![0; cipher_suite.key_generator().key_size()];
         rng.fill_bytes(&mut session_key);
         LogCapture::record_secret("TGT session key", &session_key);
-
-        let (user_cipher_suite, user_etype) = if self.aes128_user_key {
-            (CipherSuite::Aes128CtsHmacSha196, AES128_ENC_TYPE)
-        } else {
-            (CipherSuite::Aes256CtsHmacSha196, AES256_ENC_TYPE)
-        };
-        let initial_key = user_cipher_suite.key_generator().generate_key_from_password(
-            &creds.password,
-            self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
-        );
 
         let auth_time = OffsetDateTime::now_utc();
         let end_time = auth_time + Duration::days(1);
@@ -583,16 +718,12 @@ impl KdcMock {
             .encrypt(&as_rep_enc_part)
             .unwrap();
 
-        let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
-        let etype_info2 = (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
-            .then(|| ExplicitContextTag2::from(Asn1SequenceOf::from(reply_hint.padata())));
-
         Ok(AsRep::from(KdcRep {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
             msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![AS_REP_MSG_TYPE])),
-            padata: Optional::from(etype_info2),
+            padata: Optional::from(reply_padata.map(|padata| ExplicitContextTag2::from(Asn1SequenceOf::from(padata)))),
             crealm: ExplicitContextTag3::from(realm.clone()),
-            cname: ExplicitContextTag4::from(username.0.clone()),
+            cname: ExplicitContextTag4::from(cname.clone()),
             ticket: ExplicitContextTag5::from(Self::make_ticket(
                 realm,
                 AES256_ENC_TYPE,
@@ -600,7 +731,7 @@ impl KdcMock {
                 service_key,
                 kdc_options.0,
                 sname,
-                username.0,
+                cname,
             )),
             enc_part: ExplicitContextTag6::from(EncryptedData {
                 etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![user_etype])),
@@ -867,5 +998,21 @@ impl KdcMock {
         } else {
             panic!("Invalid KDC message: {:?}", data);
         })
+    }
+}
+
+/// Replaces the user principal name with the account name, as Active Directory does for the `canonicalize` option.
+///
+/// [Name Canonicalization](https://www.rfc-editor.org/rfc/rfc6806#section-6)
+#[cfg(feature = "scard")]
+fn canonical_name(cname: &PrincipalName) -> PrincipalName {
+    let upn = cname.name_string.0.0[0].0.as_utf8();
+    let account_name = upn.rsplit_once('@').map_or(upn, |(account_name, _)| account_name);
+
+    PrincipalName {
+        name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_PRINCIPAL])),
+        name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![KerberosStringAsn1::from(
+            IA5String::from_string(account_name.to_owned()).unwrap(),
+        )])),
     }
 }

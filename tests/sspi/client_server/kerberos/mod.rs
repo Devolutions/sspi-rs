@@ -5,6 +5,8 @@ mod context_validator;
 mod iakerb;
 pub(super) mod kdc;
 pub(super) mod network_client;
+#[cfg(feature = "scard")]
+mod scard;
 
 use std::collections::HashMap;
 use std::panic;
