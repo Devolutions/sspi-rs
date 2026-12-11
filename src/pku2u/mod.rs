@@ -318,7 +318,14 @@ impl Pku2u {
         let key = get_encryption_key(&self.encryption_params)?;
         let aes_size = self.encryption_params.aes_size().unwrap_or(AesSize::Aes256);
 
-        crate::kerberos::utils::generate_mic_token(self.is_client(), sequence_number, data.to_vec(), key, &aes_size)
+        crate::kerberos::utils::generate_mic_token(
+            self.is_client(),
+            true,
+            sequence_number,
+            data.to_vec(),
+            key,
+            &aes_size,
+        )
     }
 
     fn verify_mic(&self, sequence_number: u64, token: &[u8], data: &[u8], enforce_sequence_number: bool) -> Result<()> {

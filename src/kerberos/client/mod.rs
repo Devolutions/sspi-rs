@@ -41,7 +41,7 @@ use crate::kerberos::messages::{
 use crate::kerberos::pa_datas::{AsRepSessionKeyExtractor, AsRequestNonces};
 use crate::kerberos::utils::serialize_message;
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EC, TGT_SERVICE_NAME};
-use secrecy::SecretSlice;
+use secrecy::{ExposeSecret as _, SecretSlice};
 
 use crate::pku2u::generate_authenticator_extension;
 use crate::rcg::{CapturedTgt, ClientBinding};
@@ -119,6 +119,16 @@ pub async fn initialize_security_context<'a>(
         return Err(Error::new(
             ErrorKind::UnsupportedFunction,
             "remote credential guard does not support DCE style authentication",
+        ));
+    }
+
+    // UNTESTED: A Remote Credential Guard client without `MUTUAL_AUTH` must fail here.
+    // Remote Credential Guard protects its messages with the acceptor subkey, which only the AP-REP carries.
+    // When changing this check, keep the no-AP-REP branch below unreachable for Remote Credential Guard.
+    if client.is_remote_guard() && !builder.context_requirements.contains(ClientRequestFlags::MUTUAL_AUTH) {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "remote credential guard requires mutual authentication",
         ));
     }
 
@@ -588,7 +598,8 @@ pub async fn initialize_security_context<'a>(
                             .encryption_type
                             .as_ref()
                             .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
-                        let authenticator_sub_key = generate_random_symmetric_key(enc_type, &mut rand);
+                        let authenticator_sub_key =
+                            SecretSlice::from(generate_random_symmetric_key(enc_type, &mut rand));
 
                         // the original flag is
                         // GSS_C_MUTUAL_FLAG | GSS_C_REPLAY_FLAG | GSS_C_SEQUENCE_FLAG | GSS_C_CONF_FLAG | GSS_C_INTEG_FLAG
@@ -623,7 +634,7 @@ pub async fn initialize_security_context<'a>(
                                 //
                                 // [IAKERB Finish Message](https://datatracker.ietf.org/doc/html/draft-ietf-kitten-iakerb-03#section-4)
                                 vec![generate_authenticator_extension(
-                                    &authenticator_sub_key,
+                                    authenticator_sub_key.expose_secret(),
                                     &client.iakerb_gss_transcript,
                                     &enc_type.cipher().checksum_type(),
                                 )?]
@@ -639,7 +650,7 @@ pub async fn initialize_security_context<'a>(
                             seq_num: Some(client.seq_number.wrapping_add(1)),
                             sub_key: Some(EncKey {
                                 key_type: enc_type.clone(),
-                                key_value: authenticator_sub_key.into(),
+                                key_value: authenticator_sub_key.clone(),
                             }),
 
                             checksum: Some(ChecksumOptions {
@@ -677,9 +688,29 @@ pub async fn initialize_security_context<'a>(
                         let output_token = SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
                         output_token.buffer = encoded_neg_ap_req;
 
-                        client.state = KerberosState::Client(Box::new(KerberosClientState::ApExchange));
+                        // [3.2.4. Generation of a KRB_AP_REP Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.4)
+                        // The server replies with a KRB_AP_REP only when MUTUAL-REQUIRED is set in the ap-options.
+                        // DCE style always ends with an exchange of AP-REPs.
+                        if context_requirements.contains(ClientRequestFlags::MUTUAL_AUTH)
+                            || builder.context_requirements.contains(ClientRequestFlags::USE_DCE_STYLE)
+                        {
+                            client.state = KerberosState::Client(Box::new(KerberosClientState::ApExchange));
 
-                        Some(SecurityStatus::ContinueNeeded)
+                            Some(SecurityStatus::ContinueNeeded)
+                        } else {
+                            // [2. Key Derivation for Per-Message Tokens](https://www.rfc-editor.org/rfc/rfc4121#section-2)
+                            // Without an acceptor subkey, the initiator subkey protects the per-message tokens.
+                            client.encryption_params.sub_session_key = Some(authenticator_sub_key);
+                            client.encryption_params.encryption_type = Some(enc_type.clone());
+                            client.acceptor_subkey_flag = false;
+                            // No AP-REP carries a sequence number of the acceptor.
+                            // The acceptor numbers its tokens from the sequence number of the Authenticator instead.
+                            client.remote_seq_number = client.seq_number.wrapping_add(1);
+
+                            client.state = KerberosState::Final;
+
+                            Some(SecurityStatus::Ok)
+                        }
                     }
                     KerberosClientState::ApExchange => {
                         let input = builder
@@ -687,6 +718,16 @@ pub async fn initialize_security_context<'a>(
                             .as_ref()
                             .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "Input buffers must be specified"))?;
                         let input_token = SecurityBuffer::find_buffer(input, BufferType::Token)?;
+
+                        // [3.2.4. Generation of a KRB_AP_REP Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.4)
+                        // With MUTUAL-REQUIRED set, a KRB_AP_REP message is required in response.
+                        // DCE style always ends with an exchange of AP-REPs.
+                        if input_token.buffer.is_empty() {
+                            return Err(Error::new(
+                                ErrorKind::MutualAuthFailed,
+                                "mutual authentication was requested but the acceptor sent no AP-REP",
+                            ));
+                        }
 
                         if builder.context_requirements.contains(ClientRequestFlags::USE_DCE_STYLE) {
                             // The `EC` field depends on the authentication type. For example, during RDP auth

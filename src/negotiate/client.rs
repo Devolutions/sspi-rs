@@ -14,6 +14,13 @@ use crate::{
     InitializeSecurityContextResult, Negotiate, NegotiatedProtocol, Result, SecurityBuffer, SecurityStatus, SspiImpl,
 };
 
+/// The DER encoding of the `reject` value of `negResult`.
+///
+/// See [RFC 4178, section 4.2.2: "negTokenResp"][neg-token-resp].
+///
+/// [neg-token-resp]: https://www.rfc-editor.org/rfc/rfc4178#section-4.2.2
+const REJECT: [u8; 3] = [0x0a, 0x01, 0x02];
+
 /// If the Kerberos context returns an Error, then we check for `error_type` and see if we can fallback to NTLM.
 /// We fallback to NTLM in following cases:
 /// - [ErrorKind::TimeSkew]: The time skew on KDC and client machines is too big.
@@ -220,18 +227,48 @@ pub(crate) async fn initialize_security_context<'a>(
                 )?;
             }
 
-            let input_token = SecurityBuffer::find_buffer_mut(input, BufferType::Token)?;
             let token = response_token.0.map(|token| token.0.0);
-            if let Some(token) = token {
-                input_token.buffer = token;
-            } else {
-                input_token.buffer.clear();
-            }
+            let mut result = if negotiate.protocol.is_kerberos_established() {
+                // A mechanism such as Kerberos without mutual authentication completes with its first token,
+                // and the acceptor kept it, so no token for it can follow.
+                // An empty token stands for none, as some acceptors send it.
+                // The acceptor that rejects the mechanism did not accept its token, so authentication failed.
+                if server_neg_result.0.as_ref().map(|neg_result| neg_result.0.0.as_slice()) == Some(REJECT.as_slice()) {
+                    return Err(Error::new(
+                        ErrorKind::LogonDenied,
+                        "the acceptor rejected the mechanism context",
+                    ));
+                }
 
-            let mut result = negotiate
-                .protocol
-                .initialize_security_context(negotiate.auth_identity.as_ref(), yield_point, builder)
-                .await?;
+                if token.is_some_and(|token| !token.is_empty()) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidToken,
+                        "unexpected response token after the mechanism context completed",
+                    ));
+                }
+
+                SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?
+                    .buffer
+                    .clear();
+
+                InitializeSecurityContextResult {
+                    status: SecurityStatus::Ok,
+                    flags: ClientResponseFlags::empty(),
+                    expiry: None,
+                }
+            } else {
+                let input_token = SecurityBuffer::find_buffer_mut(input, BufferType::Token)?;
+                if let Some(token) = token {
+                    input_token.buffer = token;
+                } else {
+                    input_token.buffer.clear();
+                }
+
+                negotiate
+                    .protocol
+                    .initialize_security_context(negotiate.auth_identity.as_ref(), yield_point, builder)
+                    .await?
+            };
 
             if result.status == SecurityStatus::Ok {
                 let mech_list_mic = mech_list_mic.0.map(|token| token.0.0);

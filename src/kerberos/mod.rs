@@ -120,6 +120,13 @@ pub struct Kerberos {
     pub(crate) client_principal: Option<ClientPrincipal>,
     pub(crate) server: Option<Box<ServerProperties>>,
     pub(crate) remote_seq_number: u32,
+    /// Whether the per-message tokens this context sends set the AcceptorSubkey flag.
+    ///
+    /// The flag marks a token protected with the acceptor subkey.
+    /// See [RFC 4121, section 4.2.2: "Flags Field"][flags].
+    ///
+    /// [flags]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.2
+    pub(crate) acceptor_subkey_flag: bool,
     /// KDC time minus local time, learned from a clock-skew error during AS pre-authentication.
     pub(crate) clock_offset: Duration,
     /// Opaque data, if sent by the server, must be copied verbatim into the next [`IAKerbProxyMessage`](picky_krb::gss_api::IAKerbProxyMessage).
@@ -167,6 +174,7 @@ impl Kerberos {
             client_principal: None,
             server: None,
             remote_seq_number: 0,
+            acceptor_subkey_flag: true,
             clock_offset: Duration::ZERO,
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
@@ -193,6 +201,7 @@ impl Kerberos {
             client_principal: None,
             server: Some(Box::new(server_properties)),
             remote_seq_number: 0,
+            acceptor_subkey_flag: true,
             clock_offset: Duration::ZERO,
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
@@ -511,6 +520,9 @@ impl Sspi for Kerberos {
             //                        initiator.
             // When the Kerberos is used as the Kerberos server we have to set the `SentByAcceptor` flag.
             wrap_token.flags |= 0x01;
+        }
+        if !self.acceptor_subkey_flag {
+            wrap_token.flags &= !utils::ACCEPTOR_SUBKEY_FLAG;
         }
         wrap_token.ec = self.encryption_params.ec;
 
@@ -1043,6 +1055,7 @@ impl SspiEx for Kerberos {
             .unwrap_or(AesSize::Aes256);
         utils::generate_mic_token(
             self.is_client(),
+            self.acceptor_subkey_flag,
             u64::from(seq_number),
             data.to_vec(),
             session_key,
@@ -1140,6 +1153,7 @@ pub mod test_data {
             client_principal: None,
             server: None,
             remote_seq_number: 0,
+            acceptor_subkey_flag: true,
             clock_offset: time::Duration::ZERO,
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
@@ -1190,6 +1204,7 @@ pub mod test_data {
             client_principal: None,
             server: Some(Box::new(fake_server_properties())),
             remote_seq_number: 0,
+            acceptor_subkey_flag: true,
             clock_offset: time::Duration::ZERO,
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),

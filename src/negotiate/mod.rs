@@ -78,6 +78,13 @@ impl NegotiatedProtocol {
         }
     }
 
+    /// Whether the mechanism is Kerberos and its context is established, so that it expects no more tokens.
+    ///
+    /// Kerberos completes with its first token when it does not ask for mutual authentication.
+    pub(crate) fn is_kerberos_established(&self) -> bool {
+        matches!(self, NegotiatedProtocol::Kerberos(kerberos) if matches!(kerberos.state, kerberos::KerberosState::Final))
+    }
+
     pub fn is_kerberos(&self) -> bool {
         matches!(self, NegotiatedProtocol::Kerberos(_))
     }
