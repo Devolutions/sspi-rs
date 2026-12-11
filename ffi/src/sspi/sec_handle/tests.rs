@@ -22,8 +22,8 @@ use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
 use crate::sspi::sec_handle::{
     AcquireCredentialsHandleA, AcquireCredentialsHandleW, ChangeAccountPasswordW, CredentialsHandle,
     CredentialsRegistry, InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS,
-    QueryContextAttributesA, QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW,
-    SspiHandle, credentials_by_handle,
+    OwnedSspiContext, QueryContextAttributesA, QueryContextAttributesW, SecHandle, SecurityPackageId,
+    SetCredentialsAttributesW, SspiHandle, credentials_by_handle,
 };
 use crate::sspi::sec_pkg_info::{
     EnumerateSecurityPackagesA, EnumerateSecurityPackagesW, PSecPkgInfoA, PSecPkgInfoW, QuerySecurityPackageInfoA,
@@ -33,7 +33,6 @@ use crate::sspi::sec_winnt_auth_identity::{
     SEC_WINNT_AUTH_IDENTITY_ANSI, SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_VERSION,
     SecWinntAuthIdentityA, SecWinntAuthIdentityExW, SecWinntAuthIdentityW,
 };
-use crate::utils::into_raw_ptr;
 
 extern "system" fn dummy(_: *mut c_void, _: *mut c_void, _: u32, _: *mut *mut c_void, _: *mut i32) {}
 
@@ -100,11 +99,14 @@ fn empty_handle() -> SecHandle {
     }
 }
 
-/// Turns the allocated object into a raw pointer address suitable for [SecHandle] fields.
-fn into_sec_handle_field(ptr: *mut impl Sized) -> c_ulonglong {
-    ptr.expose_provenance()
-        .try_into()
-        .expect("ptr address must fit into c_ulonglong")
+/// Registers `context` the way `InitializeSecurityContext` and `AcceptSecurityContext` do and returns its handle.
+fn register_sec_handle(package: SecurityPackageId, context: SspiContext) -> SecHandle {
+    SecHandle {
+        dw_lower: package.into(),
+        dw_upper: OwnedSspiContext::new(SspiHandle::new(context))
+            .register()
+            .expect("security context registration"),
+    }
 }
 
 /// Creates a security context handle with the NTLM security context inside.
@@ -112,10 +114,7 @@ fn into_sec_handle_field(ptr: *mut impl Sized) -> c_ulonglong {
 /// Simulates the handle that `InitializeSecurityContext` or `AcceptSecurityContext` returns in `phNewContext`.
 /// The returned handle must be released using the `DeleteSecurityContext` function.
 fn ntlm_sec_handle() -> SecHandle {
-    SecHandle {
-        dw_lower: SecurityPackageId::Ntlm.into(),
-        dw_upper: into_sec_handle_field(into_raw_ptr(SspiHandle::new(SspiContext::Ntlm(Ntlm::new())))),
-    }
+    register_sec_handle(SecurityPackageId::Ntlm, SspiContext::Ntlm(Ntlm::new()))
 }
 
 /// Creates a security context handle with the established Kerberos security context inside.
@@ -127,10 +126,7 @@ fn kerberos_sec_handle() -> SecHandle {
     // on an established security context.
     let kerberos_client = sspi::kerberos::test_data::fake_client();
 
-    SecHandle {
-        dw_lower: SecurityPackageId::Kerberos.into(),
-        dw_upper: into_sec_handle_field(into_raw_ptr(SspiHandle::new(SspiContext::Kerberos(kerberos_client)))),
-    }
+    register_sec_handle(SecurityPackageId::Kerberos, SspiContext::Kerberos(kerberos_client))
 }
 
 /// Creates a security context handle with the CredSSP security context inside.
@@ -143,10 +139,7 @@ fn credssp_sec_handle() -> SecHandle {
 
     let credssp = SspiCredSsp::new_client(SspiContext::Ntlm(Ntlm::new())).expect("CredSSP client creation");
 
-    SecHandle {
-        dw_lower: SecurityPackageId::CredSsp.into(),
-        dw_upper: into_sec_handle_field(into_raw_ptr(SspiHandle::new(SspiContext::CredSsp(credssp)))),
-    }
+    register_sec_handle(SecurityPackageId::CredSsp, SspiContext::CredSsp(credssp))
 }
 
 fn initialize_negotiate_security_context_with_package_list(user: &str, pkg_list: &str) -> u32 {
@@ -1707,6 +1700,52 @@ fn query_context_attributes_null_context() {
 
     // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
     assert_eq!(status, ErrorKind::InvalidHandle.to_u32().unwrap());
+}
+
+/// Returns the status of `QueryContextAttributesW` and `DeleteSecurityContext` for a handle the caller does not own.
+fn query_and_delete_statuses(context: &mut SecHandle) -> (u32, u32) {
+    let mut sizes = SecPkgContextSizes {
+        cb_max_token: 0,
+        cb_max_signature: 0,
+        cb_block_size: 0,
+        cb_security_trailer: 0,
+    };
+
+    let query_status = unsafe { QueryContextAttributesW(context, SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) };
+    let delete_status = unsafe { DeleteSecurityContext(context) };
+
+    (query_status, delete_status)
+}
+
+/// A copy of a context handle kept after `DeleteSecurityContext` must not reach the freed context.
+#[test]
+fn deleted_context_handle_is_rejected() {
+    let mut context = ntlm_sec_handle();
+    let mut stale_copy = SecHandle {
+        dw_lower: context.dw_lower,
+        dw_upper: context.dw_upper,
+    };
+    assert_eq!(unsafe { DeleteSecurityContext(&mut context) }, 0);
+
+    let invalid_handle = ErrorKind::InvalidHandle.to_u32().unwrap();
+    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    assert_eq!(
+        query_and_delete_statuses(&mut stale_copy),
+        (invalid_handle, invalid_handle)
+    );
+}
+
+/// A context handle value that no SSPI function returned must not be dereferenced.
+#[test]
+fn forged_context_handle_is_rejected() {
+    let mut forged = SecHandle {
+        dw_lower: SecurityPackageId::Ntlm.into(),
+        dw_upper: c_ulonglong::MAX,
+    };
+
+    let invalid_handle = ErrorKind::InvalidHandle.to_u32().unwrap();
+    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    assert_eq!(query_and_delete_statuses(&mut forged), (invalid_handle, invalid_handle));
 }
 
 #[test]

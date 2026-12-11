@@ -6,8 +6,7 @@ use sspi::credssp::SspiContext;
 use sspi::{EncryptionFlags, ErrorKind, Kerberos, SecurityBufferRef, Sspi};
 
 use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
-use crate::sspi::sec_handle::{SecHandle, SecurityPackageId, SspiHandle};
-use crate::utils::into_raw_ptr;
+use crate::sspi::sec_handle::{OwnedSspiContext, SecHandle, SecurityPackageId, SspiHandle};
 
 const SECBUFFER_DATA: u32 = 1;
 const SECBUFFER_TOKEN: u32 = 2;
@@ -16,13 +15,9 @@ const SECBUFFER_STREAM: u32 = 10;
 fn kerberos_sec_handle(kerberos: Kerberos) -> SecHandle {
     SecHandle {
         dw_lower: SecurityPackageId::Kerberos.into(),
-        dw_upper: {
-            let sspi_context = SspiHandle::new(SspiContext::Kerberos(kerberos));
-            into_raw_ptr(sspi_context)
-                .expose_provenance()
-                .try_into()
-                .expect("ptr address must fit into c_ulonglong")
-        },
+        dw_upper: OwnedSspiContext::new(SspiHandle::new(SspiContext::Kerberos(kerberos)))
+            .register()
+            .expect("security context registration"),
     }
 }
 

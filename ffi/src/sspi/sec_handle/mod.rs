@@ -7,8 +7,8 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_ulonglong};
-use std::mem::{ManuallyDrop, size_of};
-use std::ptr::{self, NonNull, copy_nonoverlapping};
+use std::mem::size_of;
+use std::ptr::{NonNull, copy_nonoverlapping};
 use std::slice::from_raw_parts;
 use std::sync::{LazyLock, Mutex};
 
@@ -481,31 +481,67 @@ fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negoti
     Negotiate::new_client(negotiate_config.with_enforce_kdc_ca_cert(enforce_kdc_ca_cert))
 }
 
-/// A security context created by the current call.
+/// A security context allocated by `create_sspi_context` and freed on drop.
 ///
-/// It is freed on drop unless [`NewSspiContext::release`] hands it over to the caller.
-pub(crate) struct NewSspiContext(NonNull<SspiHandle>);
+/// It keeps the context behind a raw pointer rather than a `Box`, because moving a `Box` asserts unique access to the
+/// context, which would invalidate the pointers that calls resolved through [`p_ctxt_handle_to_sspi_context`].
+pub(crate) struct OwnedSspiContext(NonNull<SspiHandle>);
 
-impl NewSspiContext {
+// SAFETY: `OwnedSspiContext` owns its `SspiHandle` exactly like a `Box` does, and `SspiHandle` is `Send`.
+unsafe impl Send for OwnedSspiContext {}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<SspiHandle>();
+};
+
+impl OwnedSspiContext {
+    pub(crate) fn new(context: SspiHandle) -> Self {
+        Self(NonNull::from(Box::leak(Box::new(context))))
+    }
+
     pub(crate) fn as_ptr(&self) -> NonNull<SspiHandle> {
         self.0
     }
 
-    /// Hands the security context over to the caller, who frees it with `DeleteSecurityContext`.
-    pub(crate) fn release(self) {
-        let _ = ManuallyDrop::new(self);
+    /// Hands the security context over to the caller and returns the value for [`SecHandle::dw_upper`].
+    ///
+    /// The context lives until `DeleteSecurityContext` is called with that value.
+    pub(crate) fn register(self) -> Result<c_ulonglong> {
+        let mut registry = SSPI_CONTEXTS.lock()?;
+        let handle = registry
+            .last_handle
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InternalError, "security context handle values are exhausted"))?;
+        registry.last_handle = handle;
+        registry.live.insert(handle, self);
+
+        Ok(handle)
     }
 }
 
-impl Drop for NewSspiContext {
+impl Drop for OwnedSspiContext {
     fn drop(&mut self) {
-        // SAFETY: `self.0` comes from `Box::leak` in `create_sspi_context` and was not released.
+        // SAFETY: `self.0` comes from `Box::leak` in `OwnedSspiContext::new` and is owned by `self`.
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
     }
 }
 
+/// Security contexts handed over to the caller, keyed by the value written into [`SecHandle::dw_upper`].
+///
+/// Handle values are never reused, so a copy of a deleted handle and a value that no SSPI function returned
+/// fail the lookup instead of reaching freed or arbitrary memory.
+#[derive(Default)]
+struct SspiContextRegistry {
+    live: HashMap<c_ulonglong, OwnedSspiContext>,
+    last_handle: c_ulonglong,
+}
+
+static SSPI_CONTEXTS: LazyLock<Mutex<SspiContextRegistry>> =
+    LazyLock::new(|| Mutex::new(SspiContextRegistry::default()));
+
 /// Creates a new security context of the `name` security package for the context establishment functions.
-pub(crate) fn create_sspi_context(name: &str, attributes: &CredentialsAttributes) -> Result<NewSspiContext> {
+pub(crate) fn create_sspi_context(name: &str, attributes: &CredentialsAttributes) -> Result<OwnedSspiContext> {
     info!(?name, "Creating context");
 
     let sspi_context = SspiHandle::new(match name {
@@ -552,30 +588,64 @@ pub(crate) fn create_sspi_context(name: &str, attributes: &CredentialsAttributes
         }
     });
 
-    Ok(NewSspiContext(NonNull::from(Box::leak(Box::new(sspi_context)))))
+    Ok(OwnedSspiContext::new(sspi_context))
 }
 
-/// Transforms [PCtxtHandle] to [*mut SspiHandle].
-///
-/// A null or zeroed `context` fails with [`ErrorKind::InvalidHandle`].
+/// Reads the registry key of the security context from `context`.
 ///
 /// # Safety
 ///
-/// The caller have to ensure that either `context` is null or the pointer is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
-#[instrument(ret)]
-pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(context: PCtxtHandle) -> Result<NonNull<SspiHandle>> {
+/// `context` must be either null or [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
+unsafe fn sspi_context_handle(context: PCtxtHandle) -> Result<c_ulonglong> {
     // SAFETY: `context` is either null or convertible to a reference.
     let Some(context) = (unsafe { context.as_ref() }) else {
         return Err(Error::new(ErrorKind::InvalidHandle, "security context handle is null"));
     };
 
-    let dw_upper = context.dw_upper;
-    if dw_upper == 0 {
+    if context.dw_upper == 0 {
         return Err(Error::new(ErrorKind::InvalidHandle, "security context handle is empty"));
     }
 
-    let addr = usize::try_from(dw_upper)?;
-    Ok(NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("dw_upper must be initialized"))
+    Ok(context.dw_upper)
+}
+
+/// Resolves [PCtxtHandle] to the security context registered by `InitializeSecurityContext` or `AcceptSecurityContext`.
+///
+/// A null, zeroed, deleted, or never registered `context` fails with [`ErrorKind::InvalidHandle`].
+/// The returned pointer stays valid until `DeleteSecurityContext` is called with the same handle.
+///
+/// # Safety
+///
+/// `context` must be either null or [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
+#[instrument(ret)]
+pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(context: PCtxtHandle) -> Result<NonNull<SspiHandle>> {
+    // SAFETY: `context` is either null or convertible to a reference.
+    let handle = unsafe { sspi_context_handle(context) }?;
+
+    SSPI_CONTEXTS
+        .lock()?
+        .live
+        .get(&handle)
+        .map(OwnedSspiContext::as_ptr)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidHandle, "security context handle is not registered"))
+}
+
+/// Unregisters and frees the security context that `context` refers to.
+///
+/// A null, zeroed, deleted, or never registered `context` fails with [`ErrorKind::InvalidHandle`].
+///
+/// # Safety
+///
+/// `context` must be either null or [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion).
+pub(crate) unsafe fn delete_sspi_context(context: PCtxtHandle) -> Result<()> {
+    // SAFETY: `context` is either null or convertible to a reference.
+    let handle = unsafe { sspi_context_handle(context) }?;
+
+    let removed = SSPI_CONTEXTS.lock()?.live.remove(&handle);
+    // The context is freed here, after the registry lock is released.
+    removed
+        .map(drop)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidHandle, "security context handle is not registered"))
 }
 
 /// Parses the `TargetDataRep` parameter of `InitializeSecurityContext` and `AcceptSecurityContext`.
@@ -793,7 +863,6 @@ pub unsafe extern "system" fn QueryCredentialsAttributesW(
 /// - `ph_credentials` must be a non-null, valid pointer to a credentials handle, allocated by either [`AcquireCredentialsHandleA`]
 ///   or [`AcquireCredentialsHandleW`].
 /// - `ph_context` must be a valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
 /// - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
 /// - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
@@ -864,9 +933,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         let mut sspi_context_ptr = match &new_sspi_context {
             Some(new_sspi_context) => new_sspi_context.as_ptr(),
             None => try_execute!(
-                // SAFETY:
-                // - `ph_context` is convertible to a reference.
-                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                // SAFETY: `ph_context` is convertible to a reference.
                 unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
             ),
         };
@@ -924,15 +991,16 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
             // SAFETY: `ph_context` is non-null because the existing security context was found through it.
             None => unsafe { (*ph_context).dw_lower },
         };
-        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+        let dw_upper = match new_sspi_context {
+            Some(new_sspi_context) => try_execute!(new_sspi_context.register()),
+            // SAFETY: `ph_context` is non-null because the existing security context was found through it.
+            None => unsafe { (*ph_context).dw_upper },
+        };
 
         // SAFETY: `ph_new_context` is convertible to a reference.
         let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
         new_context.dw_lower = dw_lower;
         new_context.dw_upper = dw_upper;
-        if let Some(new_sspi_context) = new_sspi_context {
-            new_sspi_context.release();
-        }
 
         result.status.to_u32().unwrap()
     }
@@ -951,7 +1019,6 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
 /// - `ph_credentials` must be a non-null, valid pointer to a credentials handle, allocated by either [`AcquireCredentialsHandleA`]
 ///   or [`AcquireCredentialsHandleW`].
 /// - `ph_context` must be a valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
 ///    Must be properly aligned for `u16`.
 /// - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
@@ -1026,9 +1093,7 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         let mut sspi_context_ptr = match &new_sspi_context {
             Some(new_sspi_context) => new_sspi_context.as_ptr(),
             None => try_execute!(
-                // SAFETY:
-                // - `ph_context` is convertible to a reference.
-                // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+                // SAFETY: `ph_context` is convertible to a reference.
                 unsafe { p_ctxt_handle_to_sspi_context(ph_context) }
             ),
         };
@@ -1088,15 +1153,16 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
             // SAFETY: `ph_context` is non-null because the existing security context was found through it.
             None => unsafe { (*ph_context).dw_lower },
         };
-        let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
+        let dw_upper = match new_sspi_context {
+            Some(new_sspi_context) => try_execute!(new_sspi_context.register()),
+            // SAFETY: `ph_context` is non-null because the existing security context was found through it.
+            None => unsafe { (*ph_context).dw_upper },
+        };
 
         // SAFETY: `ph_new_context` is convertible to a reference.
         let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
         new_context.dw_lower = dw_lower;
         new_context.dw_upper = dw_upper;
-        if let Some(new_sspi_context) = new_sspi_context {
-            new_sspi_context.release();
-        }
 
         result.status.to_u32().unwrap()
     }
@@ -1105,7 +1171,6 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
 /// # Safety
 ///
 /// - `ph_context` must be a valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_buffer` must be a non-null, valid pointer to some attribute structure.
 #[allow(clippy::useless_conversion)]
 unsafe fn query_context_attributes_common(
@@ -1118,9 +1183,7 @@ unsafe fn query_context_attributes_common(
         check_null!(p_buffer);
 
         let mut sspi_context_ptr = try_execute!(
-            // SAFETY:
-            // - `ph_context` is either null or convertible to a reference.
-            // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
+            // SAFETY: `ph_context` is either null or convertible to a reference.
             unsafe {
                 p_ctxt_handle_to_sspi_context(ph_context)
             }
@@ -1433,7 +1496,6 @@ unsafe fn query_context_attributes_common(
 /// # Safety
 ///
 /// - `ph_context` must be a valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_buffer` must be a non-null, valid pointer to some attribute structure.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_QueryContextAttributesA"))]
@@ -1447,7 +1509,6 @@ pub unsafe extern "system" fn QueryContextAttributesA(
 
     // SAFETY:
     // - `ph_context` is either null or convertible to a reference.
-    // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
     // - `p_buffer` is guaranteed to be non-null due to the prior check.
     unsafe { query_context_attributes_common(ph_context, ul_attribute, p_buffer, false) }
 }
@@ -1460,7 +1521,6 @@ pub unsafe extern "system" fn QueryContextAttributesA(
 /// # Safety
 ///
 /// - `ph_context` must be a valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_buffer` must be a non-null, valid pointer to some attribute structure.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_QueryContextAttributesW"))]
@@ -1474,7 +1534,6 @@ pub unsafe extern "system" fn QueryContextAttributesW(
 
     // SAFETY:
     // - `ph_context` is either null or convertible to a reference.
-    // - The values behind `ph_context.dw_lower` and `ph_context.dw_upper` pointers are allocated by an SSPI function.
     // - `p_buffer` is guaranteed to be non-null due to the prior check.
     unsafe { query_context_attributes_common(ph_context, ul_attribute, p_buffer, true) }
 }
@@ -1566,7 +1625,6 @@ pub extern "system" fn SetContextAttributesW(
 /// # Safety
 ///
 /// - `ph_context` must be a non-null, valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String.
 /// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
@@ -1663,7 +1721,6 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
 /// # Safety
 ///
 /// - `ph_context` must be a non-null, valid pointer to a `SecHandle` structure.
-///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
 /// - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure

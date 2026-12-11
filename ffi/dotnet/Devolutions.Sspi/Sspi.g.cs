@@ -101,8 +101,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated
-        ///    by the `InitializeSecurityContext` function or the `AcceptSecurityContext` function.
         ///  - `p_token` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "CompleteAuthToken", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -118,8 +116,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated
-        ///    by the `InitializeSecurityContext` function or the `AcceptSecurityContext` function.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DeleteSecurityContext", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint DeleteSecurityContext(SecHandle* ph_context);
@@ -166,7 +162,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_message` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "EncryptMessage", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -182,7 +177,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_message` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         ///  - `pf_qop` must be a valid, properly-aligned pointer to a `u32` value.
         /// </summary>
@@ -254,7 +248,6 @@ namespace Devolutions.Sspi
         ///  - `ph_credentials` must be a non-null, valid pointer to a credentials handle, allocated by either [`AcquireCredentialsHandleA`]
         ///    or [`AcquireCredentialsHandleW`].
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
         ///  - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
         ///  - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
@@ -279,7 +272,6 @@ namespace Devolutions.Sspi
         ///  - `ph_credentials` must be a non-null, valid pointer to a credentials handle, allocated by either [`AcquireCredentialsHandleA`]
         ///    or [`AcquireCredentialsHandleW`].
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
         ///     Must be properly aligned for `u16`.
         ///  - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
@@ -300,7 +292,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_buffer` must be a non-null, valid pointer to some attribute structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "QueryContextAttributesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -315,7 +306,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_buffer` must be a non-null, valid pointer to some attribute structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "QueryContextAttributesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -348,7 +338,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a non-null, valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String.
         ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
@@ -366,7 +355,6 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `ph_context` must be a non-null, valid pointer to a `SecHandle` structure.
-        ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
         ///  - Else, `p_buffer` must be a non-null pointer to a [`SecPkgCredentialsKdcProxySettingsW`] structure
@@ -1450,7 +1438,7 @@ namespace Devolutions.Sspi
         /// </summary>
         public ulong dw_lower;
         /// <summary>
-        ///  If [SecHandle] is used as a context handle, this field contains the pointer to the security context.
+        ///  If [SecHandle] is used as a context handle, this field contains an opaque security context handle ID.
         ///  If [SecHandle] is used as a credentials handle, this field is unused.
         /// </summary>
         public ulong dw_upper;
