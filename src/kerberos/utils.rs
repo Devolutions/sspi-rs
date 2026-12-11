@@ -10,6 +10,13 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::{Error, ErrorKind, Result};
 
+/// The AcceptorSubkey bit of the Flags field of the per-message tokens.
+///
+/// See [RFC 4121, section 4.2.2: "Flags Field"][flags].
+///
+/// [flags]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.2
+pub(crate) const ACCEPTOR_SUBKEY_FLAG: u8 = 0x04;
+
 pub(crate) fn serialize_message<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     // 4 bytes: length of the message
@@ -100,8 +107,10 @@ pub(crate) fn validate_mic_token(
     Ok(())
 }
 
+/// Generates a MIC token whose Flags field sets AcceptorSubkey when `acceptor_subkey_flag` is set.
 pub(crate) fn generate_mic_token(
     is_client: bool,
+    acceptor_subkey_flag: bool,
     seq_number: u64,
     mut payload: Vec<u8>,
     session_key: &SecretSlice<u8>,
@@ -114,6 +123,9 @@ pub(crate) fn generate_mic_token(
     };
 
     let mut mic_token = mic_token.with_seq_number(seq_number);
+    if !acceptor_subkey_flag {
+        mic_token.flags &= !ACCEPTOR_SUBKEY_FLAG;
+    }
 
     payload.extend_from_slice(&mic_token.header());
 
