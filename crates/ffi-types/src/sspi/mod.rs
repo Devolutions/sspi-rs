@@ -262,7 +262,7 @@ pub struct SecHandle {
     /// If [SecHandle] is used as a context handle, this field contains the security package ID of the security context.
     /// If [SecHandle] is used as a credentials handle, this field contains an opaque credentials handle ID.
     pub dw_lower: c_ulonglong,
-    /// If [SecHandle] is used as a context handle, this field contains the pointer to the security context.
+    /// If [SecHandle] is used as a context handle, this field contains an opaque security context handle ID.
     /// If [SecHandle] is used as a credentials handle, this field is unused.
     pub dw_upper: c_ulonglong,
 }
