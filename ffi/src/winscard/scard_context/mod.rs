@@ -3,9 +3,8 @@ mod tests;
 
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 #[cfg(target_os = "windows")]
 use ffi_types::winscard::functions::SCardApiFunctionTable;
@@ -22,10 +21,10 @@ use winscard::winscard::{CurrentState, ReaderState, WinScardContext};
 use winscard::{Error, ErrorKind, ScardContext as PivCardContext, SmartCardInfo, WinScardResult};
 
 use super::buf_alloc::{build_buf_request_type, build_buf_request_type_wide, save_out_buf, save_out_buf_wide};
-use crate::utils::into_raw_ptr;
 use crate::winscard::cache::GlobalScardCache;
 use crate::winscard::scard_handle::{
-    WinScardContextHandle, raw_scard_context_handle_to_scard_context_handle, scard_context_to_winscard_context,
+    WinScardContextHandle, raw_scard_context_handle_to_scard_context_handle, register_context, release_context,
+    scard_context_to_winscard_context,
 };
 use crate::winscard::system_scard::SystemScardContext;
 
@@ -35,13 +34,6 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 // `true` - use a system-provided smart card.
 // `false` (or unset) - use an emulated smart card.
 const SMART_CARD_TYPE: &str = "WINSCARD_USE_SYSTEM_SCARD";
-
-// We need to store all active smart card contexts in one collection.
-// The `SCardIsValidContext` function can be called with already released context. So, with the help
-// of `SCARD_CONTEXTS` we can track all active contexts and correctly check is the passed context is valid.
-// The same applies to the `SCardReleaseContext`. We need to ensure that the passed context handle was not
-// released before.
-static SCARD_CONTEXTS: LazyLock<Mutex<Vec<ScardContext>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Identifier of the emulated smart card.
 ///
@@ -56,34 +48,6 @@ static EMULATED_SCARD_ID: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
 static WINSCARD_API: LazyLock<SCardApiFunctionTable> = LazyLock::new(|| {
     crate::winscard::system_scard::init_scard_api_table().expect("winscard module loading should not fail")
 });
-
-pub(super) fn save_context(context: ScardContext) {
-    SCARD_CONTEXTS
-        .lock()
-        .expect("SCARD_CONTEXTS mutex locking should not fail")
-        .push(context)
-}
-
-fn is_present(context: ScardContext) -> bool {
-    SCARD_CONTEXTS
-        .lock()
-        .expect("SCARD_CONTEXTS mutex locking should not fail")
-        .contains(&context)
-}
-
-/// Removes `context` from the active contexts and returns whether it was active.
-fn release_context(context: ScardContext) -> bool {
-    let mut contexts = SCARD_CONTEXTS
-        .lock()
-        .expect("SCARD_CONTEXTS mutex locking should not fail");
-
-    if let Some(index) = contexts.iter().position(|ctx| *ctx == context) {
-        contexts.swap_remove(index);
-        true
-    } else {
-        false
-    }
-}
 
 fn create_emulated_smart_card_context() -> WinScardResult<Box<dyn WinScardContext>> {
     Ok(Box::new(PivCardContext::new(
@@ -131,15 +95,12 @@ pub unsafe extern "system" fn SCardEstablishContext(
 
     let scard_context = WinScardContextHandle::with_scard_context(scard_context);
 
-    let raw_ptr = into_raw_ptr(scard_context).expose_provenance();
-    #[allow(clippy::useless_conversion)]
-    let raw_ptr = try_execute!(raw_ptr.try_into(), ErrorKind::InvalidHandle);
-    info!(new_established_context = ?raw_ptr);
+    let handle = try_execute!(register_context(scard_context));
+    info!(new_established_context = ?handle);
     // SAFETY: The `context` is guaranteed to be non-null due to the prior check.
     unsafe {
-        *context = raw_ptr;
+        *context = handle;
     }
-    save_context(raw_ptr);
 
     ErrorKind::Success.into()
 }
@@ -151,24 +112,15 @@ pub unsafe extern "system" fn SCardEstablishContext(
 ///
 /// # Safety
 ///
-/// The `context` must be a valid pointer to a memory region that is allocated by [`SCardEstablishContext`] function.
+/// Any `context` value is accepted: zero fails with `SCARD_E_INVALID_HANDLE`, and a released or never issued handle fails with `ERROR_INVALID_HANDLE`.
+/// `context` and its card handles must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardReleaseContext"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SCardReleaseContext(context: ScardContext) -> ScardStatus {
     check_handle!(context);
 
-    // UNTESTED: The handle must be removed before the context is freed.
-    // Otherwise, another thread can establish a context at the freed address, and its handle is removed instead.
-    // When changing this, check that no handle of a freed context is in `SCARD_CONTEXTS`.
     if release_context(context) {
-        let context_ptr: *mut WinScardContextHandle = ptr::with_exposed_provenance_mut(context);
-        // SAFETY:
-        // - `context` is guaranteed to be non-null due to the prior check.
-        // - `context` is allocated by `SCardEstablishContext` function.
-        //   It guarantees that the pointer was allocated using `Box::into_raw`.
-        let _ = unsafe { Box::from_raw(context_ptr) };
-
         info!("Scard context has been successfully released");
 
         ErrorKind::Success.into()
@@ -185,29 +137,20 @@ pub unsafe extern "system" fn SCardReleaseContext(context: ScardContext) -> Scar
 ///
 /// # Safety
 ///
-/// The `context` must be a valid raw scard context handle.
+/// Any `context` value is accepted: zero, a released, or a never issued handle fails with `ERROR_INVALID_HANDLE`.
+/// `context` and its card handles must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardIsValidContext"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SCardIsValidContext(context: ScardContext) -> ScardStatus {
-    if is_present(context) {
-        check_handle!(context);
+    // SAFETY: `context` is not released during this call.
+    match unsafe { scard_context_to_winscard_context(context) } {
+        Ok(context) if context.is_valid() => ErrorKind::Success.into(),
+        Ok(_) => ERROR_INVALID_HANDLE,
+        Err(_) => {
+            debug!(context, "Provided context is not present in active contexts");
 
-        let context = try_execute!(
-            // SAFETY:
-            // - `context` is guaranteed to be non-zero due to the prior check.
-            // - `context` is a valid raw scard context handle.
-            unsafe { scard_context_to_winscard_context(context) }
-        );
-
-        if context.is_valid() {
-            ErrorKind::Success.into()
-        } else {
             ERROR_INVALID_HANDLE
         }
-    } else {
-        debug!(context, "Provided context is not present in active contexts");
-
-        ERROR_INVALID_HANDLE
     }
 }
 
@@ -237,7 +180,8 @@ pub extern "system" fn SCardListReaderGroupsW(
 ///
 /// # Safety
 ///
-/// - `context` must be a valid raw scard context handle.
+/// - Any `context` value is accepted: zero, a released, or a never issued handle fails with `SCARD_E_INVALID_HANDLE`.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `msz_readers` must be valid for both reads and writes for `*pcch_readers` many bytes, and it must be properly aligned.
 /// - `pcch_readers` must be a properly-aligned pointer valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardListReadersA"))]
@@ -253,9 +197,7 @@ pub unsafe extern "system" fn SCardListReadersA(
     check_null!(pcch_readers);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
@@ -282,6 +224,7 @@ pub unsafe extern "system" fn SCardListReadersA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `msz_readers` must be valid for both reads and writes for `*pcch_readers` many bytes, and it must be properly aligned.
 /// - `pcch_readers` must be a properly-aligned pointer valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardListReadersW"))]
@@ -298,9 +241,7 @@ pub unsafe extern "system" fn SCardListReadersW(
     check_null!(pcch_readers);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
@@ -425,6 +366,7 @@ unsafe fn atr_from_ptr<'a>(pb_atr: LpCByte) -> WinScardResult<&'a [u8]> {
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
@@ -445,9 +387,7 @@ pub unsafe extern "system" fn SCardListCardsA(
     check_null!(pcch_cards);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
@@ -491,6 +431,7 @@ pub unsafe extern "system" fn SCardListCardsA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
 /// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
@@ -511,9 +452,7 @@ pub unsafe extern "system" fn SCardListCardsW(
     check_null!(pcch_cards);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
@@ -603,6 +542,7 @@ pub extern "system" fn SCardGetProviderIdW(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_card_name` must be a non-null pointer to a valid, null-terminated C string representing the card name.
 /// - `szProvider` must be valid for both reads and writes for `*pcch_provider` elements, and it must be properly aligned.
 /// - `pcch_provider` must be a properly-aligned pointer valid for both reads and writes.
@@ -631,9 +571,7 @@ pub unsafe extern "system" fn SCardGetCardTypeProviderNameA(
     );
 
     let context_handle = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
 
@@ -672,6 +610,7 @@ pub unsafe extern "system" fn SCardGetCardTypeProviderNameA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_card_name` must be a non-null pointer to a valid, null-terminated C string representing the card name.
 ///    Must be properly aligned for `u16`.
 /// - `szProvider` must be valid for both reads and writes for `*pcch_provider` elements, and it must be properly aligned.
@@ -703,9 +642,7 @@ pub unsafe extern "system" fn SCardGetCardTypeProviderNameW(
     );
 
     let context_handle = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
 
@@ -917,15 +854,14 @@ pub extern "system" fn SCardForgetCardTypeW(_context: ScardContext, _sz_card_nam
 /// # Safety
 ///
 /// The `context` must be a valid raw scard context handle.
+/// `context` and its card handles must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardFreeMemory"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SCardFreeMemory(context: ScardContext, pv_mem: LpCVoid) -> ScardStatus {
     check_handle!(context);
 
-    // SAFETY:
-    // - `context` is guaranteed to be non-zero due to the prior check.
-    // - `context` is a valid raw scard context handle.
+    // SAFETY: `context` is not released during this call.
     if let Ok(context) = unsafe { raw_scard_context_handle_to_scard_context_handle(context) } {
         if context.free_buffer(pv_mem) {
             info!("Allocated buffer successfully freed");
@@ -1109,6 +1045,7 @@ pub extern "system" fn SCardLocateCardsByATRW(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `rg_reader_state` must point to an array of valid [`ScardReaderStateA`](ffi_types::winscard::ScardReaderStateA) structures.
 ///   Also, it must be valid for both reads and writes for `c_readers` many bytes, and it must be properly aligned.
 ///   Each [`ScardReaderStateA`](ffi_types::winscard::ScardReaderStateA)'s `sz_reader` field must be a non-null pointer
@@ -1126,9 +1063,7 @@ pub unsafe extern "system" fn SCardGetStatusChangeA(
     check_null!(rg_reader_states);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { scard_context_to_winscard_context(context) }
     );
 
@@ -1180,6 +1115,7 @@ pub unsafe extern "system" fn SCardGetStatusChangeA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `rg_reader_state` must point to an array of valid [`ScardReaderStateW`](ffi_types::winscard::ScardReaderStateW) structures.
 ///   Also, it must be valid for both reads and writes for `c_readers` many bytes, and it must be properly aligned.
 ///   Each [`ScardReaderStateW`](ffi_types::winscard::ScardReaderStateW)'s `sz_reader` field must be a non-null pointer
@@ -1197,9 +1133,7 @@ pub unsafe extern "system" fn SCardGetStatusChangeW(
     check_null!(rg_reader_states);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { scard_context_to_winscard_context(context) }
     );
 
@@ -1255,6 +1189,7 @@ pub unsafe extern "system" fn SCardGetStatusChangeW(
 /// # Safety
 ///
 /// The `context` must be a valid raw scard context handle.
+/// `context` and its card handles must not be released by another thread during this call.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardCancel"))]
 #[instrument(ret)]
 #[unsafe(no_mangle)]
@@ -1262,9 +1197,7 @@ pub unsafe extern "system" fn SCardCancel(context: ScardContext) -> ScardStatus 
     check_handle!(context);
 
     let context = try_execute!(
-        // SAFETY:
-        // - `context` is guaranteed to be non-zero due to the prior check.
-        // - `context` is a valid raw scard context handle.
+        // SAFETY: `context` is not released during this call.
         unsafe { scard_context_to_winscard_context(context) }
     );
     try_execute!(context.cancel());
@@ -1290,9 +1223,7 @@ unsafe fn read_cache(
     check_null!(card_identifier, "scard card identifier");
     check_null!(data_len, "data buffer length");
 
-    // SAFETY:
-    // - `context` is guaranteed to be non-zero due to the prior check.
-    // - `context` is a valid raw scard context handle.
+    // SAFETY: `context` is not released during this call.
     let context = unsafe { raw_scard_context_handle_to_scard_context_handle(context) }?;
 
     // SAFETY:
@@ -1326,6 +1257,7 @@ unsafe fn read_cache(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
 /// - `lookup_name` must be a non-null pointer to a valid, null-terminated C string.
 /// - `data` must be valid for both reads and writes for `*data_len` elements, and it must be properly aligned.
@@ -1371,6 +1303,7 @@ pub unsafe extern "system" fn SCardReadCacheA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
 /// - `lookup_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
 /// - `data` must be valid for both reads and writes for `*data_len` elements, and it must be properly aligned.
@@ -1448,7 +1381,7 @@ unsafe fn write_cache(
         &card_identifier.data4,
     );
 
-    // SAFETY: `context` is a valid raw scard context handle.
+    // SAFETY: `context` is not released during this call.
     let context = unsafe { scard_context_to_winscard_context(context) }?;
     // The YubiKey Smart Card Minidriver can call `SCardWriteCacheW` with the `Data` pointer set to NULL and
     // `DataLen` equal to 0.
@@ -1475,6 +1408,7 @@ unsafe fn write_cache(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
 /// - `lookup_name` must be a non-null pointer to a valid, null-terminated C string.
 /// - `data` must be valid for reads for `data_len` elements, and it must be properly aligned.
@@ -1518,6 +1452,7 @@ pub unsafe extern "system" fn SCardWriteCacheA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
 /// - `lookup_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
 /// - `data` must be valid for reads for `data_len` elements, and it must be properly aligned.
@@ -1579,7 +1514,7 @@ unsafe fn get_reader_icon(
     // `pb_icon` can be null.
     check_null!(pcb_icon, "pcb_icon");
 
-    // SAFETY: `context` is a valid raw scard context handle.
+    // SAFETY: `context` is not released during this call.
     let context = unsafe { raw_scard_context_handle_to_scard_context_handle(context) }?;
 
     // SAFETY:
@@ -1605,6 +1540,7 @@ unsafe fn get_reader_icon(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string.
 /// - `pb_icon` can be null. Else, it must be valid for reads for `*pb_icon` elements, and it must be properly aligned.
 /// - `data_len` must be valid for both reads and writes, and it must be properly aligned.
@@ -1646,6 +1582,7 @@ pub unsafe extern "system" fn SCardGetReaderIconA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
 /// - `pb_icon` can be null. Else, it must be valid for reads for `*pb_icon` elements, and it must be properly aligned.
 /// - `data_len` must be valid for both reads and writes, and it must be properly aligned.
@@ -1694,9 +1631,7 @@ unsafe fn get_device_type_id(
     check_handle!(context, "scard context handle");
     check_null!(pdw_device_type_id, "pdw_device_type_id");
 
-    // SAFETY:
-    // - `context` is guaranteed to be non-zero due to the prior check.
-    // - `context` is a valid raw scard context handle.
+    // SAFETY: `context` is not released during this call.
     let context = unsafe { scard_context_to_winscard_context(context) }?;
 
     // SAFETY: `pdw_device_type_id` is guaranteed to be non-null due to the prior check.
@@ -1714,6 +1649,7 @@ unsafe fn get_device_type_id(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string.
 /// - `pdw_device_type_id` must be a properly-aligned pointer, that points to a memory region valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardGetDeviceTypeIdA"))]
@@ -1752,6 +1688,7 @@ pub unsafe extern "system" fn SCardGetDeviceTypeIdA(
 /// # Safety
 ///
 /// - `context` must be a valid raw scard context handle.
+/// - `context` and its card handles must not be released by another thread during this call.
 /// - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
 /// - `pdw_device_type_id` must be a properly-aligned pointer, that points to a memory region valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardGetDeviceTypeIdW"))]

@@ -1,9 +1,13 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::iter::once;
 use std::mem::size_of;
+use std::ptr::NonNull;
 use std::slice::from_raw_parts_mut;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::{fmt, ptr};
 
 use ffi_types::LpCVoid;
@@ -21,9 +25,10 @@ pub(super) struct WinScardContextHandle {
     scard_context: Box<dyn WinScardContext>,
     /// Created smart card handles during the API usage.
     scards: Vec<ScardHandle>,
-    /// Allocated buffers in our smart card context.
-    /// All buffers are `[u8]`, so we need only pointer and don't need to remember its type.
-    allocations: Vec<usize>,
+    /// Buffers allocated in our smart card context and not yet freed.
+    ///
+    /// INVARIANT: Every pointer was returned by `libc::malloc` and has not been freed.
+    allocations: Vec<*mut u8>,
 }
 
 impl fmt::Debug for WinScardContextHandle {
@@ -82,8 +87,7 @@ impl WinScardContextHandle {
         if buff.is_null() {
             return Err(Error::new(ErrorKind::NoMemory, format!("cannot allocate {size} bytes")));
         }
-        let addr = buff.expose_provenance();
-        self.allocations.push(addr);
+        self.allocations.push(buff);
 
         Ok(buff)
     }
@@ -91,15 +95,12 @@ impl WinScardContextHandle {
     /// Deletes the buffer inside the scard context.
     #[instrument(level = "debug", ret)]
     pub(super) fn free_buffer(&mut self, buff: LpCVoid) -> bool {
-        let buff = buff.expose_provenance();
+        if let Some(index) = self.allocations.iter().position(|x| ptr::addr_eq(*x, buff)) {
+            let buff = self.allocations.remove(index);
 
-        if let Some(index) = self.allocations.iter().position(|x| *x == buff) {
-            self.allocations.remove(index);
-
-            let buff = ptr::with_exposed_provenance_mut(buff);
-            // SAFETY: The `allocations` collection contains only allocated memory pointers, so it's
-            // safe to deallocate them using the `libc::free` function.
-            unsafe { libc::free(buff) }
+            // SAFETY: `allocations` contains only pointers returned by `libc::malloc` and not yet freed,
+            // and `buff` was just removed from it, so it is freed once.
+            unsafe { libc::free(buff.cast()) }
 
             true
         } else {
@@ -274,17 +275,13 @@ impl Drop for WinScardContextHandle {
         // [SCardReleaseContext](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardreleasecontext)
         // ...freeing any resources allocated under that context, including SCARDHANDLE objects
         for scard in &self.scards {
-            let raw = ptr::with_exposed_provenance_mut::<WinScardHandle>(*scard);
-            // SAFETY: The `WinScardContextHandle` contains only valid scard handles,
-            // so it's safe to cast them to `WinScardHandle` pointer.
-            let _ = unsafe { Box::from_raw(raw) };
+            release_scard(*scard);
         }
         // ...and memory allocated using the SCARD_AUTOALLOCATE length designator.
         for buff in &self.allocations {
-            let buff = ptr::with_exposed_provenance_mut(*buff);
-            // SAFETY: `WinScardContextHandle` contains only allocated memory pointers.
+            // SAFETY: `allocations` contains only pointers returned by `libc::malloc` and not yet freed.
             unsafe {
-                libc::free(buff);
+                libc::free(buff.cast());
             }
         }
     }
@@ -337,11 +334,11 @@ pub(super) struct FfiScardStatus<'data> {
 
 /// Scard handle representation.
 ///
-/// It also holds a pointer to the smart card context to which it belongs.
+/// It also holds the handle of the smart card context to which it belongs.
 pub(super) struct WinScardHandle {
     /// The emulated smart card.
     scard: Box<dyn WinScard>,
-    /// Pointer to the smart card context to which it belongs.
+    /// Handle of the smart card context to which it belongs.
     context: ScardContext,
 }
 
@@ -371,33 +368,47 @@ impl WinScardHandle {
     }
 
     /// Returns mutable reference to the parent [WinScardContextHandle].
-    pub(super) fn context<'context>(&self) -> WinScardResult<&'context mut WinScardContextHandle> {
-        // SAFETY: The `WinScardHandle` contains a valid context handle.
+    ///
+    /// # Safety
+    ///
+    /// The context of this card handle must not be released while the returned reference is in use.
+    pub(super) unsafe fn context<'context>(&self) -> WinScardResult<&'context mut WinScardContextHandle> {
+        // SAFETY: The context is not released while the returned reference is in use, per the safety preconditions.
         unsafe { raw_scard_context_handle_to_scard_context_handle(self.context) }
     }
 
     /// Returns the requested smart card attribute.
+    ///
+    /// # Safety
+    ///
+    /// The context of this card handle must not be released during this call.
     #[instrument(level = "debug", ret)]
-    pub(super) fn get_attribute(
+    pub(super) unsafe fn get_attribute(
         &self,
         attribute_id: AttributeId,
         buffer_type: RequestedBufferType<'_>,
     ) -> WinScardResult<OutBuffer<'_>> {
         let data = self.scard().get_attribute(attribute_id)?;
 
-        self.context()?.write_to_out_buf(data.as_ref(), buffer_type)
+        // SAFETY: The context is not released during this call, per the safety preconditions.
+        unsafe { self.context() }?.write_to_out_buf(data.as_ref(), buffer_type)
     }
 
     /// Returns smart card status.
+    ///
+    /// # Safety
+    ///
+    /// The context of this card handle must not be released during this call.
     #[instrument(level = "debug", ret)]
-    pub(super) fn status(
+    pub(super) unsafe fn status(
         &mut self,
         readers_buf_type: RequestedBufferType<'_>,
         atr_but_type: RequestedBufferType<'_>,
     ) -> WinScardResult<FfiScardStatus<'_>> {
         let status = self.scard().status()?;
         let readers: Vec<_> = status.readers.into_iter().map(|r| r.to_string()).collect();
-        let context = self.context()?;
+        // SAFETY: The context is not released during this call, per the safety preconditions.
+        let context = unsafe { self.context() }?;
 
         let readers = context.write_multi_string(&readers, readers_buf_type)?;
         let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
@@ -420,15 +431,20 @@ impl WinScardHandle {
     }
 
     /// Returns smart card status but all strings are wide.
+    ///
+    /// # Safety
+    ///
+    /// The context of this card handle must not be released during this call.
     #[instrument(level = "debug", ret)]
-    pub(super) fn status_wide(
+    pub(super) unsafe fn status_wide(
         &mut self,
         readers_buf_type: RequestedBufferType<'_>,
         atr_but_type: RequestedBufferType<'_>,
     ) -> WinScardResult<FfiScardStatus<'_>> {
         let status = self.scard().status()?;
         let readers: Vec<_> = status.readers.into_iter().map(|r| r.to_string()).collect();
-        let context = self.context()?;
+        // SAFETY: The context is not released during this call, per the safety preconditions.
+        let context = unsafe { self.context() }?;
 
         let readers = context.write_multi_string_wide(&readers, readers_buf_type)?;
         let atr = match context.write_to_out_buf(status.atr.as_ref(), atr_but_type) {
@@ -451,103 +467,161 @@ impl WinScardHandle {
     }
 }
 
-/// Tries to convert the raw scard handle to the `&mut dyn WinScard`.
+/// The last handle value issued by any [HandleRegistry].
 ///
-/// # Safety
+/// All registries share it, so a context handle value never equals a card handle value,
+/// and a value of the wrong kind fails the lookup instead of resolving to an unrelated object.
+static LAST_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Objects handed over to the caller as opaque WinSCard handle values.
 ///
-/// The `handle` must be a valid raw scard handle.
-pub(super) unsafe fn scard_handle_to_winscard<'a>(handle: ScardHandle) -> WinScardResult<&'a mut dyn WinScard> {
-    if handle == 0 {
-        return Err(Error::new(ErrorKind::InvalidHandle, "scard handle cannot be zero"));
+/// Handle values are never reused, so a released value and a value that was never issued fail the lookup
+/// instead of reaching freed or arbitrary memory.
+/// Objects are kept behind raw pointers rather than in a `Box`, because moving a `Box` asserts unique access,
+/// which would invalidate the references that calls resolved through the registry.
+struct HandleRegistry<T> {
+    live: HashMap<usize, NonNull<T>>,
+}
+
+// SAFETY: The registry owns each object like a `Box` and hands it out only through `unsafe` resolvers.
+// `T` itself may not be `Send`, because the `WinScard` traits do not require it: WinSCard callers choose the threads
+// that use and release a handle, and the exported functions require that a handle is not released while another call uses it.
+unsafe impl<T> Send for HandleRegistry<T> {}
+
+impl<T> HandleRegistry<T> {
+    fn new() -> Self {
+        Self { live: HashMap::new() }
     }
 
-    let handle_ptr: *mut WinScardHandle = ptr::with_exposed_provenance_mut(handle);
-    // SAFETY:
-    // - `handle` is guaranteed to be non-null due to the prior check.
-    // - `handle` is a valid raw scard handle.
-    if let Some(scard) = unsafe { handle_ptr.as_mut() } {
-        Ok(scard.scard.as_mut())
-    } else {
-        Err(Error::new(
-            ErrorKind::InvalidHandle,
-            "invalid smart card context handle",
-        ))
+    /// Takes ownership of `object` and returns its new handle value.
+    fn register(&mut self, object: T) -> WinScardResult<usize> {
+        let last = LAST_HANDLE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| last.checked_add(1))
+            .map_err(|_| Error::new(ErrorKind::InternalError, "smart card handle values are exhausted"))?;
+        // `fetch_update` succeeded, so `last + 1` did not overflow.
+        let handle = last + 1;
+        self.live.insert(handle, NonNull::from(Box::leak(Box::new(object))));
+
+        Ok(handle)
+    }
+
+    /// Returns the object registered under `handle`.
+    fn get(&self, handle: usize) -> WinScardResult<NonNull<T>> {
+        self.live
+            .get(&handle)
+            .copied()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidHandle, "smart card handle is not registered"))
+    }
+
+    /// Unregisters `handle` and returns the object to free.
+    fn remove(&mut self, handle: usize) -> Option<Box<T>> {
+        let object = self.live.remove(&handle)?;
+
+        // SAFETY: `object` comes from `Box::leak` in `register`, and removing it from `live` hands its ownership back once.
+        Some(unsafe { Box::from_raw(object.as_ptr()) })
     }
 }
 
-/// Tries to convert the raw scard handle to the [&mut WinScardHandle].
+static SCARD_CONTEXTS: LazyLock<Mutex<HandleRegistry<WinScardContextHandle>>> =
+    LazyLock::new(|| Mutex::new(HandleRegistry::new()));
+
+static SCARD_HANDLES: LazyLock<Mutex<HandleRegistry<WinScardHandle>>> =
+    LazyLock::new(|| Mutex::new(HandleRegistry::new()));
+
+/// Locks `registry`, which every operation leaves consistent with a single map call, so a poisoned lock is still usable.
+fn lock<T>(registry: &Mutex<HandleRegistry<T>>) -> MutexGuard<'_, HandleRegistry<T>> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hands `context` over to the caller and returns its handle value.
+pub(super) fn register_context(context: WinScardContextHandle) -> WinScardResult<ScardContext> {
+    lock(&SCARD_CONTEXTS).register(context)
+}
+
+/// Frees the context registered under `context` and its card handles and buffers.
+///
+/// Returns `false` when nothing is registered under `context`.
+pub(super) fn release_context(context: ScardContext) -> bool {
+    let removed = lock(&SCARD_CONTEXTS).remove(context);
+    // The context is freed here, after the registry lock is released, because freeing it releases its card handles.
+    removed.is_some()
+}
+
+/// Hands `scard` over to the caller and returns its handle value.
+pub(super) fn register_scard(scard: WinScardHandle) -> WinScardResult<ScardHandle> {
+    lock(&SCARD_HANDLES).register(scard)
+}
+
+/// Frees the card handle registered under `scard`.
+///
+/// Returns `false` when nothing is registered under `scard`.
+pub(super) fn release_scard(scard: ScardHandle) -> bool {
+    let removed = lock(&SCARD_HANDLES).remove(scard);
+    removed.is_some()
+}
+
+/// Resolves the scard handle to the `&mut dyn WinScard`.
+///
+/// A released or never issued `handle` fails with [`ErrorKind::InvalidHandle`].
 ///
 /// # Safety
 ///
-/// The `h_card` must be a valid raw scard handle.
+/// `handle` must not be released while the returned reference is in use.
+pub(super) unsafe fn scard_handle_to_winscard<'a>(handle: ScardHandle) -> WinScardResult<&'a mut dyn WinScard> {
+    // SAFETY: `handle` is not released while the returned reference is in use, per the safety preconditions.
+    let scard = unsafe { raw_scard_handle_to_scard_handle(handle) }?;
+
+    Ok(scard.scard.as_mut())
+}
+
+/// Resolves the raw scard handle to the [&mut WinScardHandle].
+///
+/// A released or never issued `h_card` fails with [`ErrorKind::InvalidHandle`].
+///
+/// # Safety
+///
+/// `h_card` must not be released while the returned reference is in use.
 pub(super) unsafe fn raw_scard_handle_to_scard_handle<'a>(
     h_card: ScardHandle,
 ) -> WinScardResult<&'a mut WinScardHandle> {
-    if h_card == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidHandle,
-            "scard context handle cannot be zero",
-        ));
-    }
+    let mut h_card_ptr = lock(&SCARD_HANDLES).get(h_card)?;
 
-    let h_card_ptr: *mut WinScardHandle = ptr::with_exposed_provenance_mut(h_card);
-    // SAFETY:
-    // - `h_card` is guaranteed to be non-null due to the prior check.
-    // - `h_card` is a valid raw scard handle.
-    unsafe { h_card_ptr.as_mut() }
-        .ok_or_else(|| Error::new(ErrorKind::InvalidHandle, "raw scard context handle is invalid"))
+    // SAFETY: The registry owns the card handle until `h_card` is released, which does not happen while the
+    // returned reference is in use, per the safety preconditions.
+    Ok(unsafe { h_card_ptr.as_mut() })
 }
 
-/// Tries to convert the raw scard context handle to the [&mut WinScardContextHandle].
+/// Resolves the raw scard context handle to the [&mut WinScardContextHandle].
+///
+/// A released or never issued `h_context` fails with [`ErrorKind::InvalidHandle`].
 ///
 /// # Safety
 ///
-/// The `h_context` must be a valid raw scard context handle.
+/// `h_context` must not be released while the returned reference is in use.
 pub(super) unsafe fn raw_scard_context_handle_to_scard_context_handle<'a>(
     h_context: ScardContext,
 ) -> WinScardResult<&'a mut WinScardContextHandle> {
-    if h_context == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidHandle,
-            "scard context handle cannot be zero",
-        ));
-    }
+    let mut h_context_ptr = lock(&SCARD_CONTEXTS).get(h_context)?;
 
-    let h_context_ptr: *mut WinScardContextHandle = ptr::with_exposed_provenance_mut(h_context);
-    // SAFETY:
-    // - `h_context` is guaranteed to be non-null due to the prior check.
-    // - `h_context` is a valid raw scard context handle.
-    unsafe { h_context_ptr.as_mut() }
-        .ok_or_else(|| Error::new(ErrorKind::InvalidHandle, "raw scard context handle is invalid"))
+    // SAFETY: The registry owns the context until `h_context` is released, which does not happen while the
+    // returned reference is in use, per the safety preconditions.
+    Ok(unsafe { h_context_ptr.as_mut() })
 }
 
-/// Tries to convert the raw scard context handle to the `&mut dyn WinScardContext`.
+/// Resolves the raw scard context handle to the `&mut dyn WinScardContext`.
+///
+/// A released or never issued `handle` fails with [`ErrorKind::InvalidHandle`].
 ///
 /// # Safety
 ///
-/// The `handle` must be a valid raw scard context handle.
+/// `handle` must not be released while the returned reference is in use.
 pub(super) unsafe fn scard_context_to_winscard_context<'a>(
     handle: ScardContext,
 ) -> WinScardResult<&'a mut dyn WinScardContext> {
-    if handle == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidHandle,
-            "scard context handle cannot be zero",
-        ));
-    }
+    // SAFETY: `handle` is not released while the returned reference is in use, per the safety preconditions.
+    let context = unsafe { raw_scard_context_handle_to_scard_context_handle(handle) }?;
 
-    let handle_ptr: *mut WinScardContextHandle = ptr::with_exposed_provenance_mut(handle);
-    // SAFETY:
-    // - `handle` is guaranteed to be non-null due to the prior check.
-    // - `handle` is a valid raw scard context handle.
-    if let Some(context) = unsafe { handle_ptr.as_mut() } {
-        Ok(context.scard_context.as_mut())
-    } else {
-        Err(Error::new(
-            ErrorKind::InvalidHandle,
-            "invalid smart card context handle",
-        ))
-    }
+    Ok(context.scard_context.as_mut())
 }
 
 /// Copies data from the Rust [IoRequest] to the C `SCARD_IO_REQUEST` ([LpScardIoRequest]).

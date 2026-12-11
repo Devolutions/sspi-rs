@@ -1,10 +1,11 @@
 use std::ffi::CString;
+use std::ptr;
 
 use winscard::winscard::State;
 
 use super::*;
 use crate::winscard::buf_alloc::SCARD_AUTOALLOCATE;
-use crate::winscard::scard_context::{SCardFreeMemory, SCardReleaseContext};
+use crate::winscard::scard_context::{SCardFreeMemory, SCardIsValidContext, SCardReleaseContext};
 use crate::winscard::test_utils::{ATR, READER_NAME, establish_test_context};
 
 /// `SCARD_SHARE_SHARED`.
@@ -36,8 +37,8 @@ fn connect(context: ScardContext) -> ScardHandle {
     handle
 }
 
-/// Under Miri, this test fails with a memory leak if `SCardDisconnect` does not free the card handle,
-/// and with a double free if `SCardReleaseContext` frees it again.
+/// `SCardDisconnect` frees the card handle by unregistering it, so the registry no longer resolves it,
+/// and releasing the context afterwards still succeeds.
 #[test]
 fn disconnect_frees_card_handle() {
     let context = establish_test_context();
@@ -45,8 +46,56 @@ fn disconnect_frees_card_handle() {
 
     // SAFETY: `handle` is a valid card handle.
     assert_eq!(0, unsafe { SCardDisconnect(handle, LEAVE_CARD) });
+    // SAFETY: A failed lookup returns no reference.
+    assert!(unsafe { raw_scard_handle_to_scard_handle(handle) }.is_err());
     // SAFETY: `context` is a valid context handle.
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+/// A disconnected card handle stays invalid after another card is connected, so it never reaches another card.
+#[test]
+fn disconnected_card_handle_is_rejected() {
+    let context = establish_test_context();
+    let disconnected = connect(context);
+    // SAFETY: `disconnected` is a valid card handle.
+    assert_eq!(0, unsafe { SCardDisconnect(disconnected, LEAVE_CARD) });
+    let live = connect(context);
+
+    // SAFETY: `SCardDisconnect` accepts any handle value.
+    // oracle: smart card return values, SCARD_E_INVALID_HANDLE: "The supplied handle was not valid."
+    assert_eq!(u32::from(ErrorKind::InvalidHandle), unsafe {
+        SCardDisconnect(disconnected, LEAVE_CARD)
+    });
+
+    // SAFETY: `live` is a valid card handle.
+    assert_eq!(0, unsafe { SCardDisconnect(live, LEAVE_CARD) });
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+/// `SCardReleaseContext` frees the card handles of the context, so they become invalid with it.
+#[test]
+fn card_handle_of_released_context_is_rejected() {
+    let context = establish_test_context();
+    let handle = connect(context);
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+
+    // SAFETY: `SCardDisconnect` accepts any handle value.
+    // oracle: smart card return values, SCARD_E_INVALID_HANDLE: "The supplied handle was not valid."
+    assert_eq!(u32::from(ErrorKind::InvalidHandle), unsafe {
+        SCardDisconnect(handle, LEAVE_CARD)
+    });
+}
+
+/// A card handle value that `SCardConnect` never returned must not be dereferenced.
+#[test]
+fn forged_card_handle_is_rejected() {
+    // SAFETY: `SCardDisconnect` accepts any handle value.
+    // oracle: smart card return values, SCARD_E_INVALID_HANDLE: "The supplied handle was not valid."
+    assert_eq!(u32::from(ErrorKind::InvalidHandle), unsafe {
+        SCardDisconnect(ScardHandle::MAX, LEAVE_CARD)
+    });
 }
 
 /// Returns the number of buffers allocated in `context` and not yet freed.
@@ -158,6 +207,25 @@ fn status_a_hands_auto_allocated_readers_to_caller() {
     assert_eq!(0, unsafe { SCardFreeMemory(context, readers.cast()) });
     // SAFETY: `handle` is a valid card handle.
     assert_eq!(0, unsafe { SCardDisconnect(handle, LEAVE_CARD) });
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+/// A card handle is not a context handle, so the context functions reject it and leave its context usable.
+#[test]
+fn card_handle_is_rejected_as_context_handle() {
+    let context = establish_test_context();
+    let handle = connect(context);
+
+    // SAFETY: `SCardIsValidContext` and `SCardReleaseContext` accept any handle value.
+    let (is_valid_status, release_status) = unsafe { (SCardIsValidContext(handle), SCardReleaseContext(handle)) };
+    // oracle: SCardIsValidContext and SCardReleaseContext documentation: an invalid `hContext` returns ERROR_INVALID_HANDLE.
+    assert_eq!((6, 6), (is_valid_status, release_status));
+
+    // SAFETY: `context` is a valid context handle and `handle` a valid card handle.
+    assert_eq!((0, 0), unsafe {
+        (SCardIsValidContext(context), SCardDisconnect(handle, LEAVE_CARD))
+    });
     // SAFETY: `context` is a valid context handle.
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
 }
