@@ -52,12 +52,27 @@ impl Identity {
         Self { cert, key }
     }
 
+    /// Issues the certificate of an intermediate CA.
+    pub(crate) fn issue_ca(&self, name: &str) -> Self {
+        let key = generate_key();
+        let builder = CertificateBuilder::new();
+        set_validity(&builder, Validity::CURRENT);
+        let cert = builder
+            .subject(DirectoryName::new_common_name(name), key.to_public_key().unwrap())
+            .issuer_cert(&self.cert, &self.key)
+            .ca(true)
+            .build()
+            .unwrap();
+
+        Self { cert, key }
+    }
+
     /// Issues a KDC certificate for the realm.
     ///
     /// It carries what [Receipt of KDC Reply] requires: the name of the TGS of the realm and `id-pkinit-KPKdc`.
     ///
     /// [Receipt of KDC Reply]: https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4
-    pub(crate) fn issue_kdc(&self, realm: &str) -> Self {
+    pub(crate) fn issue_kdc(&self, realm: &str, validity: Validity) -> Self {
         let krb_string = |value: &str| KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap());
         let tgs_name = Krb5PrincipalName {
             realm: ExplicitContextTag0::from(krb_string(realm)),
@@ -72,7 +87,7 @@ impl Identity {
 
         let key = generate_key();
         let builder = CertificateBuilder::new();
-        set_validity(&builder, Validity::CURRENT);
+        set_validity(&builder, validity);
         let cert = builder
             .subject(DirectoryName::new_common_name("kdc"), key.to_public_key().unwrap())
             .issuer_cert(&self.cert, &self.key)
