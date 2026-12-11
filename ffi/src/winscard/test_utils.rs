@@ -14,9 +14,7 @@ use winscard::winscard::{
 };
 use winscard::{Error, ErrorKind, WinScardResult};
 
-use crate::utils::into_raw_ptr;
-use crate::winscard::scard_context::save_context;
-use crate::winscard::scard_handle::WinScardContextHandle;
+use crate::winscard::scard_handle::{WinScardContextHandle, register_context};
 
 /// Name of the only reader of the test smart card context.
 pub(super) const READER_NAME: &str = "Reader 0";
@@ -33,10 +31,7 @@ pub(super) const CARD_MODULE_NAME: &str = "test.dll\0";
 ///
 /// Release the returned context with `SCardReleaseContext`.
 pub(super) fn establish_test_context() -> ScardContext {
-    let context = into_raw_ptr(WinScardContextHandle::with_scard_context(Box::new(TestContext))).expose_provenance();
-    save_context(context);
-
-    context
+    register_context(WinScardContextHandle::with_scard_context(Box::new(TestContext))).expect("context registration")
 }
 
 fn unsupported<T>() -> WinScardResult<T> {
