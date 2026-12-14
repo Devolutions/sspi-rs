@@ -14,8 +14,8 @@ fn io_request() -> IoRequest {
     }
 }
 
-// oracle: `cbPciLength` is the length of the whole structure including the `SCARD_IO_REQUEST` header (8 bytes),
-// https://learn.microsoft.com/en-us/windows/win32/api/winscard/ns-winscard-scard_io_request
+// oracle: spec Microsoft Learn winscard.h §SCARD_IO_REQUEST structure: `cbPciLength` is the length of the header
+// (8 bytes) and the protocol control information that follows it.
 #[test]
 fn io_request_pci_is_copied_after_header() {
     let mut request = IoRequestWithPci {
@@ -35,6 +35,8 @@ fn io_request_pci_is_copied_after_header() {
 }
 
 /// A header-only `cbPciLength` has no room for the PCI bytes, which would otherwise be written past the structure.
+// oracle: spec Microsoft Learn winscard.h §SCARD_IO_REQUEST structure: `cbPciLength` is the length of the header
+// (8 bytes) and the protocol control information that follows it.
 #[test]
 fn io_request_without_room_for_pci_is_rejected() {
     let mut request = ScardIoRequest {

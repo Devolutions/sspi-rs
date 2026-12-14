@@ -714,26 +714,28 @@ impl WinScardContext for SystemScardContext {
             use crate::winscard::buf_alloc::SCARD_AUTOALLOCATE;
 
             let mut data_len = SCARD_AUTOALLOCATE;
-            let mut data: *mut u8 = null_mut();
+            let mut data: *mut u16 = null_mut();
 
-            let c_card_name = CString::new(_card_name)?;
+            // The wide function is used, because the ANSI one returns the name in the ANSI code page,
+            // which is not UTF-8.
+            let card_name: Vec<u16> = _card_name.encode_utf16().chain([0]).collect();
 
             try_execute!(
                 // SAFETY:
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
-                // - `c_card_name` is a valid, null-terminated C String due to the `CString` type.
+                // - `card_name` is a null-terminated UTF-16 string.
                 // - `&mut data` is a properly-aligned, writable pointer to a local pointer. It can
                 //   be null because it receives the provider name upon successful completion of this function.
                 unsafe {
-                    (self.api.SCardGetCardTypeProviderNameA)(
+                    (self.api.SCardGetCardTypeProviderNameW)(
                         self.h_context,
-                        c_card_name.as_ptr().cast(),
+                        card_name.as_ptr(),
                         provider_id.into(),
                         std::ptr::addr_of_mut!(data).cast(),
                         &mut data_len,
                     )
                 },
-                "SCardGetCardTypeProviderNameA failed"
+                "SCardGetCardTypeProviderNameW failed"
             )?;
 
             let data_len: usize = if let Ok(len) = data_len.try_into() {
@@ -742,7 +744,7 @@ impl WinScardContext for SystemScardContext {
                 try_execute!(
                     // SAFETY:
                     // - `h_context` is set by a previous call to `SCardEstablishContext`.
-                    // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
+                    // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameW`.
                     unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
                     "SCardFreeMemory failed"
                 )?;
@@ -750,7 +752,7 @@ impl WinScardContext for SystemScardContext {
                 return Err(Error::new(ErrorKind::InternalError, "u32 to usize conversion error"));
             };
 
-            // SAFETY: `data` pointer is a local pointer that was initialized by `SCardGetCardTypeProviderNameA` function.
+            // SAFETY: `data` was initialized by `SCardGetCardTypeProviderNameW` with `data_len` UTF-16 code units.
             let mut name = unsafe { from_raw_parts(data, data_len) }.to_vec();
 
             // UNTESTED: `data` must be freed on every path after a successful call, including success.
@@ -758,18 +760,18 @@ impl WinScardContext for SystemScardContext {
             try_execute!(
                 // SAFETY:
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
-                // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameA`.
+                // - `data` is a valid pointer that was allocated by a previous call to `SCardGetCardTypeProviderNameW`.
                 unsafe { (self.api.SCardFreeMemory)(self.h_context, data.cast()) },
                 "SCardFreeMemory failed"
             )?;
 
             // The returned length includes the null terminator.
-            if let Some(nul_position) = name.iter().position(|byte| *byte == 0) {
+            if let Some(nul_position) = name.iter().position(|unit| *unit == 0) {
                 name.truncate(nul_position);
             }
 
-            let name = String::from_utf8(name)
-                .map_err(|_| Error::new(ErrorKind::InternalError, "card type provider name is not valid UTF-8"))?;
+            let name = String::from_utf16(&name)
+                .map_err(|_| Error::new(ErrorKind::InternalError, "card type provider name is not valid UTF-16"))?;
 
             Ok(Cow::Owned(name))
         }

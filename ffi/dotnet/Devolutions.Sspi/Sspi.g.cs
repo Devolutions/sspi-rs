@@ -693,7 +693,8 @@ namespace Devolutions.Sspi
         ///  - `context` must be a valid raw scard context handle.
         ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
-        ///  - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
+        ///  - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
+        ///    `*pcch_cards` elements, and it must be properly aligned.
         ///  - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardListCardsA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -710,7 +711,8 @@ namespace Devolutions.Sspi
         ///  - `context` must be a valid raw scard context handle.
         ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
-        ///  - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
+        ///  - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
+        ///    `*pcch_cards` elements, and it must be properly aligned.
         ///  - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardListCardsW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

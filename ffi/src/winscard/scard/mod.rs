@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use std::ffi::CStr;
 use std::ptr;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
@@ -758,3 +755,6 @@ pub extern "system" fn GetOpenCardNameA(_p: LpOpenCardNameA) -> ScardStatus {
 pub extern "system" fn GetOpenCardNameW(_p: LpOpenCardNameW) -> ScardStatus {
     ErrorKind::UnsupportedFeature.into()
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,6 +17,7 @@ fn save_out_buf_wide_writes_allocated_pointer_to_unaligned_buffer() {
     // SAFETY: `save_out_buf_wide` wrote a pointer at `p_buf`.
     let written = unsafe { ptr::read_unaligned(p_buf.cast::<*mut u8>()) };
     assert_eq!(data_ptr, written);
-    // oracle: the wide variant reports the length in UTF-16 code units.
+    // oracle: spec Microsoft Learn winscard.h §SCardListReadersW function: the wide functions count the length
+    // in characters.
     assert_eq!(2, cb_buf);
 }

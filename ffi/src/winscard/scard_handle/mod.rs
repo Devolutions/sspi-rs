@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use std::iter::once;
 use std::mem::size_of;
 use std::slice::from_raw_parts_mut;
@@ -618,3 +615,6 @@ impl WinScardContextHandle {
         self.allocations.len()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -38,6 +38,8 @@ fn connect(context: ScardContext) -> ScardHandle {
 
 /// Under Miri, this test fails with a memory leak if `SCardDisconnect` does not free the card handle,
 /// and with a double free if `SCardReleaseContext` frees it again.
+// oracle: spec Microsoft Learn winscard.h §SCardReleaseContext function: releasing a context frees the card handles
+// that are still open under it, so a disconnected handle is not freed again.
 #[test]
 fn disconnect_frees_card_handle() {
     let context = establish_test_context();
@@ -81,7 +83,10 @@ fn status_a_with_too_small_atr_buffer_keeps_no_reader_allocation() {
         )
     };
 
+    // oracle: spec Microsoft Learn winscard.h §SCardStatusA function: an ATR buffer too small for the ATR fails
+    // the call.
     assert_eq!(u32::from(ErrorKind::InsufficientBuffer), status);
+    // oracle: mutant SCardStatus keeps the auto-allocated reader names in the context when the ATR copy fails.
     assert_eq!(0, allocation_count(context));
     // SAFETY: `handle` is a valid card handle.
     assert_eq!(0, unsafe { SCardDisconnect(handle, LEAVE_CARD) });
@@ -113,7 +118,10 @@ fn status_w_with_too_small_atr_buffer_keeps_no_reader_allocation() {
         )
     };
 
+    // oracle: spec Microsoft Learn winscard.h §SCardStatusA function: an ATR buffer too small for the ATR fails
+    // the call.
     assert_eq!(u32::from(ErrorKind::InsufficientBuffer), status);
+    // oracle: mutant SCardStatus keeps the auto-allocated reader names in the context when the ATR copy fails.
     assert_eq!(0, allocation_count(context));
     // SAFETY: `handle` is a valid card handle.
     assert_eq!(0, unsafe { SCardDisconnect(handle, LEAVE_CARD) });
@@ -125,6 +133,8 @@ fn status_w_with_too_small_atr_buffer_keeps_no_reader_allocation() {
 ///
 /// Also run it under [Miri](https://github.com/rust-lang/miri) with `MIRIFLAGS=-Zmiri-recursive-validation`,
 /// which rejects references to the uninitialized allocation.
+// oracle: spec Microsoft Learn winscard.h §SCardStatusA function: with `SCARD_AUTOALLOCATE`, `mszReaderNames` receives
+// the allocated reader names, which the caller frees with `SCardFreeMemory`.
 #[test]
 fn status_a_hands_auto_allocated_readers_to_caller() {
     let context = establish_test_context();

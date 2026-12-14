@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn reader_state_atr_is_clamped_to_pcsc_lite_max_atr_size() {
-        // oracle: pcsc-lite `rgbAtr` holds `MAX_ATR_SIZE` (33) bytes, while the Windows ATR buffer holds 36.
+        // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_READERSTATE: `rgbAtr` holds `MAX_ATR_SIZE` (33) bytes.
         let state = ScardReaderState::new(ptr::null(), &reader_state(36));
 
         let (cb_atr, rgb_atr) = (state.cb_atr, state.rgb_atr);
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn reader_state_update_clamps_pcsc_lite_atr_length() {
-        // oracle: `cbAtr` comes from pcsc-lite and must not make the copy exceed its 33-byte `rgbAtr`.
+        // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_READERSTATE: `rgbAtr` holds `MAX_ATR_SIZE` (33) bytes.
         let mut state = ScardReaderState::new(ptr::null(), &reader_state(20));
         state.cb_atr = 200;
         let mut updated = reader_state(0);
@@ -489,7 +489,8 @@ mod tests {
 
         state.update(&mut updated).unwrap();
 
-        // oracle: pcsc-lite `SCardGetStatusChange` documentation: the upper 16 bits of `dwEventState` hold the event count.
+        // oracle: spec pcsc-lite API documentation §SCardGetStatusChange: the upper 16 bits of `dwEventState` hold
+        // the event count.
         assert_eq!(updated.event_state.bits(), 0x0003_0022);
     }
 

@@ -1,4 +1,4 @@
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use super::*;
 use crate::winscard::test_utils::{CARD_NAME, establish_test_context};
@@ -9,7 +9,7 @@ fn atr_len(buf: &[u8]) -> WinScardResult<usize> {
     unsafe { atr_from_ptr(buf.as_ptr()) }.map(<[u8]>::len)
 }
 
-// oracle: ATR captured from a YubiKey 5: TA1 TB1 TC1 TD1(T=1) TD2(T=1) TA3 TB3, 13 historical bytes, and TCK.
+// oracle: reference YubiKey 5 ATR capture: TA1 TB1 TC1 TD1(T=1) TD2(T=1) TA3 TB3, 13 historical bytes, and TCK.
 #[test]
 fn atr_len_of_yubikey_atr_includes_interface_bytes_and_tck() {
     let atr = [
@@ -20,7 +20,7 @@ fn atr_len_of_yubikey_atr_includes_interface_bytes_and_tck() {
     assert_eq!(23, atr_len(&atr).unwrap());
 }
 
-// oracle: ISO/IEC 7816-3 section 8.2: TCK is absent when only T=0 is indicated, which is implied without TD1.
+// oracle: spec ISO/IEC 7816-3 §8.2: TCK is absent when only T=0 is indicated, which is implied without TD1.
 #[test]
 fn atr_len_of_t0_atr_excludes_tck() {
     // Schlumberger Multiflex 3k: no interface bytes and 2 historical bytes.
@@ -29,7 +29,7 @@ fn atr_len_of_t0_atr_excludes_tck() {
     assert_eq!(4, atr_len(&atr).unwrap());
 }
 
-// oracle: ISO/IEC 7816-3 section 8.2: TCK is present when any protocol other than T=0 is indicated.
+// oracle: spec ISO/IEC 7816-3 §8.2: TCK is present when any protocol other than T=0 is indicated.
 #[test]
 fn atr_len_of_t0_then_t1_atr_includes_tck() {
     // PC/SC ATR of a contactless ISO/IEC 14443-4 card without historical bytes: TD1(T=0) TD2(T=1) and TCK.
@@ -38,7 +38,7 @@ fn atr_len_of_t0_then_t1_atr_includes_tck() {
     assert_eq!(5, atr_len(&atr).unwrap());
 }
 
-// oracle: an ATR is at most 33 bytes long, as pcsc-lite `MAX_ATR_SIZE` and the Windows ATR buffers assume.
+// oracle: spec ISO/IEC 7816-3 §8.2: at most 32 characters follow TS, so an ATR is at most 33 bytes long.
 #[test]
 fn atr_longer_than_33_bytes_is_rejected() {
     // Four full interface byte groups (16 bytes), 15 historical bytes, and TCK: 34 bytes.
@@ -54,6 +54,7 @@ fn atr_longer_than_33_bytes_is_rejected() {
 }
 
 /// A TD chain that never ends must be rejected without reading past the maximal ATR length.
+// oracle: spec ISO/IEC 7816-3 §8.2: at most 32 characters follow TS, so an ATR is at most 33 bytes long.
 #[test]
 fn atr_with_endless_interface_bytes_is_rejected_within_33_bytes() {
     // Every TDi announces only TD(i+1).
@@ -66,6 +67,7 @@ fn atr_with_endless_interface_bytes_is_rejected_within_33_bytes() {
 }
 
 /// `SCardListCards` used to read 32 bytes of the ATR regardless of its length.
+// oracle: mutant SCardListCards reads a fixed number of bytes from `pbAtr` instead of the length of its ATR.
 #[test]
 fn list_cards_reads_only_the_atr_bytes() {
     let context = establish_test_context();
@@ -95,6 +97,43 @@ fn list_cards_reads_only_the_atr_bytes() {
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
 }
 
+#[test]
+fn list_cards_a_with_null_buffer_returns_required_length() {
+    let context = establish_test_context();
+    let mut cards_len = 0;
+
+    // SAFETY: `context` is a valid context handle, and a null `mszCards` asks for the length only.
+    let status = unsafe { SCardListCardsA(context, null(), null(), 0, null_mut(), &mut cards_len) };
+
+    // oracle: spec Microsoft Learn winscard.h §SCardListCardsA function: a NULL `mszCards` returns the required length
+    // and a success code.
+    assert_eq!(0, status);
+    // The multi-string of the one test card: its name and two terminators.
+    assert_eq!(CARD_NAME.len() + 2, usize::try_from(cards_len).unwrap());
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
+#[test]
+fn list_cards_w_with_null_buffer_returns_required_length() {
+    let context = establish_test_context();
+    let mut cards_len = 0;
+
+    // SAFETY: `context` is a valid context handle, and a null `mszCards` asks for the length only.
+    let status = unsafe { SCardListCardsW(context, null(), null(), 0, null_mut(), &mut cards_len) };
+
+    // oracle: spec Microsoft Learn winscard.h §SCardListCardsW function: a NULL `mszCards` returns the required length
+    // in characters and a success code.
+    assert_eq!(0, status);
+    // The multi-string of the one test card: its name and two terminators.
+    assert_eq!(
+        CARD_NAME.encode_utf16().count() + 2,
+        usize::try_from(cards_len).unwrap()
+    );
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
 /// `SCARD_PROVIDER_CSP`, whose test name has no terminator, and `SCARD_PROVIDER_CARD_MODULE`, whose test name has one.
 const PROVIDERS: [(u32, &str); 2] = [(2, "Test CSP"), (0x8000_0001, "test.dll")];
 
@@ -118,8 +157,8 @@ fn card_type_provider_name_a_is_null_terminated() {
             )
         };
 
-        // oracle: SCardGetCardTypeProviderName documentation: `pcchProvider` receives the number of characters
-        // including the terminating null character.
+        // oracle: spec Microsoft Learn winscard.h §SCardGetCardTypeProviderNameA function: `pcchProvider` receives the
+        // number of characters including the terminating null character.
         assert_eq!(0, status, "provider {provider_id:#x}");
         let expected = [expected.as_bytes(), b"\0"].concat();
         assert_eq!(
@@ -155,8 +194,8 @@ fn card_type_provider_name_w_is_null_terminated() {
             )
         };
 
-        // oracle: SCardGetCardTypeProviderName documentation: `pcchProvider` receives the number of characters
-        // including the terminating null character.
+        // oracle: spec Microsoft Learn winscard.h §SCardGetCardTypeProviderNameW function: `pcchProvider` receives the
+        // number of characters including the terminating null character.
         assert_eq!(0, status, "provider {provider_id:#x}");
         let expected = expected.encode_utf16().chain([0]).collect::<Vec<_>>();
         assert_eq!(

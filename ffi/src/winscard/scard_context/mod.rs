@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -427,7 +424,8 @@ unsafe fn atr_from_ptr<'a>(pb_atr: LpCByte) -> WinScardResult<&'a [u8]> {
 /// - `context` must be a valid raw scard context handle.
 /// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
-/// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
+/// - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
+///   `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardListCardsA"))]
 #[instrument(ret)]
@@ -441,7 +439,7 @@ pub unsafe extern "system" fn SCardListCardsA(
     pcch_cards: LpDword,
 ) -> ScardStatus {
     check_handle!(context);
-    check_null!(msz_cards);
+    // A null `msz_cards` asks for the required length.
     check_null!(pcch_cards);
 
     let context = try_execute!(
@@ -451,7 +449,7 @@ pub unsafe extern "system" fn SCardListCardsA(
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
-        // SAFETY: `msz_cards` is valid for both reads and writes for `*pcch_cards` many elements.
+        // SAFETY: `msz_cards` is null or valid for both reads and writes for `*pcch_cards` many elements.
         unsafe { build_buf_request_type(msz_cards, pcch_cards) }
     );
     let atr = if pb_atr.is_null() {
@@ -493,7 +491,8 @@ pub unsafe extern "system" fn SCardListCardsA(
 /// - `context` must be a valid raw scard context handle.
 /// - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
 /// - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
-/// - `msz_cards` must be valid for both reads and writes for `*pcch_cards` elements, and it must be properly aligned.
+/// - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
+///   `*pcch_cards` elements, and it must be properly aligned.
 /// - `pcch_cards` must be a properly-aligned pointer valid for both reads and writes.
 #[cfg_attr(windows, rename_symbol(to = "Rust_SCardListCardsW"))]
 #[instrument(ret)]
@@ -507,7 +506,7 @@ pub unsafe extern "system" fn SCardListCardsW(
     pcch_cards: LpDword,
 ) -> ScardStatus {
     check_handle!(context);
-    check_null!(msz_cards);
+    // A null `msz_cards` asks for the required length.
     check_null!(pcch_cards);
 
     let context = try_execute!(
@@ -517,7 +516,7 @@ pub unsafe extern "system" fn SCardListCardsW(
         unsafe { raw_scard_context_handle_to_scard_context_handle(context) }
     );
     let buffer_type = try_execute!(
-        // SAFETY: `msz_cards` is valid for both reads and writes for `*pcch_cards` many elements.
+        // SAFETY: `msz_cards` is null or valid for both reads and writes for `*pcch_cards` many elements.
         unsafe { build_buf_request_type_wide(msz_cards, pcch_cards) }
     );
     let atr = if pb_atr.is_null() {
@@ -1839,3 +1838,6 @@ pub extern "system" fn SCardListReadersWithDeviceInstanceIdW(
 pub extern "system" fn SCardAudit(_context: ScardContext, _dw_event: u32) -> ScardStatus {
     ErrorKind::UnsupportedFeature.into()
 }
+
+#[cfg(test)]
+mod tests;
