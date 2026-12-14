@@ -480,7 +480,10 @@ fn check_dh_key_expiration(dh_key_info: &KdcDhKeyInfo, now: Option<OffsetDateTim
 
 /// Checks a KDC DH key that the KDC reuses.
 ///
-/// The nonce must be zero or echo this request, and the key must not be used past `dhKeyExpiration`.
+/// [RFC 4556, Section 3.2.3: Generation of KDC Reply][pkinit-reply] specifies a zero nonce and prohibits using the key past `dhKeyExpiration`.
+/// As a compatibility exception, the nonce can also be an exact echo of the current request.
+///
+/// [pkinit-reply]: https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3
 #[cfg(feature = "scard")]
 pub(crate) fn check_reused_kdc_dh_key(
     nonce_is_valid: bool,
@@ -1057,6 +1060,7 @@ mod kdc_dh_key_info_nonce_tests {
         check_kdc_dh_key_info_nonce(&signed_data, 0x0102_0304, before_expiration()).unwrap();
     }
 
+    // oracle: reference macOS ARM64 PKINIT capture summarized in https://github.com/Devolutions/sspi-rs/pull/833
     #[test]
     fn reused_key_echoing_the_request_nonce_is_accepted_before_its_expiration() {
         let signed_data = signed_data(vec![0x01, 0x02, 0x03, 0x04], true);
@@ -1064,6 +1068,7 @@ mod kdc_dh_key_info_nonce_tests {
         check_kdc_dh_key_info_nonce(&signed_data, 0x0102_0304, before_expiration()).unwrap();
     }
 
+    // oracle: spec RFC 4556 §3.2.3 (a reused key does not permit an unrelated nonzero nonce).
     #[test]
     fn reused_key_with_a_mismatched_nonzero_nonce_is_rejected() {
         let signed_data = signed_data(vec![0x01, 0x02, 0x03, 0x05], true);

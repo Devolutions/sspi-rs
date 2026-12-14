@@ -1358,6 +1358,123 @@ fn spnego_kerberos_ntlm_fallback_spn_ip_address() {
     );
 }
 
+#[cfg(feature = "scard")]
+mod pkinit {
+    use picky::key::PrivateKey;
+    use picky::x509::Cert;
+    use picky_asn1_x509::content_info::ContentValue;
+    use picky_asn1_x509::pkcs7::Pkcs7Certificate;
+    use picky_krb::constants::types::{NT_ENTERPRISE, PA_PK_AS_REQ};
+    use picky_krb::messages::AsReq;
+    use picky_krb::pkinit::{EcAuthPack, PaPkAsReq};
+    use sspi::generator::NetworkRequest;
+    use sspi::{SmartCardIdentity, SmartCardType};
+
+    use super::*;
+
+    const PKINIT_INSPECTED: &str = "PKINIT AS-REQ inspected";
+
+    struct PkinitRequestInspector(NetworkClientMock);
+
+    impl NetworkClient for PkinitRequestInspector {
+        fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+            let request_body: AsReq = picky_asn1_der::from_bytes(&request.data[4..]).unwrap();
+            let pkinit = request_body
+                .0
+                .padata
+                .0
+                .as_ref()
+                .and_then(|padata| padata.0.iter().find(|pa_data| pa_data.padata_type.0.0 == PA_PK_AS_REQ));
+            let Some(pkinit) = pkinit else {
+                return self.0.send(request);
+            };
+
+            let pkinit: PaPkAsReq = picky_asn1_der::from_bytes(&pkinit.padata_data.0.0).unwrap();
+            let signed_pack: Pkcs7Certificate = picky_asn1_der::from_bytes(&pkinit.signed_auth_pack.0.0).unwrap();
+            let Some(content) = signed_pack.signed_data.0.content_info.content else {
+                panic!("PKINIT request must include a signed AuthPack");
+            };
+            let ContentValue::OctetString(encoded_pack) = content.0 else {
+                panic!("AuthPack must be an octet string");
+            };
+            let auth_pack: EcAuthPack = picky_asn1_der::from_bytes(&encoded_pack.0).unwrap();
+
+            assert_eq!(request_body.0.req_body.0.nonce.0, auth_pack.pk_authenticator.0.nonce.0);
+            Err(sspi::Error::new(ErrorKind::InternalError, PKINIT_INSPECTED))
+        }
+    }
+
+    // oracle: reference krb5/krb5@682cf70ff518:src/plugins/preauth/pkinit/pkinit_clnt.c
+    #[test]
+    fn pkinit_request_uses_the_same_nonce_in_both_fields() {
+        const USERNAME: &str = "pw13@EXAMPLE.COM";
+        const PIN: &[u8] = b"123456";
+        let certificate = Cert::from_pem_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_assets/ec_p256_scard.cer"
+        )))
+        .unwrap();
+        let private_key = PrivateKey::from_pem_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_assets/ec_p256.key"
+        )))
+        .unwrap();
+        let identity = SmartCardIdentity {
+            username: USERNAME.into(),
+            certificate: certificate.into(),
+            ca_cert: None,
+            reader_name: "test reader".into(),
+            card_name: None,
+            container_name: None,
+            csp_name: "test provider".into(),
+            pin: PIN.to_vec().into(),
+            private_key: Some(private_key.into()),
+            scard_type: SmartCardType::Emulated {
+                scard_pin: PIN.to_vec().into(),
+            },
+        };
+        let KrbEnvironment {
+            realm,
+            keys,
+            users,
+            target_name,
+            ..
+        } = init_krb_environment();
+        let principal = UserName(PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_ENTERPRISE])),
+            name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![KerberosStringAsn1::from(
+                IA5String::from_string(USERNAME.into()).unwrap(),
+            )])),
+        });
+        let users = [(principal, users.into_values().next().unwrap())].into_iter().collect();
+        let network = PkinitRequestInspector(NetworkClientMock {
+            kdc: KdcMock::new(realm, keys, users, Validators::default()),
+        });
+        let mut client = Kerberos::new_client_from_config(KerberosConfig::new(
+            KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+            CLIENT_COMPUTER_NAME.into(),
+        ))
+        .unwrap();
+        let mut handle = Some(CredentialsBuffers::SmartCard(identity.try_into().unwrap()));
+        let mut input = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut initialize = client
+            .initialize_security_context()
+            .with_credentials_handle(&mut handle)
+            .with_context_requirements(ClientRequestFlags::empty())
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_target_name(&target_name)
+            .with_input(&mut input)
+            .with_output(&mut output);
+
+        let error = SspiImpl::initialize_security_context_impl(&mut client, &mut initialize)
+            .unwrap()
+            .resolve_with_client(&network)
+            .unwrap_err();
+        assert_eq!(error.description, PKINIT_INSPECTED);
+    }
+}
+
 mod salt_regressions {
     use picky_krb::constants::key_usages::KRB_PRIV_ENC_PART;
     use picky_krb::data_types::EncKrbPrivPart;
