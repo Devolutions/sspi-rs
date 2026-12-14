@@ -295,7 +295,8 @@ pub async fn initialize_security_context<'a>(
                             AsRequestNonces {
                                 kdc_req: kdc_req_nonce,
                                 #[cfg(feature = "scard")]
-                                pk_authenticator: generate_nonce(&mut rand),
+                                // Use the same fresh nonce in both fields for KDC interoperability.
+                                pk_authenticator: kdc_req_nonce,
                             },
                             credentials.extract_password(),
                             salt,
