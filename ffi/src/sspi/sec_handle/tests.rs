@@ -1730,7 +1730,8 @@ fn deleted_context_handle_is_rejected() {
     assert_eq!(unsafe { DeleteSecurityContext(&mut context) }, 0);
 
     let invalid_handle = ErrorKind::InvalidHandle.to_u32().unwrap();
-    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_INVALID_HANDLE: "The handle passed to the function
+    // is invalid."
     assert_eq!(
         query_and_delete_statuses(&mut stale_copy),
         (invalid_handle, invalid_handle)
@@ -1746,7 +1747,8 @@ fn forged_context_handle_is_rejected() {
     };
 
     let invalid_handle = ErrorKind::InvalidHandle.to_u32().unwrap();
-    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_INVALID_HANDLE: "The handle passed to the function
+    // is invalid."
     assert_eq!(query_and_delete_statuses(&mut forged), (invalid_handle, invalid_handle));
 }
 
