@@ -2,11 +2,12 @@
 mod macros;
 mod api;
 mod network_client;
+mod output;
 mod session_token;
 
-use std::ffi::{CStr, c_void};
+use std::ffi::CStr;
 use std::ptr::null_mut;
-use std::slice::{from_raw_parts, from_raw_parts_mut};
+use std::slice::from_raw_parts;
 
 use dpapi::rpc::auth::AuthError;
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
@@ -256,18 +257,11 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         // Converted before the allocation, so no error path after it leaves `*blob` pointing to the allocation.
         let blob_data_len = try_execute!(blob_data.len().try_into(), NTE_INTERNAL_ERROR);
 
-        // SAFETY: Memory allocation is safe.
-        let blob_buf = unsafe { libc::malloc(blob_data.len()).cast::<u8>() };
+        let blob_buf = output::allocate(blob_data.as_ref());
         if blob_buf.is_null() {
             error!("Failed to allocate memory for the output DPAPI blob: blob buf pointer is NULL");
             return NTE_NO_MEMORY;
         }
-
-        // SAFETY:
-        // - `blob_buf` is guaranteed to be non-null due to the prior check.
-        // - `blob_buf` points to allocated, properly aligned, not-empty bytes range.
-        let buf = unsafe { from_raw_parts_mut(blob_buf, blob_data.len()) };
-        buf.copy_from_slice(blob_data.as_ref());
 
         // SAFETY: `blob` is guaranteed to be non-null due to the prior check.
         unsafe {
@@ -464,18 +458,11 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         // Converted before the allocation, so no error path after it leaves `*secret` pointing to the allocation.
         let secret_data_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
 
-        // SAFETY: Memory allocation is safe.
-        let secret_buf = unsafe { libc::malloc(secret_data.expose_secret().len()).cast::<u8>() };
+        let secret_buf = output::allocate(secret_data.expose_secret());
         if secret_buf.is_null() {
             error!("Failed to allocate memory for the output DPAPI blob: blob buf pointer is NULL.");
             return NTE_NO_MEMORY;
         }
-
-        // SAFETY:
-        // - `secret_buf` is guaranteed to be non-null due to the prior check.
-        // - `secret_buf` points to allocated, properly aligned, not-empty bytes range.
-        let buf = unsafe { from_raw_parts_mut(secret_buf, secret_data.expose_secret().len()) };
-        buf.copy_from_slice(secret_data.expose_secret());
 
         // SAFETY: `secret` is guaranteed to be non-null due to the prior check.
         unsafe {
@@ -508,10 +495,10 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
             return ERROR_SUCCESS;
         }
 
-        // SAFETY: `buf` is allocated by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions.
-        unsafe {
-            libc::free(buf.cast::<c_void>().cast_mut());
-        }
+        // The buffer is wiped before it is freed, because it can hold a decrypted secret; see the `output` module.
+        //
+        // SAFETY: `buf` was returned by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions and is not freed yet.
+        unsafe { output::free(buf.cast_mut()) };
 
         ERROR_SUCCESS
     }

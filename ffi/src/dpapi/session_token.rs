@@ -183,6 +183,11 @@ mod tests {
         (result, CALLS.get())
     }
 
+    /// Largest token the exported `GetSessionTokenFn` documentation lets the callback request: 65536 bytes.
+    const DOCUMENTED_MAX_TOKEN_LEN: usize = 65_536;
+
+    // oracle: mutant the first call does not pass a buffer of `INITIAL_TOKEN_CAPACITY` bytes, or calls the callback again
+    // although the token fit.
     #[test]
     fn token_within_capacity_is_returned_after_one_call() {
         let token = "a".repeat(100);
@@ -193,6 +198,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    // oracle: mutant the callback is not called a second time with the buffer size it requested.
     #[test]
     fn token_larger_than_initial_buffer_is_returned_after_retry() {
         let token = "b".repeat(3000);
@@ -203,9 +209,22 @@ mod tests {
         assert_eq!(calls, 2);
     }
 
+    // oracle: mutant `MAX_TOKEN_CAPACITY` is below the limit that the `GetSessionTokenFn` documentation states.
     #[test]
-    fn token_larger_than_maximum_buffer_is_rejected_without_retry() {
-        let token = vec![b'c'; usize::try_from(MAX_TOKEN_CAPACITY).expect("u32 fits into usize") + 1];
+    fn token_of_documented_maximum_length_is_returned_after_retry() {
+        let token = "c".repeat(DOCUMENTED_MAX_TOKEN_LEN);
+
+        let (result, calls) = get_token(token.clone().into_bytes());
+
+        assert_eq!(result.expect("token is obtained"), token);
+        assert_eq!(calls, 2);
+    }
+
+    // oracle: mutant `MAX_TOKEN_CAPACITY` is above the limit that the `GetSessionTokenFn` documentation states,
+    // or an oversized request is retried.
+    #[test]
+    fn token_larger_than_documented_maximum_is_rejected_without_retry() {
+        let token = vec![b'd'; DOCUMENTED_MAX_TOKEN_LEN + 1];
 
         let (result, calls) = get_token(token);
 
