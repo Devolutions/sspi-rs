@@ -28,6 +28,10 @@ pub(super) struct WinScardContextHandle {
     allocations: Vec<*mut u8>,
 }
 
+// SAFETY: `allocations` holds buffers that this context owns and frees with `libc::free`, which any thread may call.
+// The other fields are `Send`.
+unsafe impl Send for WinScardContextHandle {}
+
 impl fmt::Debug for WinScardContextHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WinScardContextHandle")
@@ -480,10 +484,8 @@ struct HandleRegistry<T> {
     live: HashMap<usize, NonNull<T>>,
 }
 
-// SAFETY: The registry owns each object like a `Box` and hands it out only through `unsafe` resolvers.
-// `T` itself may not be `Send`, because the `WinScard` traits do not require it: WinSCard callers choose the threads
-// that use and release a handle, and the exported functions require that a handle is not released while another call uses it.
-unsafe impl<T> Send for HandleRegistry<T> {}
+// SAFETY: The registry owns each object like a `Box<T>`, which is `Send` when `T` is.
+unsafe impl<T: Send> Send for HandleRegistry<T> {}
 
 impl<T> HandleRegistry<T> {
     fn new() -> Self {

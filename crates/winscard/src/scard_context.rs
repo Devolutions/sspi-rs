@@ -706,28 +706,30 @@ impl WinScardContext for ScardContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::collections::BTreeMap;
-    use alloc::rc::Rc;
-    use core::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::test_keys::{EC_P256_PRIVATE_KEY, EC_P256_PUBLIC_POINT, EC_P384_PRIVATE_KEY, RSA_2048_PRIVATE_KEY};
 
     /// The cache that can be inspected after it is moved into the context.
     #[derive(Debug, Clone, Default)]
-    struct SharedCache(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
+    struct SharedCache(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
     impl Cache for SharedCache {
         fn read(&self, _card_id: Uuid, _freshness_counter: u32, key: &str) -> WinScardResult<Vec<u8>> {
             self.0
-                .borrow()
+                .lock()
+                .unwrap()
                 .get(key)
                 .cloned()
                 .ok_or_else(|| Error::new(ErrorKind::CacheItemNotFound, format!("item {key} not found")))
         }
 
         fn write(&mut self, _card_id: Uuid, _freshness_counter: u32, key: String, value: Vec<u8>) {
-            self.0.borrow_mut().insert(key, value);
+            self.0.lock().unwrap().insert(key, value);
         }
     }
 
@@ -753,7 +755,8 @@ mod tests {
     fn item_data(cache: &SharedCache, key: &str) -> (u32, Vec<u8>) {
         let item = cache
             .0
-            .borrow()
+            .lock()
+            .unwrap()
             .get(key)
             .cloned()
             .unwrap_or_else(|| panic!("item {key} is missing"));

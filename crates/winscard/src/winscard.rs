@@ -623,7 +623,9 @@ impl From<ProviderId> for u32 {
 /// # MSDN
 ///
 /// * [winscard.h](https://learn.microsoft.com/en-us/windows/win32/api/winscard/)
-pub trait WinScard {
+///
+/// It is `Send`, because WinSCard callers may use and release a card handle on any thread.
+pub trait WinScard: Send {
     /// [SCardStatusW](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardstatusw)
     ///
     /// The SCardStatus function provides the current status of a smart card in a reader.
@@ -700,7 +702,9 @@ pub trait WinScard {
 /// # MSDN
 ///
 /// * [winscard.h](https://learn.microsoft.com/en-us/windows/win32/api/winscard/)
-pub trait WinScardContext {
+///
+/// It is `Send`, because WinSCard callers may use and release a context on any thread.
+pub trait WinScardContext: Send {
     /// [SCardConnectW](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardconnectw)
     ///
     /// The SCardConnect function establishes a connection (using a specific resource manager context) between

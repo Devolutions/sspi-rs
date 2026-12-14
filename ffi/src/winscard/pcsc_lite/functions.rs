@@ -189,3 +189,7 @@ pub struct PcscLiteApiFunctionTable {
     pub g_rgSCardT1Pci: *const ScardIoRequest,
     pub g_rgSCardRawPci: *const ScardIoRequest,
 }
+
+// SAFETY: The PCI pointers point to the read-only global structures that pcsc-lite exports, and the table never writes
+// through them, so any thread can use them. The other fields are function pointers.
+unsafe impl Send for PcscLiteApiFunctionTable {}
