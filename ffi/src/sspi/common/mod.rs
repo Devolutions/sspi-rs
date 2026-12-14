@@ -7,12 +7,12 @@ mod tests;
 
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-use ffi_types::sspi::{PTimeStamp, SecurityStatus};
+use ffi_types::sspi::{PTimeStamp, SecHandle, SecurityStatus};
 use libc::c_void;
 use num_traits::cast::ToPrimitive;
 use sspi::{
     BufferType, DecryptionFlags, EncryptionFlags, Error, ErrorKind, SecurityBuffer, SecurityBufferRef,
-    SecurityBufferType, ServerRequestFlags, Sspi, SspiImpl,
+    SecurityBufferType, ServerRequestFlags, ServerResponseFlags, Sspi, SspiImpl,
 };
 #[cfg(windows)]
 use symbol_rename_macro::rename_symbol;
@@ -75,7 +75,7 @@ pub unsafe extern "system" fn FreeCredentialsHandle(ph_credential: PCredHandle) 
 ///   If this is not the first call to `AcceptSecurityContext`, then the pointer must point to the partially formed context
 ///   returned in the `phNewContext` parameter by the first call.
 /// - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
-/// - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure.
+/// - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
 /// - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
 ///   It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
 /// - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.
@@ -191,7 +191,9 @@ pub unsafe extern "system" fn AcceptSecurityContext(
 
         // SAFETY: `pf_context_attr` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *pf_context_attr = f_context_req;
+            // The output buffers are never allocated, so `ASC_RET_ALLOCATED_MEMORY` is not reported,
+            // even when it is requested.
+            *pf_context_attr = f_context_req & !ServerResponseFlags::ALLOCATED_MEMORY.bits();
         }
 
         let result = try_execute!(result_status);
@@ -199,10 +201,10 @@ pub unsafe extern "system" fn AcceptSecurityContext(
         let dw_lower = try_execute!(SecurityPackageId::from_package_name(&security_package_name)).into();
         let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
 
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let ph_new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-        ph_new_context.dw_lower = dw_lower;
-        ph_new_context.dw_upper = dw_upper;
+        // The caller's handle can be uninitialized, so it is written whole instead of through a reference.
+        //
+        // SAFETY: `ph_new_context` is guaranteed to be non-null due to the prior check, and it is valid for writes.
+        unsafe { ph_new_context.write(SecHandle { dw_lower, dw_upper }) };
         if let Some(new_sspi_context) = new_sspi_context {
             new_sspi_context.release();
         }

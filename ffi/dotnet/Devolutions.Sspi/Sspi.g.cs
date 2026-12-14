@@ -85,7 +85,7 @@ namespace Devolutions.Sspi
         ///    If this is not the first call to `AcceptSecurityContext`, then the pointer must point to the partially formed context
         ///    returned in the `phNewContext` parameter by the first call.
         ///  - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
-        ///  - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure.
+        ///  - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
         ///  - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         ///    It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
         ///  - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.
@@ -257,7 +257,7 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
         ///  - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
-        ///  - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
+        ///  - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
         ///  - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         ///    It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
         ///  - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.
@@ -283,7 +283,7 @@ namespace Devolutions.Sspi
         ///  - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
         ///     Must be properly aligned for `u16`.
         ///  - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
-        ///  - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
+        ///  - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
         ///  - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
         ///    It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
         ///  - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.

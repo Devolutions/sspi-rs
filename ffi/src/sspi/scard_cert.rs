@@ -353,7 +353,7 @@ mod tests {
     fn empty_subject_alt_name_is_rejected() {
         let certificate = pw11_with_subject_alt_name(Vec::new());
 
-        // oracle: spec — smart card logon needs the UPN from the SAN, and an empty SAN has none.
+        // oracle: spec RFC 5280 §4.2.1.6: the UPN is an otherName entry of the SAN, which an empty SAN does not have.
         validate_certificate(&certificate, "pw11@example.com").expect_err("certificate has no UPN");
     }
 
@@ -365,7 +365,8 @@ mod tests {
             upn,
         ]);
 
-        // oracle: spec — the UPN is an otherName entry of the SAN, which is a sequence with no ordering (RFC 5280 § 4.2.1.6).
+        // oracle: spec RFC 5280 §4.2.1.6: the UPN is an otherName entry of the SAN, which is a sequence
+        // with no ordering.
         validate_certificate(&certificate, "pw11@example.com").expect("certificate is valid");
     }
 

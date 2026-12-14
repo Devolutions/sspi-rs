@@ -1,10 +1,3 @@
-#[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "undocumented unsafe is acceptable in tests"
-)]
-mod tests;
-
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::slice::from_raw_parts;
@@ -175,3 +168,10 @@ const KDC_PROXY_SETTINGS_HEADER_SIZE: usize = 4 /* Version */
     + 2 /* ClientTlsCredOffset */
     + 2 /* ClientTlsCredLength */;
 const _: () = assert!(size_of::<SecPkgCredentialsKdcProxySettingsW>() == KDC_PROXY_SETTINGS_HEADER_SIZE);
+
+#[cfg(test)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "undocumented unsafe is acceptable in tests"
+)]
+mod tests;

@@ -1519,7 +1519,8 @@ mod tests {
             unsafe { after.read() }
         };
 
-        // oracle: spec — SEC_WINNT_AUTH_IDENTITY_W strings are LPWSTR, which callers may read up to a null-terminator.
+        // oracle: spec Microsoft Learn SEC_WINNT_AUTH_IDENTITY_W structure: the strings are LPWSTR, which callers
+        // may read up to a null-terminator.
         assert_eq!(code_unit_after(encoded.user, encoded.user_length), 0);
         assert_eq!(code_unit_after(encoded.domain, encoded.domain_length), 0);
         assert_eq!(code_unit_after(encoded.password, encoded.password_length), 0);
@@ -1539,7 +1540,7 @@ mod tests {
 
         let utf16 = password_to_utf16le(&utf8).unwrap();
 
-        // oracle: the standard library UTF-16 encoder.
+        // oracle: reference Rust standard library `str::encode_utf16`.
         let expected = password.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
         assert_eq!(utf16.expose_secret(), expected);
     }

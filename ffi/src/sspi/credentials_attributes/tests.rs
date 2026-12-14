@@ -89,7 +89,8 @@ fn kdc_proxy_settings_string_beyond_cb_buffer_is_rejected() {
 
     let status = set_kdc_proxy_settings(&mut cred_handle, &mut buffer, u32::from(HEADER_SIZE));
 
-    // oracle: spec — `cbBuffer` is the size of `pBuffer` (MS-DOCS SetCredentialsAttributesW).
+    // oracle: spec Microsoft Learn SetCredentialsAttributesW function §Parameters: `cbBuffer` is the size
+    // of `pBuffer`.
     assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
     assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
 }
@@ -105,7 +106,8 @@ fn kdc_proxy_settings_odd_offset_is_rejected() {
 
     let status = set_kdc_proxy_settings(&mut cred_handle, &mut buffer, cb_buffer);
 
-    // oracle: spec — the strings are WCHAR arrays, which cannot start inside a code unit.
+    // oracle: spec Microsoft Learn SEC_PKG_CREDENTIALS_KDC_PROXY_SETTINGS_W structure: the strings are WCHAR arrays,
+    // which cannot start inside a code unit.
     assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
     assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
 }
@@ -140,7 +142,8 @@ fn kdc_proxy_settings_lengths_are_in_bytes() {
         .attributes
         .kdc_proxy_settings
         .expect("KDC proxy settings are set");
-    // oracle: spec — `ProxyServerLength` and `ClientTlsCredLength` are byte counts (MS-DOCS SEC_PKG_CREDENTIALS_KDC_PROXY_SETTINGS).
+    // oracle: spec Microsoft Learn SEC_PKG_CREDENTIALS_KDC_PROXY_SETTINGS_W structure: `ProxyServerLength` and
+    // `ClientTlsCredLength` are byte counts.
     assert_eq!(settings.proxy_server, "https://proxy");
     assert_eq!(
         settings.client_tls_cred.as_ref().map(|secret| secret.expose_secret()),
@@ -178,7 +181,7 @@ fn kdc_proxy_settings_string_with_non_ascii_characters_is_decoded() {
         .attributes
         .kdc_proxy_settings
         .expect("KDC proxy settings are set");
-    // oracle: the input string, encoded to UTF-16 by the standard library.
+    // oracle: reference Rust standard library `str::encode_utf16` of the input string.
     assert_eq!(settings.proxy_server, proxy_server);
     assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
 }
@@ -193,7 +196,7 @@ fn kdc_proxy_settings_unpaired_surrogate_is_rejected() {
 
     let (status, mut cred_handle) = set_proxy_server(&proxy_server);
 
-    // oracle: spec — the strings are UTF-16 (RFC 2781 §2.2: a high surrogate must be followed by a low surrogate).
+    // oracle: spec RFC 2781 §2.2: a high surrogate must be followed by a low surrogate.
     assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
     assert_eq!(unsafe { FreeCredentialsHandle(&mut cred_handle) }, 0);
 }

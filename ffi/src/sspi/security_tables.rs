@@ -141,13 +141,15 @@ mod tests {
 
     #[test]
     fn init_security_interface_a_returns_shared_table() {
-        // oracle: Windows returns a table the caller never frees, so repeated calls must not allocate new ones.
+        // oracle: mutant InitSecurityInterface allocates and leaks a new table per call instead of returning
+        // the static table.
         assert_eq!(InitSecurityInterfaceA(), InitSecurityInterfaceA());
     }
 
     #[test]
     fn init_security_interface_w_returns_shared_table() {
-        // oracle: Windows returns a table the caller never frees, so repeated calls must not allocate new ones.
+        // oracle: mutant InitSecurityInterface allocates and leaks a new table per call instead of returning
+        // the static table.
         assert_eq!(InitSecurityInterfaceW(), InitSecurityInterfaceW());
     }
 }

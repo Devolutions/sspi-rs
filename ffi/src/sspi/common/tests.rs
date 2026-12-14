@@ -161,7 +161,8 @@ fn encrypt_message_rejects_unknown_quality_of_protection() {
 
     let status = unsafe { super::EncryptMessage(&mut kerberos_server_context, UNKNOWN_QOP, &mut message, 0) };
 
-    // oracle: EncryptMessage documentation, SEC_E_QOP_NOT_SUPPORTED: "Neither confidentiality nor integrity are supported by the security context."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_QOP_NOT_SUPPORTED: "Neither confidentiality nor
+    // integrity are supported by the security context."
     assert_eq!(status, ErrorKind::OperationNotSupported.to_u32().unwrap());
     let status = unsafe { super::DeleteSecurityContext(&mut kerberos_server_context) };
     assert_eq!(status, 0);

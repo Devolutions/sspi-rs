@@ -796,7 +796,7 @@ pub unsafe extern "system" fn QueryCredentialsAttributesW(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
 /// - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
-/// - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
+/// - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
 /// - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
 ///   It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
 /// - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.
@@ -926,10 +926,10 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
         };
         let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
 
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-        new_context.dw_lower = dw_lower;
-        new_context.dw_upper = dw_upper;
+        // The caller's handle can be uninitialized, so it is written whole instead of through a reference.
+        //
+        // SAFETY: `ph_new_context` is guaranteed to be non-null due to the prior check, and it is valid for writes.
+        unsafe { ph_new_context.write(SecHandle { dw_lower, dw_upper }) };
         if let Some(new_sspi_context) = new_sspi_context {
             new_sspi_context.release();
         }
@@ -955,7 +955,7 @@ pub unsafe extern "system" fn InitializeSecurityContextA(
 /// - `p_target_name` must be a non-null pointer to a valid, null-terminated C string representing the target name.
 ///    Must be properly aligned for `u16`.
 /// - `p_input` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
-/// - `ph_new_context` must be a non-null, properly-aligned pointer to a valid `SecHandle` structure that is [convertible to a reference](https://doc.rust-lang.org/std/ptr/index.html#pointer-to-reference-conversion)
+/// - `ph_new_context` must be a non-null, properly-aligned pointer valid for writes of a `SecHandle` structure.
 /// - `p_output` must be a non-null, properly-aligned pointer to a valid `SecBufferDesc` structure.
 ///   It must contain enough buffers, and each buffer must have enough space to hold the output tokens.
 /// - `pf_context_attr` must be a non-null, properly-aligned pointer to a `u32` value.
@@ -1090,10 +1090,10 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
         };
         let dw_upper = try_execute!(sspi_context_ptr.as_ptr().expose_provenance().try_into(), ErrorKind::InvalidHandle);
 
-        // SAFETY: `ph_new_context` is convertible to a reference.
-        let new_context = unsafe { ph_new_context.as_mut() }.expect("ph_new_context is non-null");
-        new_context.dw_lower = dw_lower;
-        new_context.dw_upper = dw_upper;
+        // The caller's handle can be uninitialized, so it is written whole instead of through a reference.
+        //
+        // SAFETY: `ph_new_context` is guaranteed to be non-null due to the prior check, and it is valid for writes.
+        unsafe { ph_new_context.write(SecHandle { dw_lower, dw_upper }) };
         if let Some(new_sspi_context) = new_sspi_context {
             new_sspi_context.release();
         }

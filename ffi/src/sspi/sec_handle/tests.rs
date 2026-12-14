@@ -846,7 +846,8 @@ fn acquire_credentials_handle_w_without_get_key_fn() {
     };
     let mut cred_handle = empty_handle();
 
-    // oracle: spec — `pGetKeyFn` is reserved and callers pass NULL (MS-DOCS AcquireCredentialsHandleW).
+    // oracle: spec Microsoft Learn AcquireCredentialsHandleW function (sspi.h) §Parameters: `pGetKeyFn` is reserved,
+    // and callers pass NULL.
     let status = unsafe {
         AcquireCredentialsHandleW(
             null_mut(),
@@ -1705,7 +1706,8 @@ fn query_context_attributes_null_context() {
 
     let status = unsafe { QueryContextAttributesW(null_mut(), SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) };
 
-    // oracle: SSPI status codes, SEC_E_INVALID_HANDLE: "The handle passed to the function is invalid."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_INVALID_HANDLE: "The handle passed to the function
+    // is invalid."
     assert_eq!(status, ErrorKind::InvalidHandle.to_u32().unwrap());
 }
 
@@ -1826,10 +1828,11 @@ fn initialize_security_context_rejects_too_small_output_buffer() {
         &mut new_context,
     );
 
-    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
     assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
     assert_eq!(output, [0; 256]);
-    // oracle: InitializeSecurityContext documentation: a failed call returns no security context to delete.
+    // oracle: spec Microsoft Learn InitializeSecurityContext (General) §Return value: a failed first call returns no
+    // security context to delete.
     assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
     free_credentials_handle(&mut cred_handle);
 }
@@ -1867,7 +1870,8 @@ fn change_account_password_w_reaches_security_package() {
         )
     };
 
-    // oracle: the NTLM package of this crate does not implement password changes.
+    // oracle: mutant ChangeAccountPasswordW returns its own status instead of the status of the security package,
+    // whose NTLM implementation does not support password changes.
     assert_eq!(status, ErrorKind::UnsupportedFunction.to_u32().unwrap());
 }
 
@@ -1917,7 +1921,8 @@ fn initialize_security_context_accepts_unknown_request_flags() {
 
     let status = first_ntlm_initialize_security_context_status(UNKNOWN_FLAG, SECURITY_NATIVE_DREP, null_mut());
 
-    // oracle: Windows SSPI ignores `fContextReq` bits the package does not use, and NTLM always continues after NEGOTIATE.
+    // oracle: reference Windows SSPI ignores `fContextReq` bits the package does not use, and NTLM continues after
+    // NEGOTIATE.
     assert_eq!(status, ContinueNeeded.to_u32().unwrap());
 }
 
@@ -1928,7 +1933,8 @@ fn initialize_security_context_rejects_unknown_target_data_representation() {
 
     let status = first_ntlm_initialize_security_context_status(0, UNKNOWN_DREP, null_mut());
 
-    // oracle: SSPI status codes, SEC_E_INVALID_PARAMETER: "One or more of the parameters passed to the function was invalid."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_INVALID_PARAMETER: "One or more of the parameters
+    // passed to the function was invalid."
     assert_eq!(status, ErrorKind::InvalidParameter.to_u32().unwrap());
 }
 
@@ -1951,7 +1957,8 @@ fn initialize_security_context_rejects_unknown_input_buffer_type() {
 
     let status = first_ntlm_initialize_security_context_status(0, SECURITY_NATIVE_DREP, &mut input);
 
-    // oracle: SSPI status codes, SEC_E_INVALID_TOKEN: "The token supplied to the function is invalid."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_INVALID_TOKEN: "The token supplied to the function
+    // is invalid."
     assert_eq!(status, ErrorKind::InvalidToken.to_u32().unwrap());
 }
 
@@ -2000,7 +2007,8 @@ fn failed_first_accept_security_context_returns_no_context() {
     };
 
     assert!(!is_handshake_status(status), "unexpected status: {status:#x?}");
-    // oracle: AcceptSecurityContext documentation: a failed call returns no security context to delete.
+    // oracle: spec Microsoft Learn AcceptSecurityContext (General) §Return value: a failed first call returns no
+    // security context to delete.
     assert_eq!((new_context.dw_lower, new_context.dw_upper), (0, 0));
     free_credentials_handle(&mut cred_handle);
 }
@@ -2067,13 +2075,89 @@ fn accept_security_context_writes_no_output_buffer_beyond_c_buffers() {
         )
     };
 
-    // oracle: SSPI status codes, SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
+    // oracle: spec Microsoft Learn SSPI Status Codes §SEC_E_BUFFER_TOO_SMALL: "The message buffer is too small."
     assert_eq!(status, ErrorKind::BufferTooSmall.to_u32().unwrap());
     assert_eq!(
         (challenge_buffers[0].cb_buffer, challenge_buffers[0].pv_buffer),
         (1024, challenge.as_mut_ptr().cast())
     );
     assert_eq!(challenge, [0; 1024]);
+    assert_eq!(unsafe { DeleteSecurityContext(&mut client_context) }, 0);
+    free_credentials_handle(&mut client_cred_handle);
+    free_credentials_handle(&mut server_cred_handle);
+}
+
+/// `ASC_REQ_ALLOCATE_MEMORY` from `sspi.h`.
+const ASC_REQ_ALLOCATE_MEMORY: u32 = 0x100;
+/// `ASC_RET_ALLOCATED_MEMORY` from `sspi.h`.
+const ASC_RET_ALLOCATED_MEMORY: u32 = 0x100;
+
+/// `AcceptSecurityContext` writes the token into the caller's buffer, so it must not tell the caller to free it.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "the NTLM CHALLENGE message reads the system clock, which Miri isolation does not allow"
+)]
+fn accept_security_context_does_not_report_unallocated_memory() {
+    let mut client_cred_handle = acquire_ntlm_credentials_handle("unallocated_memory_user", "domain");
+    let mut server_cred_handle = acquire_ntlm_credentials_handle("unallocated_memory_user", "domain");
+
+    let mut negotiate = [0_u8; 1024];
+    let mut negotiate_buffer = SecBuffer {
+        cb_buffer: negotiate.len().try_into().expect("negotiate length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: negotiate.as_mut_ptr().cast(),
+    };
+    let mut negotiate_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut negotiate_buffer,
+    };
+    let mut client_context = empty_handle();
+    let status = first_ntlm_initialize_security_context(
+        &mut client_cred_handle,
+        0,
+        SECURITY_NATIVE_DREP,
+        null_mut(),
+        &mut negotiate_desc,
+        &mut client_context,
+    );
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+
+    let mut challenge = [0_u8; 1024];
+    let mut challenge_buffer = SecBuffer {
+        cb_buffer: challenge.len().try_into().expect("challenge length is a valid u32"),
+        buffer_type: SECBUFFER_TOKEN,
+        pv_buffer: challenge.as_mut_ptr().cast(),
+    };
+    let mut challenge_desc = SecBufferDesc {
+        ul_version: 0,
+        c_buffers: 1,
+        p_buffers: &mut challenge_buffer,
+    };
+    let mut server_context = empty_handle();
+    let mut attrs = 0;
+
+    let status = unsafe {
+        AcceptSecurityContext(
+            &mut server_cred_handle,
+            null_mut(),
+            &mut negotiate_desc,
+            ASC_REQ_ALLOCATE_MEMORY,
+            SECURITY_NATIVE_DREP,
+            &mut server_context,
+            &mut challenge_desc,
+            &mut attrs,
+            null_mut(),
+        )
+    };
+
+    assert_eq!(status, ContinueNeeded.to_u32().unwrap());
+    assert_eq!(challenge_buffer.pv_buffer, challenge.as_mut_ptr().cast());
+    // oracle: spec Microsoft Learn AcceptSecurityContext (General) §Parameters: `ASC_RET_ALLOCATED_MEMORY` means that
+    // the security package allocated the output buffers, which the caller must free with `FreeContextBuffer`.
+    assert_eq!(attrs & ASC_RET_ALLOCATED_MEMORY, 0);
+    assert_eq!(unsafe { DeleteSecurityContext(&mut server_context) }, 0);
     assert_eq!(unsafe { DeleteSecurityContext(&mut client_context) }, 0);
     free_credentials_handle(&mut client_cred_handle);
     free_credentials_handle(&mut server_cred_handle);
