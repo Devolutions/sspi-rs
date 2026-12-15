@@ -1,10 +1,11 @@
+use std::ptr;
+
 use ffi_types::winscard::ScardIoRequest;
 use ffi_types::winscard::functions::{PSCardApiFunctionTable, SCardApiFunctionTable};
 use winscard::winscard::Protocol;
 
 use self::scard::*;
 use self::scard_context::*;
-use crate::utils::into_raw_ptr;
 
 #[macro_use]
 mod macros;
@@ -37,89 +38,100 @@ pub static Rust_g_rgSCardRawPci: ScardIoRequest = ScardIoRequest {
     cb_pci_length: 8,
 };
 
+/// Function table returned by [GetSCardApiFunctionTable].
+static SCARD_API_FUNCTION_TABLE: SCardApiFunctionTable = SCardApiFunctionTable {
+    dw_version: 0,
+    dw_flags: 0,
+
+    SCardEstablishContext,
+    SCardReleaseContext,
+    SCardIsValidContext,
+    SCardListReaderGroupsA,
+    SCardListReaderGroupsW,
+    SCardListReadersA,
+    SCardListReadersW,
+    SCardListCardsA,
+    SCardListCardsW,
+    SCardListInterfacesA,
+    SCardListInterfacesW,
+    SCardGetProviderIdA,
+    SCardGetProviderIdW,
+    SCardGetCardTypeProviderNameA,
+    SCardGetCardTypeProviderNameW,
+    SCardIntroduceReaderGroupA,
+    SCardIntroduceReaderGroupW,
+    SCardForgetReaderGroupA,
+    SCardForgetReaderGroupW,
+    SCardIntroduceReaderA,
+    SCardIntroduceReaderW,
+    SCardForgetReaderA,
+    SCardForgetReaderW,
+    SCardAddReaderToGroupA,
+    SCardAddReaderToGroupW,
+    SCardRemoveReaderFromGroupA,
+    SCardRemoveReaderFromGroupW,
+    SCardIntroduceCardTypeA,
+    SCardIntroduceCardTypeW,
+    SCardSetCardTypeProviderNameA,
+    SCardSetCardTypeProviderNameW,
+    SCardFreeMemory,
+    SCardAccessStartedEvent,
+    SCardReleaseStartedEvent,
+    SCardLocateCardsA,
+    SCardLocateCardsW,
+    SCardLocateCardsByATRA,
+    SCardLocateCardsByATRW,
+    SCardGetStatusChangeA,
+    SCardGetStatusChangeW,
+    SCardCancel,
+    SCardConnectA,
+    SCardConnectW,
+    SCardReconnect,
+    SCardDisconnect,
+    SCardBeginTransaction,
+    SCardEndTransaction,
+    SCardCancelTransaction,
+    SCardState,
+    SCardStatusA,
+    SCardStatusW,
+    SCardTransmit,
+    SCardGetTransmitCount,
+    SCardControl,
+    SCardGetAttrib,
+    SCardSetAttrib,
+    SCardUIDlgSelectCardA,
+    SCardUIDlgSelectCardW,
+    GetOpenCardNameA,
+    GetOpenCardNameW,
+    SCardReadCacheA,
+    SCardReadCacheW,
+    SCardWriteCacheA,
+    SCardWriteCacheW,
+    SCardGetReaderIconA,
+    SCardGetReaderIconW,
+    SCardGetDeviceTypeIdA,
+    SCardGetDeviceTypeIdW,
+    SCardGetReaderDeviceInstanceIdA,
+    SCardGetReaderDeviceInstanceIdW,
+    SCardListReadersWithDeviceInstanceIdA,
+    SCardListReadersWithDeviceInstanceIdW,
+    SCardAudit,
+
+    g_rgSCardT0Pci: &Rust_g_rgSCardT0Pci,
+    g_rgSCardT1Pci: &Rust_g_rgSCardT1Pci,
+    g_rgSCardRawPci: &Rust_g_rgSCardRawPci,
+};
+
+/// Returns the table of the exported WinSCard functions.
+///
+/// Every call returns the same table, which the caller must not modify or free.
 pub extern "system" fn GetSCardApiFunctionTable() -> PSCardApiFunctionTable {
     crate::logging::setup_logger();
 
-    into_raw_ptr(SCardApiFunctionTable {
-        dw_version: 0,
-        dw_flags: 0,
-
-        SCardEstablishContext,
-        SCardReleaseContext,
-        SCardIsValidContext,
-        SCardListReaderGroupsA,
-        SCardListReaderGroupsW,
-        SCardListReadersA,
-        SCardListReadersW,
-        SCardListCardsA,
-        SCardListCardsW,
-        SCardListInterfacesA,
-        SCardListInterfacesW,
-        SCardGetProviderIdA,
-        SCardGetProviderIdW,
-        SCardGetCardTypeProviderNameA,
-        SCardGetCardTypeProviderNameW,
-        SCardIntroduceReaderGroupA,
-        SCardIntroduceReaderGroupW,
-        SCardForgetReaderGroupA,
-        SCardForgetReaderGroupW,
-        SCardIntroduceReaderA,
-        SCardIntroduceReaderW,
-        SCardForgetReaderA,
-        SCardForgetReaderW,
-        SCardAddReaderToGroupA,
-        SCardAddReaderToGroupW,
-        SCardRemoveReaderFromGroupA,
-        SCardRemoveReaderFromGroupW,
-        SCardIntroduceCardTypeA,
-        SCardIntroduceCardTypeW,
-        SCardSetCardTypeProviderNameA,
-        SCardSetCardTypeProviderNameW,
-        SCardFreeMemory,
-        SCardAccessStartedEvent,
-        SCardReleaseStartedEvent,
-        SCardLocateCardsA,
-        SCardLocateCardsW,
-        SCardLocateCardsByATRA,
-        SCardLocateCardsByATRW,
-        SCardGetStatusChangeA,
-        SCardGetStatusChangeW,
-        SCardCancel,
-        SCardConnectA,
-        SCardConnectW,
-        SCardReconnect,
-        SCardDisconnect,
-        SCardBeginTransaction,
-        SCardEndTransaction,
-        SCardCancelTransaction,
-        SCardState,
-        SCardStatusA,
-        SCardStatusW,
-        SCardTransmit,
-        SCardGetTransmitCount,
-        SCardControl,
-        SCardGetAttrib,
-        SCardSetAttrib,
-        SCardUIDlgSelectCardA,
-        SCardUIDlgSelectCardW,
-        GetOpenCardNameA,
-        GetOpenCardNameW,
-        SCardReadCacheA,
-        SCardReadCacheW,
-        SCardWriteCacheA,
-        SCardWriteCacheW,
-        SCardGetReaderIconA,
-        SCardGetReaderIconW,
-        SCardGetDeviceTypeIdA,
-        SCardGetDeviceTypeIdW,
-        SCardGetReaderDeviceInstanceIdA,
-        SCardGetReaderDeviceInstanceIdW,
-        SCardListReadersWithDeviceInstanceIdA,
-        SCardListReadersWithDeviceInstanceIdW,
-        SCardAudit,
-
-        g_rgSCardT0Pci: &Rust_g_rgSCardT0Pci,
-        g_rgSCardT1Pci: &Rust_g_rgSCardT1Pci,
-        g_rgSCardRawPci: &Rust_g_rgSCardRawPci,
-    })
+    ptr::from_ref(&SCARD_API_FUNCTION_TABLE).cast_mut()
 }
+
+#[cfg(test)]
+mod test_utils;
+#[cfg(test)]
+mod tests;

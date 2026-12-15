@@ -18,7 +18,9 @@ pub(super) const SCARD_AUTOALLOCATE: u32 = 0xffffffff;
 ///
 /// # Safety
 ///
-/// - `p_buf` can be null. Else, it must be valid for both reads and writes for `*pcb_buf` many bytes, and it must be properly aligned.
+/// - `p_buf` can be null. Else, if `*pcb_buf` is [SCARD_AUTOALLOCATE], it must be valid for writes of a pointer,
+///   and it may be unaligned. Otherwise, it must be valid for both reads and writes for `*pcb_buf` many bytes,
+///   and it must be properly aligned.
 /// - `pcb_buf` must be a non-null, properly-aligned pointer.
 #[instrument(level = "debug", ret)]
 pub(super) unsafe fn build_buf_request_type<'data>(
@@ -55,7 +57,9 @@ pub(super) unsafe fn build_buf_request_type<'data>(
 ///
 /// # Safety
 ///
-/// - `p_buf` can be null. Else, it must be valid for both reads and writes for `*pcb_buf` many bytes, and it must be properly aligned.
+/// - `p_buf` can be null. Else, if `*pcb_buf` is [SCARD_AUTOALLOCATE], it must be valid for writes of a pointer,
+///   and it may be unaligned. Otherwise, it must be valid for both reads and writes for `*pcb_buf` many characters,
+///   and it must be properly aligned.
 /// - `pcb_buf` must be a non-null, properly-aligned pointer.
 #[instrument(level = "debug", ret)]
 pub(super) unsafe fn build_buf_request_type_wide<'data>(
@@ -94,7 +98,8 @@ pub(super) unsafe fn build_buf_request_type_wide<'data>(
 ///
 /// # Safety
 ///
-/// - `p_buf` can be null. Else, it must be a properly-aligned pointer, that points to a valid memory region and valid for both reads and writes.
+/// - `p_buf` can be null. Else, for an [OutBuffer::Allocated] buffer, it must be valid for writes of a pointer,
+///   and it may be unaligned. For other buffers, it is not used.
 /// - `pcb_buf` must be a properly-aligned pointer, that points to a valid memory region and valid for both reads and writes.
 pub(super) unsafe fn save_out_buf(out_buf: OutBuffer<'_>, p_buf: LpByte, pcb_buf: LpDword) -> WinScardResult<()> {
     if pcb_buf.is_null() {
@@ -144,7 +149,8 @@ pub(super) unsafe fn save_out_buf(out_buf: OutBuffer<'_>, p_buf: LpByte, pcb_buf
 ///
 /// # Safety
 ///
-/// - `p_buf` can be null. Else, it must be a properly-aligned pointer, that points to a valid memory region and valid for both reads and writes.
+/// - `p_buf` can be null. Else, for an [OutBuffer::Allocated] buffer, it must be valid for writes of a pointer,
+///   and it may be unaligned. For other buffers, it is not used.
 /// - `pcb_buf` must be a properly-aligned pointer, that points to a valid memory region and valid for both reads and writes.
 #[instrument(level = "debug", ret)]
 pub(super) unsafe fn save_out_buf_wide(out_buf: OutBuffer<'_>, p_buf: LpWStr, pcb_buf: LpDword) -> WinScardResult<()> {
@@ -163,11 +169,11 @@ pub(super) unsafe fn save_out_buf_wide(out_buf: OutBuffer<'_>, p_buf: LpWStr, pc
             }
 
             // We allocated a new memory for the requested data, so we need to save the buffer and buffer length.
+            // The caller can pass a misaligned pointer, as described in `save_out_buf`.
             //
             // SAFETY: The `p_buf` is guaranteed to be non-null due to the prior check.
             unsafe {
-                let p_buf_typed = p_buf.cast::<*mut u8>();
-                *p_buf_typed = data.as_mut_ptr();
+                ptr::write_unaligned(p_buf.cast::<*mut u8>(), data.as_mut_ptr());
             }
             // SAFETY: The `p_buf` is guaranteed to be non-null due to the prior check.
             unsafe {
@@ -178,3 +184,6 @@ pub(super) unsafe fn save_out_buf_wide(out_buf: OutBuffer<'_>, p_buf: LpWStr, pc
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
