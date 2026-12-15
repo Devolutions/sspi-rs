@@ -175,7 +175,7 @@ pub fn query_security_package_info(package_type: SecurityPackageType) -> Result<
         #[cfg(feature = "tsssp")]
         SecurityPackageType::CredSsp => Ok(sspi_cred_ssp::PACKAGE_INFO.clone()),
         SecurityPackageType::Other(s) => Err(Error::new(
-            ErrorKind::Unknown,
+            ErrorKind::SecurityPackageNotFound,
             format!("queried info about unknown package: {s:?}"),
         )),
     }
@@ -2111,11 +2111,12 @@ pub struct SessionKeys {
 
 /// The kind of an SSPI related error. Enables to specify an error based on its type.
 ///
+/// INVARIANT: Every variant is a failure status with the HRESULT severity bit set, so no error converts to `SEC_E_OK`.
+///
 /// [SSPI Status Codes](https://learn.microsoft.com/en-us/windows/win32/secauthn/sspi-status-codes).
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, FromPrimitive, ToPrimitive)]
 pub enum ErrorKind {
-    Unknown = 0,
     InsufficientMemory = 0x8009_0300,
     InvalidHandle = 0x8009_0301,
     UnsupportedFunction = 0x8009_0302,
