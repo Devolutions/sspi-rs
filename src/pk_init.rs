@@ -1078,7 +1078,7 @@ mod kdc_dh_key_info_nonce_tests {
         assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 
-    // RFC 4556 §3.2.3: the KDC's public key MUST NOT be used past the point of `dhKeyExpiration`.
+    // oracle: spec RFC 4556 §3.2.3 (the KDC's public key must not be used past `dhKeyExpiration`).
     #[rstest]
     #[case::zero(vec![0x00])]
     #[case::echoed(vec![0x01, 0x02, 0x03, 0x04])]
@@ -1108,6 +1108,7 @@ mod reused_key_tests {
         check_reused_kdc_dh_key(true, expiration, now).unwrap();
     }
 
+    // oracle: spec RFC 4556 §3.2.3 (reject invalid nonces and keys past `dhKeyExpiration`).
     #[rstest]
     #[case::invalid_nonce(false, 1_800_000_000, 1_600_000_000)]
     #[case::after_expiration(true, 1_600_000_000, 1_800_000_000)]
