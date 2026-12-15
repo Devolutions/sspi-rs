@@ -478,38 +478,13 @@ fn check_dh_key_expiration(dh_key_info: &KdcDhKeyInfo, now: Option<OffsetDateTim
     Ok(())
 }
 
-/// Checks a KDC DH key that the KDC reuses.
-///
-/// [RFC 4556, Section 3.2.3: Generation of KDC Reply][pkinit-reply] specifies a zero nonce and prohibits using the key past `dhKeyExpiration`.
-/// As a compatibility exception, the nonce can also be an exact echo of the current request.
-///
-/// [pkinit-reply]: https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3
-#[cfg(feature = "scard")]
-pub(crate) fn check_reused_kdc_dh_key(
-    nonce_is_valid: bool,
-    expiration: OffsetDateTime,
-    now: OffsetDateTime,
-) -> Result<()> {
-    if !nonce_is_valid {
-        return Err(Error::new(
-            ErrorKind::InvalidToken,
-            "KDC DH key info of a reused key has a nonce that does not match the request",
-        ));
-    }
-
-    if !(now < expiration) {
-        return Err(Error::new(ErrorKind::InvalidToken, "KDC DH key has expired"));
-    }
-
-    Ok(())
-}
-
 /// Checks that the `KDCDHKeyInfo` nonce echoes the `PKAuthenticator` nonce of the request.
 ///
-/// [RFC 4556, Section 3.2.3](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3):
-/// the nonce is the request nonce if the KDC does not reuse its DH keys, and 0 otherwise.
-/// For compatibility with KDCs that echo the request nonce even when reusing their key, accept an exact match as well.
-/// The DH key expiration is checked in either case.
+/// [RFC 4556, Section 3.2.3: Generation of KDC Reply][pkinit-reply] specifies a zero nonce for reused keys
+/// and prohibits using the key past `dhKeyExpiration`.
+/// As a compatibility exception, a reused key's nonce can also be an exact echo of the current request.
+///
+/// [pkinit-reply]: https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3
 #[cfg(feature = "scard")]
 pub(crate) fn check_kdc_dh_key_info_nonce(
     signed_data: &SignedData,
@@ -529,10 +504,17 @@ pub(crate) fn check_kdc_dh_key_info_nonce(
                 format!("KDC DH key expiration is not valid: {err:?}"),
             )
         })?;
-        return check_reused_kdc_dh_key(nonce_matches_request || nonce_matches(nonce, 0), expiration, now);
-    }
+        if !(nonce_matches_request || nonce_matches(nonce, 0)) {
+            return Err(Error::new(
+                ErrorKind::InvalidToken,
+                "KDC DH key info of a reused key has a nonce that does not match the request",
+            ));
+        }
 
-    if !nonce_matches_request {
+        if !(now < expiration) {
+            return Err(Error::new(ErrorKind::InvalidToken, "KDC DH key has expired"));
+        }
+    } else if !nonce_matches_request {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             "KDC DH key info nonce does not match the PKAuthenticator nonce",
@@ -1086,37 +1068,6 @@ mod kdc_dh_key_info_nonce_tests {
         let signed_data = signed_data(nonce, true);
 
         let error = check_kdc_dh_key_info_nonce(&signed_data, 0x0102_0304, after_expiration()).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
-    }
-}
-
-// RFC 4556 §3.2.3: the checks of a reused KDC DH key.
-#[cfg(all(test, feature = "scard"))]
-mod reused_key_tests {
-    use rstest::rstest;
-    use time::OffsetDateTime;
-
-    use super::check_reused_kdc_dh_key;
-    use crate::ErrorKind;
-
-    #[test]
-    fn reused_key_with_a_zero_nonce_is_accepted_before_its_expiration() {
-        let expiration = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let now = OffsetDateTime::from_unix_timestamp(1_600_000_000).unwrap();
-
-        check_reused_kdc_dh_key(true, expiration, now).unwrap();
-    }
-
-    // oracle: spec RFC 4556 §3.2.3 (reject invalid nonces and keys past `dhKeyExpiration`).
-    #[rstest]
-    #[case::invalid_nonce(false, 1_800_000_000, 1_600_000_000)]
-    #[case::after_expiration(true, 1_600_000_000, 1_800_000_000)]
-    fn reused_key_is_rejected(#[case] nonce_is_valid: bool, #[case] expiration: i64, #[case] now: i64) {
-        let expiration = OffsetDateTime::from_unix_timestamp(expiration).unwrap();
-        let now = OffsetDateTime::from_unix_timestamp(now).unwrap();
-
-        let error = check_reused_kdc_dh_key(nonce_is_valid, expiration, now).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
