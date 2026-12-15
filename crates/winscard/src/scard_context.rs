@@ -207,7 +207,8 @@ pub struct ScardContext<'a> {
     /// The emulated smart card reports it in the CHUID, and all the cache items of this card are
     /// scoped by it.
     card_id: Uuid,
-    cache: Box<dyn Cache>,
+    /// It is `Send`, so that the context can be used and released on any thread.
+    cache: Box<dyn Cache + Send>,
     /// How the smart card of this context presents itself.
     identity: CardIdentity,
 }
@@ -217,7 +218,11 @@ impl<'a> ScardContext<'a> {
     ///
     /// On the first call, the provided [Cache] is filled with the items that describe the emulated
     /// smart card. The subsequent calls leave the cache as is: see [CARD_CACHE_INITIALIZED].
-    pub fn new(smart_card_info: SmartCardInfo<'a>, card_id: Uuid, mut cache: Box<dyn Cache>) -> WinScardResult<Self> {
+    pub fn new(
+        smart_card_info: SmartCardInfo<'a>,
+        card_id: Uuid,
+        mut cache: Box<dyn Cache + Send>,
+    ) -> WinScardResult<Self> {
         let identity = card_identity(smart_card_info.auth_pk.expose_secret())?;
         let container = encode_container_name(smart_card_info.container_name.as_ref())?;
 

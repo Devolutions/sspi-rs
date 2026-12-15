@@ -17,9 +17,7 @@ use crate::WinScardResult;
 ///
 /// [SCardReadCacheW]: https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardreadcachew
 /// [SCardWriteCacheW]: https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardwritecachew
-///
-/// It is `Send`, because the smart card context that owns it is `Send`.
-pub trait Cache: Debug + Send {
+pub trait Cache: Debug {
     /// Reads the cache item value of the specified smart card.
     ///
     /// The implementation must return an error with the [ErrorKind::CacheItemNotFound] error kind

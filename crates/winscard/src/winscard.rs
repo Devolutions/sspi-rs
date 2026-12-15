@@ -505,7 +505,9 @@ pub struct TransmitOutData {
 /// This structure represents the result of the `SCardConnect` function.
 pub struct ScardConnectData {
     /// Established smart card handle.
-    pub handle: Box<dyn WinScard>,
+    ///
+    /// It is `Send`, because WinSCard callers may use and release a card handle on any thread.
+    pub handle: Box<dyn WinScard + Send>,
     /// Established protocol to this connection.
     pub protocol: Protocol,
 }
@@ -623,9 +625,7 @@ impl From<ProviderId> for u32 {
 /// # MSDN
 ///
 /// * [winscard.h](https://learn.microsoft.com/en-us/windows/win32/api/winscard/)
-///
-/// It is `Send`, because WinSCard callers may use and release a card handle on any thread.
-pub trait WinScard: Send {
+pub trait WinScard {
     /// [SCardStatusW](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardstatusw)
     ///
     /// The SCardStatus function provides the current status of a smart card in a reader.
@@ -702,9 +702,7 @@ pub trait WinScard: Send {
 /// # MSDN
 ///
 /// * [winscard.h](https://learn.microsoft.com/en-us/windows/win32/api/winscard/)
-///
-/// It is `Send`, because WinSCard callers may use and release a context on any thread.
-pub trait WinScardContext: Send {
+pub trait WinScardContext {
     /// [SCardConnectW](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardconnectw)
     ///
     /// The SCardConnect function establishes a connection (using a specific resource manager context) between

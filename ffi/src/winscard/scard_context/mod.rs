@@ -46,7 +46,7 @@ static WINSCARD_API: LazyLock<SCardApiFunctionTable> = LazyLock::new(|| {
     crate::winscard::system_scard::init_scard_api_table().expect("winscard module loading should not fail")
 });
 
-fn create_emulated_smart_card_context() -> WinScardResult<Box<dyn WinScardContext>> {
+fn create_emulated_smart_card_context() -> WinScardResult<Box<dyn WinScardContext + Send>> {
     Ok(Box::new(PivCardContext::new(
         SmartCardInfo::try_from_env()?,
         *EMULATED_SCARD_ID,

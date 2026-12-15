@@ -19,7 +19,7 @@ use winscard::{Error, ErrorKind, WinScardResult};
 /// We need them because during the smart card context deletion, we need to free all allcated resources.
 pub(super) struct WinScardContextHandle {
     /// Context of the emulated smart card.
-    scard_context: Box<dyn WinScardContext>,
+    scard_context: Box<dyn WinScardContext + Send>,
     /// Created smart card handles during the API usage.
     scards: Vec<ScardHandle>,
     /// Buffers allocated in our smart card context and not yet freed.
@@ -44,7 +44,7 @@ impl fmt::Debug for WinScardContextHandle {
 
 impl WinScardContextHandle {
     /// Creates a new [WinScardContextHandle] based on the provided inner scard context.
-    pub(super) fn with_scard_context(scard_context: Box<dyn WinScardContext>) -> Self {
+    pub(super) fn with_scard_context(scard_context: Box<dyn WinScardContext + Send>) -> Self {
         Self {
             scard_context,
             scards: Vec::new(),
@@ -338,7 +338,7 @@ pub(super) struct FfiScardStatus<'data> {
 /// It also holds the handle of the smart card context to which it belongs.
 pub(super) struct WinScardHandle {
     /// The emulated smart card.
-    scard: Box<dyn WinScard>,
+    scard: Box<dyn WinScard + Send>,
     /// Handle of the smart card context to which it belongs.
     context: ScardContext,
 }
@@ -354,7 +354,7 @@ impl fmt::Debug for WinScardHandle {
 
 impl WinScardHandle {
     /// Creates a new [WinSCardHandle] based on the provided data.
-    pub(super) fn new(scard: Box<dyn WinScard>, context: ScardContext) -> Self {
+    pub(super) fn new(scard: Box<dyn WinScard + Send>, context: ScardContext) -> Self {
         Self { scard, context }
     }
 
