@@ -305,7 +305,17 @@ impl Negotiate {
             config.protocol_config.new_server_instance()?
         };
 
-        let package_list = PackageListConfig::parse(&config.package_list);
+        let mut package_list = PackageListConfig::parse(&config.package_list);
+        if matches!(&protocol, NegotiatedProtocol::Kerberos(kerberos) if kerberos.config().requires_fast()) {
+            if !mode.is_client() || !package_list.kerberos {
+                return Err(Error::new(
+                    ErrorKind::UnsupportedFunction,
+                    "FAST requires a Kerberos client",
+                ));
+            }
+            package_list.ntlm = false;
+            package_list.pku2u = false;
+        }
         if let Some(filtered_protocol) = Self::filter_protocol(
             &protocol,
             package_list,

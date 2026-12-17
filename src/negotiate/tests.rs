@@ -43,6 +43,32 @@ fn ntlm_mech() -> MechType {
     MechType::from(oids::ntlm_ssp())
 }
 
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+#[test]
+fn fast_never_falls_back_to_another_package() {
+    let config = KerberosConfig::new(crate::KdcResolution::KdcUrl(None), COMPUTER_NAME.into())
+        .with_fast_armor(std::sync::Arc::new(|_| panic!("no KDC exchange during negotiation")));
+    let mut negotiate = Negotiate::new_client(NegotiateConfig::new(
+        Box::new(config.clone()),
+        None,
+        COMPUTER_NAME.into(),
+    ))
+    .unwrap();
+    // oracle: mutant filtering the package list before enforcing the FAST requirement.
+    assert!(!negotiate.fallback_to_ntlm());
+    negotiate.check_target_name_for_ntlm_downgrade("host/192.0.2.1");
+    assert!(negotiate.protocol.is_kerberos());
+    assert!(!negotiate.package_list.pku2u);
+    assert!(
+        Negotiate::new_client(NegotiateConfig::new(
+            Box::new(config),
+            Some("ntlm".into()),
+            COMPUTER_NAME.into(),
+        ))
+        .is_err()
+    );
+}
+
 #[test]
 fn remote_guard_restricts_the_client_to_kerberos() {
     for protocol_config in [NegotiateProtocolConfig::Kerberos, NegotiateProtocolConfig::Ntlm] {

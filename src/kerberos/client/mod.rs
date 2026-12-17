@@ -2,6 +2,8 @@
 mod ap_rep_subkey_type;
 mod change_password;
 pub mod extractors;
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+mod fast;
 pub mod generators;
 pub mod kdc;
 pub mod principal;
@@ -114,6 +116,17 @@ pub async fn initialize_security_context<'a>(
     >,
 ) -> Result<InitializeSecurityContextResult> {
     trace!(?builder);
+
+    if client.config.requires_fast()
+        && builder
+            .context_requirements
+            .contains(ClientRequestFlags::USE_SESSION_KEY)
+    {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "FAST does not support user-to-user Kerberos",
+        ));
+    }
 
     if client.is_remote_guard() && builder.context_requirements.contains(ClientRequestFlags::USE_DCE_STYLE) {
         return Err(Error::new(
@@ -264,6 +277,41 @@ pub async fn initialize_security_context<'a>(
                             context_requirements: as_req_requirements,
                         };
                         let kdc_req_body = generate_as_req_kdc_body(&options)?;
+
+                        #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+                        if let Some(provider) = client.config.armor.clone() {
+                            if tgt_ticket.is_some()
+                                || client.krb5_user_to_user
+                                || !matches!(credentials, CredentialsBuffers::AuthIdentity(_))
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::UnsupportedFunction,
+                                    "FAST requires a password and a non-U2U service",
+                                ));
+                            }
+                            let (as_rep, session) = fast::as_exchange(
+                                client,
+                                yield_point,
+                                provider,
+                                kdc_req_body,
+                                credentials.extract_password(),
+                            )
+                            .await?;
+                            client.encryption_params.encryption_type = Some(session.cipher_suite);
+                            client.state = KerberosState::Client(Box::new(KerberosClientState::TgsExchange {
+                                tgs_exchange: TgsExchange::new(
+                                    realm,
+                                    as_rep.0.ticket.0.clone(),
+                                    session.key,
+                                    as_rep.0,
+                                    None,
+                                    builder.context_requirements,
+                                ),
+                                context_requirements: builder.context_requirements,
+                                mech_id,
+                            }));
+                            continue;
+                        }
 
                         let salt = match credentials {
                             CredentialsBuffers::AuthIdentity(auth_identity) => {

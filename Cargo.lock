@@ -600,6 +600,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cts"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6ae47d18aa4f3701bc9b644cf9a74a45e6eace39feabeab15864728aa1e45a9"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -747,7 +756,7 @@ dependencies = [
  "picky-asn1",
  "picky-asn1-der",
  "picky-asn1-x509",
- "picky-krb",
+ "picky-krb 0.13.3",
  "rand 0.10.5",
  "rand_core 0.10.1",
  "regex",
@@ -855,6 +864,15 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "ecb"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26f2a8b3e564eba0877223dc343703ad0385794e882e6d13f3a4dd5c6b1f41ac"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "ecdsa"
@@ -1710,7 +1728,7 @@ dependencies = [
  "argon2",
  "picky-asn1",
  "picky-asn1-der",
- "picky-krb",
+ "picky-krb 0.13.3",
  "rstest",
  "secrecy",
  "thiserror",
@@ -2162,6 +2180,33 @@ dependencies = [
  "sha1",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "picky-krb"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12a8250db05206e5b7532942a0ae2e8794c9e8e84d61cc4b07b711de03d39230"
+dependencies = [
+ "aes",
+ "byteorder",
+ "cipher",
+ "crypto-bigint",
+ "cts",
+ "ecb",
+ "hmac",
+ "oid",
+ "pbkdf2",
+ "picky-asn1",
+ "picky-asn1-der",
+ "picky-asn1-x509",
+ "rand 0.10.5",
+ "rand_core 0.10.1",
+ "serde",
+ "sha1",
+ "thiserror",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3019,7 +3064,8 @@ dependencies = [
  "picky-asn1",
  "picky-asn1-der",
  "picky-asn1-x509",
- "picky-krb",
+ "picky-krb 0.13.3",
+ "picky-krb 0.14.0",
  "portpicker",
  "proptest",
  "rand 0.10.5",

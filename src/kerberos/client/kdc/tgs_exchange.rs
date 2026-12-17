@@ -40,6 +40,8 @@ pub struct TgsExchange {
     context_requirements: ClientRequestFlags,
     /// The nonce of the last TGS-REQ, which the TGS-REP must echo.
     request_nonce: Option<IntegerAsn1>,
+    #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+    fast: Option<super::super::fast::TgsArmor>,
 }
 
 impl TgsExchange {
@@ -61,6 +63,8 @@ impl TgsExchange {
             hops: 0,
             context_requirements,
             request_nonce: None,
+            #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+            fast: None,
         }
     }
 
@@ -96,11 +100,25 @@ impl TgsExchange {
                     let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
                     let now = client.current_kdc_time()?;
+                    #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+                    let sub_key = if client.config.requires_fast() {
+                        let (armor, subkey) = super::super::fast::TgsArmor::new(
+                            &client.encryption_params,
+                            &self.tgt_session_key,
+                            &mut rand,
+                        )?;
+                        self.fast = Some(armor);
+                        Some(subkey)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(all(feature = "fast", not(target_arch = "wasm32"))))]
+                    let sub_key = None;
                     let mut authenticator = generate_authenticator_at(
                         GenerateAuthenticatorOptions {
                             kdc_rep: &self.auth_rep,
                             seq_num: Some(rand.next_u32()),
-                            sub_key: None,
+                            sub_key,
                             checksum: None,
                             channel_bindings: client.channel_bindings.as_ref(),
                             extensions: Vec::new(),
@@ -135,6 +153,11 @@ impl TgsExchange {
                         context_requirements: self.context_requirements,
                     })?;
 
+                    #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+                    let tgs_req = match &self.fast {
+                        Some(armor) => armor.request(tgs_req)?,
+                        None => tgs_req,
+                    };
                     self.request_nonce = Some(tgs_req.0.req_body.0.nonce.0.clone());
                     self.state = TgsExchangeState::TgsResponse;
 
@@ -151,14 +174,23 @@ impl TgsExchange {
                         &mut client.iakerb_cookie,
                         &mut client.iakerb_gss_transcript,
                     )?;
-                    let tgs_rep = tgs_rep.inspect_err(|err| error!(?err, "TGS exchange error"))?;
-
                     let request_nonce = self
                         .request_nonce
                         .as_ref()
                         .ok_or_else(|| Error::new(ErrorKind::OutOfSequence, "TGS-REQ nonce is not set"))?;
-                    let SessionKey { key, cipher_suite } =
-                        extract_checked_tgs_session_key(&tgs_rep, &self.tgt_session_key, request_nonce)?;
+                    let (tgs_rep, SessionKey { key, cipher_suite }) = match client.config.requires_fast() {
+                        #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+                        true => self
+                            .fast
+                            .take()
+                            .ok_or_else(|| Error::new(ErrorKind::OutOfSequence, "missing FAST request state"))?
+                            .reply(client, tgs_rep, request_nonce, &self.auth_rep)?,
+                        _ => {
+                            let tgs_rep = tgs_rep.inspect_err(|err| error!(?err, "TGS exchange error"))?;
+                            let key = extract_checked_tgs_session_key(&tgs_rep, &self.tgt_session_key, request_nonce)?;
+                            (tgs_rep, key)
+                        }
+                    };
                     let session_key = key;
                     // The next message is protected with this key: a referral TGT request, or the AP-REQ.
                     client.encryption_params.encryption_type = Some(cipher_suite);

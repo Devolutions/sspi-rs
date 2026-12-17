@@ -99,6 +99,8 @@ dns_resolver = ["dep:hickory-resolver", "dep:hickory-proto","dep:tokio"]
 tsssp = ["dep:rustls", "__rustls-used"]
 # Turns on Kerberos smart card logon.
 scard = ["dep:winscard", "dep:cryptoki", "dep:rustls-native-certs"]
+# Require a native host provider for Kerberos FAST armor.
+fast = ["dep:picky-krb-fast"]
 # Use AWS LC as TLS cryptography provider.
 aws-lc-rs = ["rustls?/aws-lc-rs"]
 
@@ -166,6 +168,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 time = { version = "0.3", default-features = false, features = ["wasm-bindgen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+picky-krb-fast = { package = "picky-krb", version = "0.14", optional = true }
 cryptoki = { version = "0.12", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 time = { version = "0.3", features = ["std"] }
