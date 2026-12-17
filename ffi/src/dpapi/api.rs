@@ -30,6 +30,7 @@ mod inner {
     thread_local! {
         static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
         static LAST_KDC_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+        static LAST_TUNNEL_URL: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
@@ -42,12 +43,42 @@ mod inner {
         LAST_KDC_URL.with_borrow_mut(Option::take)
     }
 
+    /// Returns and clears the tunnel URL returned by the callback in the last mocked DPAPI call on this thread.
+    pub(crate) fn take_last_tunnel_url() -> Option<String> {
+        LAST_TUNNEL_URL.with_borrow_mut(Option::take)
+    }
+
     fn record_kdc_url(kerberos_config: &Option<sspi::KerberosConfig>) {
         let url = kerberos_config.as_ref().and_then(|cfg| match &cfg.kdc_resolution {
             KdcResolution::KdcUrl(url) => url.as_ref().map(|u| u.as_str().to_owned()),
             KdcResolution::IAKerb => None,
         });
         LAST_KDC_URL.set(url);
+    }
+
+    async fn exercise_proxy(proxy: Option<ProxyOptions>) {
+        LAST_TUNNEL_URL.set(None);
+        match proxy {
+            Some(ProxyOptions::SessionToken {
+                proxy,
+                get_session_token,
+            }) => {
+                println!("proxy: {proxy}");
+                println!(
+                    "token: {:?}",
+                    get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
+                        .await
+                        .unwrap()
+                );
+            }
+            Some(ProxyOptions::TunnelUrl { get_tunnel_url }) => {
+                let url = get_tunnel_url(Url::parse("tcp://win-956cqossjtf.tbt.com:135").unwrap())
+                    .await
+                    .unwrap();
+                LAST_TUNNEL_URL.set(Some(secrecy::ExposeSecret::expose_secret(&url).to_owned()));
+            }
+            None => {}
+        }
     }
 
     fn take_hresult_error() -> Result<()> {
@@ -63,20 +94,7 @@ mod inner {
     ) -> Result<SecretSlice<u8>> {
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
-
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = args.proxy
-        {
-            println!("proxy: {proxy}");
-            println!(
-                "token: {:?}",
-                get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
-                    .await
-                    .unwrap()
-            );
-        }
+        exercise_proxy(args.proxy).await;
 
         Ok(b"secret-to-encrypt".to_vec().into())
     }
@@ -87,22 +105,38 @@ mod inner {
     ) -> Result<Vec<u8>> {
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
-
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = args.proxy
-        {
-            println!("proxy: {proxy}");
-            println!(
-                "token: {:?}",
-                get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
-                    .await
-                    .unwrap()
-            );
-        }
+        exercise_proxy(args.proxy).await;
 
         Ok(b"DPAPI_blob".to_vec())
+    }
+
+    pub(crate) unsafe extern "system" fn get_tunnel_url(destination: LpCStr, url_buf: LpByte, url_len: LpDword) -> u32 {
+        check_null!(destination);
+        check_null!(url_buf);
+        check_null!(url_len);
+
+        // SAFETY: `destination` was checked non-null and points to a NUL-terminated UTF-8 C string.
+        let destination = unsafe { CStr::from_ptr(destination.cast()) }.to_str().unwrap();
+        assert_eq!(destination, "tcp://win-956cqossjtf.tbt.com:135");
+
+        let tunnel_url =
+            b"wss://dg.tbt.com:7171/jet/fwd/tcp/11111111-2222-3333-4444-555555555555?token=server-assigned-jwt";
+        let required_len = Dword::try_from(tunnel_url.len()).unwrap();
+
+        // SAFETY: `url_len` was checked non-null.
+        let capacity = unsafe { *url_len };
+        // SAFETY: `url_len` was checked non-null.
+        unsafe {
+            *url_len = required_len;
+        }
+        if capacity < required_len {
+            return crate::dpapi::NTE_BUFFER_TOO_SMALL;
+        }
+
+        // SAFETY: `url_buf` was checked non-null and holds at least `required_len` bytes.
+        unsafe { from_raw_parts_mut(url_buf, tunnel_url.len()) }.copy_from_slice(tunnel_url);
+
+        0
     }
 
     pub(crate) unsafe extern "system" fn get_session_token(

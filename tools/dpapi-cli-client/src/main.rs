@@ -35,7 +35,7 @@ async fn run(data: Dpapi) -> Result<()> {
     let proxy = proxy_address
         .as_ref()
         .map(|proxy| {
-            Result::Ok(ProxyOptions {
+            Result::Ok(ProxyOptions::SessionToken {
                 proxy: Url::parse(proxy).map_err(|err| {
                     Error::new(
                         ErrorKind::InvalidData,

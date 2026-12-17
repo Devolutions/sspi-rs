@@ -161,7 +161,7 @@ impl DpapiConfig {
             get_session_token,
         } = proxy;
         let proxy_url = Url::parse(&proxy_url)?;
-        let proxy = Some(dpapi_transport::ProxyOptions {
+        let proxy = Some(dpapi_transport::ProxyOptions::SessionToken {
             proxy: proxy_url,
             get_session_token: session_token_fn(get_session_token),
         });

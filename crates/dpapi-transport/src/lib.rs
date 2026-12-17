@@ -7,7 +7,8 @@ use std::future::Future;
 use std::io::Result;
 
 pub use connect_options::{
-    ConnectOptions, DEFAULT_RPC_PORT, Error as ConnectOptionsError, GetSessionTokenFn, ProxyOptions,
+    ConnectOptions, DEFAULT_RPC_PORT, Error as ConnectOptionsError, GetSessionTokenFn, GetTunnelUrlFn, ProxyOptions,
+    parse_ws_tunnel_url,
 };
 
 /// Represents a transport for communicating with the target server.

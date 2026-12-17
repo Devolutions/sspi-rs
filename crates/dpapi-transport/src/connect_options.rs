@@ -16,6 +16,12 @@ use uuid::Uuid;
 /// * `Url` is the destination of the proxied connection.
 pub type GetSessionTokenFn = dyn Fn(Uuid, Url) -> Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
 
+/// Type that represents a function for obtaining a complete authenticated WebSocket tunnel URL
+/// (`ws://` or `wss://`) for a target RPC destination (for example `tcp://dc01.example.com:135`).
+///
+/// Unlike [`GetSessionTokenFn`], the server chooses the session ID and full URL layout.
+pub type GetTunnelUrlFn = dyn Fn(Url) -> Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
+
 /// Default port for RPC communication.
 pub const DEFAULT_RPC_PORT: u16 = 135;
 
@@ -37,12 +43,21 @@ pub enum Error {
 
 pub(crate) type Result<T> = core::result::Result<T, Error>;
 
+/// Parses and validates a WebSocket tunnel URL, requiring a `ws` or `wss` scheme.
+pub fn parse_ws_tunnel_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw)?;
+    match url.scheme() {
+        WS_SCHEME | WSS_SCHEME => Ok(url),
+        _ => Err(Error::InvalidUrl("WebSocket tunnel URL scheme must be ws or wss")),
+    }
+}
+
 /// Target server connection options.
 pub enum ConnectOptions {
     /// Regular TCP connection. Contains target RPC server address.
     Tcp(Url),
 
-    /// Tunneled connection via Devolutions Gateway using a WebSocket.
+    /// Tunneled connection via Devolutions Gateway using a base WebSocket URL and a client-chosen session ID.
     WsTunnel {
         /// Devolutions Gateway address.
         proxy: Url,
@@ -51,14 +66,30 @@ pub enum ConnectOptions {
         /// Callback for obtaining proxy session token.
         get_session_token: Box<GetSessionTokenFn>,
     },
+
+    /// Tunneled connection whose complete authenticated WebSocket URL is returned per destination by a callback.
+    WsUrl {
+        /// Target RPC server address passed to `get_tunnel_url`.
+        destination: Url,
+        /// Callback returning the full `ws://` or `wss://` tunnel URL.
+        get_tunnel_url: Box<GetTunnelUrlFn>,
+    },
 }
 
 /// Proxy connection options.
-pub struct ProxyOptions {
-    /// Devolutions Gateway address.
-    pub proxy: Url,
-    /// Callback for obtaining proxy session token.
-    pub get_session_token: Box<GetSessionTokenFn>,
+pub enum ProxyOptions {
+    /// Devolutions Gateway base URL with a callback that mints a token for a client-chosen session ID.
+    SessionToken {
+        /// Devolutions Gateway address.
+        proxy: Url,
+        /// Callback for obtaining proxy session token.
+        get_session_token: Box<GetSessionTokenFn>,
+    },
+    /// Callback that returns a complete authenticated `ws://` or `wss://` tunnel URL per destination.
+    TunnelUrl {
+        /// Callback returning the full `ws://` or `wss://` tunnel URL.
+        get_tunnel_url: Box<GetTunnelUrlFn>,
+    },
 }
 
 impl ConnectOptions {
@@ -92,44 +123,93 @@ impl ConnectOptions {
                 .expect("URL isn't `cannot-be-a-base`, so it should not fail");
         }
 
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = proxy_options
-        {
-            match (proxy.scheme(), destination.scheme()) {
-                (WS_SCHEME | WSS_SCHEME, TCP_SCHEME) => (),
-                _ => {
+        if destination.scheme() != TCP_SCHEME {
+            return Err(Error::InvalidUrl(
+                "WS proxy or target server URL scheme is invalid or unsupported",
+            ));
+        }
+
+        match proxy_options {
+            Some(ProxyOptions::SessionToken {
+                proxy,
+                get_session_token,
+            }) => {
+                if !matches!(proxy.scheme(), WS_SCHEME | WSS_SCHEME) {
                     return Err(Error::InvalidUrl(
                         "WS proxy or target server URL scheme is invalid or unsupported",
                     ));
                 }
-            }
 
-            Ok(ConnectOptions::WsTunnel {
-                proxy,
+                Ok(ConnectOptions::WsTunnel {
+                    proxy,
+                    destination,
+                    get_session_token,
+                })
+            }
+            Some(ProxyOptions::TunnelUrl { get_tunnel_url }) => Ok(ConnectOptions::WsUrl {
                 destination,
-                get_session_token,
-            })
-        } else {
-            if destination.scheme() != TCP_SCHEME {
-                return Err(Error::InvalidUrl(
-                    "WS proxy or target server URL scheme is invalid or unsupported",
-                ));
-            }
-
-            Ok(ConnectOptions::Tcp(destination))
+                get_tunnel_url,
+            }),
+            None => Ok(ConnectOptions::Tcp(destination)),
         }
     }
 
     /// Sets the new port for the destination RPC server.
     pub fn set_destination_port(&mut self, new_port: u16) {
         match self {
-            Self::Tcp(addr) => addr.set_port(Some(new_port)),
-            Self::WsTunnel {
-                destination: tcp_addr, ..
-            } => tcp_addr.set_port(Some(new_port)),
+            Self::Tcp(addr) | Self::WsTunnel { destination: addr, .. } | Self::WsUrl { destination: addr, .. } => {
+                addr.set_port(Some(new_port))
+            }
         }
         .expect("URL isn't `cannot-be-a-base`, so it should not fail");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_url_proxy_options_build_ws_url_and_update_port() {
+        let provider: Box<GetTunnelUrlFn> = Box::new(|_dest| {
+            Box::pin(async { Ok(SecretString::from("wss://gw.example:7171/jet/fwd/tcp/id?token=t")) })
+        });
+        let mut opts = ConnectOptions::new(
+            "dc01.example.com",
+            Some(ProxyOptions::TunnelUrl {
+                get_tunnel_url: provider,
+            }),
+        )
+        .expect("valid destination");
+
+        match &opts {
+            ConnectOptions::WsUrl { destination, .. } => {
+                assert_eq!(destination.as_str(), "tcp://dc01.example.com:135");
+            }
+            _ => panic!("expected ConnectOptions::WsUrl"),
+        }
+
+        opts.set_destination_port(50123);
+
+        match &opts {
+            ConnectOptions::WsUrl { destination, .. } => {
+                assert_eq!(destination.as_str(), "tcp://dc01.example.com:50123");
+            }
+            _ => panic!("expected ConnectOptions::WsUrl"),
+        }
+    }
+
+    #[test]
+    fn parse_ws_tunnel_url_accepts_ws_and_wss_and_rejects_others() {
+        assert!(parse_ws_tunnel_url("ws://gw.example:7171/jet/fwd/tcp/1?token=a").is_ok());
+        assert!(parse_ws_tunnel_url("wss://gw.example:7171/jet/fwd/tcp/1?token=a").is_ok());
+        assert!(matches!(
+            parse_ws_tunnel_url("https://gw.example:7171/jet/fwd/tcp/1"),
+            Err(Error::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            parse_ws_tunnel_url("tcp://dc01.example.com:135"),
+            Err(Error::InvalidUrl(_))
+        ));
     }
 }

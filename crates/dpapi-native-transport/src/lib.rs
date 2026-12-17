@@ -4,7 +4,7 @@ extern crate tracing;
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 
-use dpapi_transport::{ConnectOptions, DEFAULT_RPC_PORT, Stream, Transport};
+use dpapi_transport::{ConnectOptions, DEFAULT_RPC_PORT, Stream, Transport, parse_ws_tunnel_url};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -71,19 +71,10 @@ where
 pub struct NativeTransport;
 
 impl NativeTransport {
-    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
-    #[instrument(err)]
-    async fn ws_connect(
-        mut proxy: Url,
-        session_id: Uuid,
-        session_token: &SecretString,
-    ) -> Result<TokioStream<ErasedReadWrite>, Error> {
-        proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
-        proxy
-            .query_pairs_mut()
-            .append_pair("token", session_token.expose_secret());
-
-        let (ws, _) = tokio_tungstenite::connect_async(proxy.as_str()).await.map_err(|err| {
+    /// Connects to a WebSocket endpoint whose URL already carries its authentication parameters.
+    #[instrument(skip(url), err)]
+    async fn ws_connect_url(url: &Url) -> Result<TokioStream<ErasedReadWrite>, Error> {
+        let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|err| {
             error!(?err, "Failed to establish WS connection.");
             Error::other(err)
         })?;
@@ -116,6 +107,24 @@ impl NativeTransport {
 
             Ok(TokioStream::new(Box::new(transport::WsStream::new(ws_compat))))
         }
+    }
+
+    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
+    #[instrument(skip(session_token), err)]
+    async fn ws_connect(
+        mut proxy: Url,
+        session_id: Uuid,
+        session_token: &SecretString,
+    ) -> Result<TokioStream<ErasedReadWrite>, Error> {
+        proxy
+            .path_segments_mut()
+            .map_err(|()| Error::new(ErrorKind::InvalidInput, "proxy URL cannot be a base"))?
+            .extend([session_id.to_string()]);
+        proxy
+            .query_pairs_mut()
+            .append_pair("token", session_token.expose_secret());
+
+        Self::ws_connect_url(&proxy).await
     }
 }
 
@@ -151,6 +160,16 @@ impl Transport for NativeTransport {
                 let session_token = get_session_token(session_id, destination.clone()).await?;
 
                 Self::ws_connect(proxy.clone(), session_id, &session_token).await
+            }
+            ConnectOptions::WsUrl {
+                destination,
+                get_tunnel_url,
+            } => {
+                let raw_url = get_tunnel_url(destination.clone()).await?;
+                let tunnel_url = parse_ws_tunnel_url(raw_url.expose_secret())
+                    .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+
+                Self::ws_connect_url(&tunnel_url).await
             }
         }
     }

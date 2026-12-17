@@ -1538,6 +1538,11 @@ namespace Devolutions.Sspi
         ///  Pass NULL or an empty string to use default KDC resolution.
         /// </summary>
         public byte* kdc_proxy_url;
+        /// <summary>
+        ///  Optional callback returning a complete `ws://` or `wss://` tunnel URL per RPC destination.
+        ///  Mutually exclusive with `proxy_url` / `get_session_token_fn`.
+        /// </summary>
+        public delegate* unmanaged[Cdecl]<byte*, byte*, uint*, uint> get_tunnel_url_fn;
     }
 
     /// <summary>

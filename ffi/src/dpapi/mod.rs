@@ -64,6 +64,19 @@ fn failure_status(status: u32) -> u32 {
 /// Any other value is a failure.
 type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
 
+/// Callback that returns a complete authenticated WebSocket tunnel URL (`ws://` or `wss://`) for a destination.
+///
+/// Unlike [`GetSessionTokenFn`], no client-chosen session ID is passed; the server selects the session ID and full URL.
+///
+/// Parameters:
+/// * `LpCStr` is the target destination (for example `tcp://dc01.example.com:135`).
+/// * `LpByte` is the UTF-8 tunnel URL buffer, allocated by the caller.
+/// * `LpDword` is the URL length in bytes (input: buffer capacity; output: written length without a null terminator).
+///
+/// Returns 0 on success. When the URL does not fit, sets `*url_len` to the required length and returns
+/// `NTE_BUFFER_TOO_SMALL` (`0x80090028`); it is then called once more with a buffer of that size, up to 65536 bytes.
+type GetTunnelUrlFn = unsafe extern "system" fn(LpCStr, LpByte, LpDword) -> u32;
+
 /// Extended options for [`DpapiProtectSecretEx`] and [`DpapiUnprotectSecretEx`].
 ///
 /// Zero-initialize the struct and set `struct_size` to `size_of::<DpapiOptions>()`.
@@ -74,36 +87,56 @@ pub struct DpapiOptions {
     /// Optional null-terminated UTF-8 KDC proxy URL (for example `https://gw.example.com:7171/jet/KdcProxy/<token>`).
     /// Pass NULL or an empty string to use default KDC resolution.
     pub kdc_proxy_url: LpCStr,
+    /// Optional callback returning a complete `ws://` or `wss://` tunnel URL per RPC destination.
+    /// Mutually exclusive with `proxy_url` / `get_session_token_fn`.
+    pub get_tunnel_url_fn: Option<GetTunnelUrlFn>,
 }
+
+const DPAPI_OPTIONS_V1_SIZE: usize = std::mem::offset_of!(DpapiOptions, get_tunnel_url_fn);
 
 struct ParsedOptions {
     kerberos_config: Option<KerberosConfig>,
+    get_tunnel_url_fn: Option<GetTunnelUrlFn>,
 }
 
 /// Parses optional [`DpapiOptions`] into validated Rust settings.
 ///
+/// Accepts both v1 (`struct_size == offset_of!(DpapiOptions, get_tunnel_url_fn)`) and full `size_of::<DpapiOptions>()`.
+///
 /// # Safety
 ///
-/// `options` must be NULL or point to a valid, properly-aligned [`DpapiOptions`] whose non-null string fields
-/// point to valid, null-terminated UTF-8 C strings.
+/// `options` must be NULL or point to a valid, properly-aligned struct of at least `struct_size` bytes whose
+/// non-null string fields point to valid, null-terminated UTF-8 C strings.
 unsafe fn parse_dpapi_options(
     options: *const DpapiOptions,
     client_computer_name: Option<&str>,
 ) -> Result<ParsedOptions, u32> {
     if options.is_null() {
-        return Ok(ParsedOptions { kerberos_config: None });
+        return Ok(ParsedOptions {
+            kerberos_config: None,
+            get_tunnel_url_fn: None,
+        });
     }
 
-    // SAFETY: Caller guarantees `options` points to a readable, properly-aligned `DpapiOptions`.
-    let opts = unsafe { &*options };
-    let expected_size = Dword::try_from(size_of::<DpapiOptions>()).map_err(|_| NTE_INTERNAL_ERROR)?;
-    if opts.struct_size != expected_size {
+    // SAFETY: Caller guarantees `options` points to at least `size_of::<Dword>()` readable bytes at `struct_size`.
+    let struct_size_ptr = unsafe { &raw const (*options).struct_size };
+    // SAFETY: `struct_size_ptr` is valid, properly aligned, and readable.
+    let struct_size = unsafe { struct_size_ptr.read() };
+    let v1_size = Dword::try_from(DPAPI_OPTIONS_V1_SIZE).map_err(|_| NTE_INTERNAL_ERROR)?;
+    let full_size = Dword::try_from(size_of::<DpapiOptions>()).map_err(|_| NTE_INTERNAL_ERROR)?;
+
+    if struct_size != v1_size && struct_size != full_size {
         return Err(NTE_INVALID_PARAMETER);
     }
 
-    let kerberos_config = if !opts.kdc_proxy_url.is_null() {
+    // SAFETY: `struct_size >= v1_size` guarantees `kdc_proxy_url` is within the caller's struct.
+    let kdc_proxy_url_ptr = unsafe { &raw const (*options).kdc_proxy_url };
+    // SAFETY: `kdc_proxy_url_ptr` is valid, properly aligned, and readable.
+    let kdc_proxy_url = unsafe { kdc_proxy_url_ptr.read() };
+
+    let kerberos_config = if !kdc_proxy_url.is_null() {
         // SAFETY: Caller guarantees non-null `kdc_proxy_url` is a valid, null-terminated UTF-8 C string.
-        let kdc_url_str = unsafe { CStr::from_ptr(opts.kdc_proxy_url.cast()) }
+        let kdc_url_str = unsafe { CStr::from_ptr(kdc_proxy_url.cast()) }
             .to_str()
             .map_err(|_| NTE_INVALID_PARAMETER)?;
 
@@ -126,7 +159,63 @@ unsafe fn parse_dpapi_options(
         None
     };
 
-    Ok(ParsedOptions { kerberos_config })
+    let get_tunnel_url_fn = if struct_size == full_size {
+        // SAFETY: `struct_size == full_size` guarantees `get_tunnel_url_fn` is within the caller's struct.
+        let get_tunnel_url_ptr = unsafe { &raw const (*options).get_tunnel_url_fn };
+        // SAFETY: `get_tunnel_url_ptr` is valid, properly aligned, and readable.
+        unsafe { get_tunnel_url_ptr.read() }
+    } else {
+        None
+    };
+
+    Ok(ParsedOptions {
+        kerberos_config,
+        get_tunnel_url_fn,
+    })
+}
+
+/// Builds validated [`ProxyOptions`] from either the legacy `(proxy_url, get_session_token_fn)` pair or
+/// `get_tunnel_url_fn`, rejecting ambiguous calls that provide both.
+///
+/// # Safety
+///
+/// Non-null `proxy_url` must be a valid NUL-terminated UTF-8 C string, and any provided callback function pointer
+/// must be safe to call per its FFI contract.
+unsafe fn build_proxy_options(
+    proxy_url: LpCStr,
+    get_session_token_fn: Option<GetSessionTokenFn>,
+    get_tunnel_url_fn: Option<GetTunnelUrlFn>,
+) -> Result<Option<ProxyOptions>, u32> {
+    if let Some(get_tunnel_url_fn) = get_tunnel_url_fn {
+        if !proxy_url.is_null() || get_session_token_fn.is_some() {
+            return Err(NTE_INVALID_PARAMETER);
+        }
+
+        info!("Tunnel URL callback provided. Proceeding with server-assigned tunnel connection.");
+        return Ok(Some(ProxyOptions::TunnelUrl {
+            // SAFETY: Caller guarantees `get_tunnel_url_fn` is safe to invoke with valid parameters.
+            get_tunnel_url: unsafe { session_token::tunnel_url_fn(get_tunnel_url_fn) },
+        }));
+    }
+
+    if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
+        info!("Proxy parameters are not empty. Proceeding with tunnelled connection.");
+
+        // SAFETY: `proxy_url` was checked non-null and points to a valid NUL-terminated UTF-8 C string.
+        let proxy_url_str = unsafe { CStr::from_ptr(proxy_url.cast()) }
+            .to_str()
+            .map_err(|_| NTE_INVALID_PARAMETER)?;
+        let parsed_proxy = Url::parse(proxy_url_str).map_err(|_| NTE_INVALID_PARAMETER)?;
+
+        return Ok(Some(ProxyOptions::SessionToken {
+            proxy: parsed_proxy,
+            // SAFETY: Caller guarantees `get_session_token_fn` is safe to invoke with valid parameters.
+            get_session_token: unsafe { session_token::session_token_fn(get_session_token_fn) },
+        }));
+    }
+
+    info!("Proxy parameters are empty. Proceeding with direct connection.");
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,29 +332,12 @@ unsafe fn protect_secret_impl(
             Err(status) => return status,
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
-            info!("Proxy parameters are not empty. Proceeding with tunnelled connection.");
-
-            let proxy_url = try_execute!(
-                // SAFETY:
-                // - `proxy_url` is guaranteed to be non-null due to the prior check.
-                // - The memory region `proxy_url` contains a valid null-terminator at the end of string.
-                // - The memory region `proxy_url` points to is valid for reads of bytes up to and including null-terminator.
-                unsafe { CStr::from_ptr(proxy_url.cast()) }.to_str(),
-                NTE_INVALID_PARAMETER
-            );
-
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
-        } else {
-            info!("Proxy parameters are empty. Proceeding with direct connection.");
-
-            None
+        // SAFETY: Proxy parameters and callbacks meet the `build_proxy_options` preconditions per the caller contract.
+        let proxy = match unsafe {
+            build_proxy_options(proxy_url, get_session_token_fn, parsed_options.get_tunnel_url_fn)
+        } {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
         };
         let mut network_client = network_client::SyncNetworkClient;
 
@@ -403,29 +475,12 @@ unsafe fn unprotect_secret_impl(
             Err(status) => return status,
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
-            info!("Proxy parameters are not empty. Proceeding with tunnelled connection.");
-
-            let proxy_url = try_execute!(
-                // SAFETY:
-                // - `proxy_url` is guaranteed to be non-null due to the prior check.
-                // - The memory region `proxy_url` contains a valid null-terminator at the end of string.
-                // - The memory region `proxy_url` points to is valid for reads of bytes up to and including null-terminator.
-                unsafe { CStr::from_ptr(proxy_url.cast()) }.to_str(),
-                NTE_INVALID_PARAMETER
-            );
-
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
-        } else {
-            info!("Proxy parameters are empty. Proceeding with direct connection.");
-
-            None
+        // SAFETY: Proxy parameters and callbacks meet the `build_proxy_options` preconditions per the caller contract.
+        let proxy = match unsafe {
+            build_proxy_options(proxy_url, get_session_token_fn, parsed_options.get_tunnel_url_fn)
+        } {
+            Ok(proxy) => proxy,
+            Err(status) => return status,
         };
         let mut network_client = network_client::SyncNetworkClient;
 
@@ -998,6 +1053,7 @@ mod tests {
         let options = DpapiOptions {
             struct_size: Dword::try_from(size_of::<DpapiOptions>()).expect("options size fits into u32"),
             kdc_proxy_url: kdc_url.as_ptr().cast(),
+            get_tunnel_url_fn: None,
         };
         let mut blob: LpByte = null_mut();
         let mut blob_len = 0;
@@ -1060,6 +1116,7 @@ mod tests {
         let empty_opts = DpapiOptions {
             struct_size: Dword::try_from(size_of::<DpapiOptions>()).expect("options size fits into u32"),
             kdc_proxy_url: c"".as_ptr().cast(),
+            get_tunnel_url_fn: None,
         };
 
         for options in [null(), &raw const empty_opts] {
@@ -1099,6 +1156,7 @@ mod tests {
             let options = DpapiOptions {
                 struct_size: Dword::try_from(size_of::<DpapiOptions>()).expect("options size fits into u32"),
                 kdc_proxy_url: bad.as_ptr().cast(),
+                get_tunnel_url_fn: None,
             };
             let mut secret: LpByte = NonNull::dangling().as_ptr();
             let mut secret_len = Dword::MAX;
@@ -1131,6 +1189,7 @@ mod tests {
         let options = DpapiOptions {
             struct_size: 0,
             kdc_proxy_url: null(),
+            get_tunnel_url_fn: None,
         };
         let mut secret: LpByte = NonNull::dangling().as_ptr();
         let mut secret_len = Dword::MAX;
@@ -1145,6 +1204,148 @@ mod tests {
                 null(),
                 null(),
                 None,
+                &options,
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+        assert!(secret.is_null());
+        assert_eq!(secret_len, 0);
+    }
+
+    #[test]
+    fn protect_and_unprotect_ex_use_tunnel_url_callback() {
+        let secret = b"secret-to-encrypt";
+        let secret_len = Dword::try_from(secret.len()).expect("secret length fits into u32");
+        let options = DpapiOptions {
+            struct_size: Dword::try_from(size_of::<DpapiOptions>()).expect("options size fits into u32"),
+            kdc_proxy_url: null(),
+            get_tunnel_url_fn: Some(api::get_tunnel_url),
+        };
+        let mut blob: LpByte = null_mut();
+        let mut blob_len = 0;
+
+        let protect_status = unsafe {
+            DpapiProtectSecretEx(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &options,
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+        assert_eq!(protect_status, ERROR_SUCCESS);
+        assert_eq!(
+            api::take_last_tunnel_url().as_deref(),
+            Some("wss://dg.tbt.com:7171/jet/fwd/tcp/11111111-2222-3333-4444-555555555555?token=server-assigned-jwt")
+        );
+
+        let mut decrypted: LpByte = null_mut();
+        let mut decrypted_len = 0;
+        let unprotect_status = unsafe {
+            DpapiUnprotectSecretEx(
+                blob,
+                blob_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                null(),
+                None,
+                &options,
+                &mut decrypted,
+                &mut decrypted_len,
+            )
+        };
+        assert_eq!(unprotect_status, ERROR_SUCCESS);
+        assert_eq!(
+            api::take_last_tunnel_url().as_deref(),
+            Some("wss://dg.tbt.com:7171/jet/fwd/tcp/11111111-2222-3333-4444-555555555555?token=server-assigned-jwt")
+        );
+
+        unsafe { DpapiFree(blob) };
+        unsafe { DpapiFree(decrypted) };
+    }
+
+    #[test]
+    fn unprotect_ex_accepts_v1_options_struct_size() {
+        #[repr(C)]
+        struct DpapiOptionsV1 {
+            struct_size: Dword,
+            kdc_proxy_url: LpCStr,
+        }
+
+        let v1_size = Dword::try_from(size_of::<DpapiOptionsV1>()).expect("v1 size fits into u32");
+        assert_eq!(
+            usize::try_from(v1_size).expect("u32 fits into usize"),
+            DPAPI_OPTIONS_V1_SIZE
+        );
+
+        let kdc_url = c"https://gw.example.com:7171/jet/KdcProxy/v1-token";
+        let options_v1 = DpapiOptionsV1 {
+            struct_size: v1_size,
+            kdc_proxy_url: kdc_url.as_ptr().cast(),
+        };
+        let blob = b"DPAPI_blob";
+        let blob_len = Dword::try_from(blob.len()).expect("blob length fits into u32");
+        let mut secret: LpByte = null_mut();
+        let mut secret_len = 0;
+
+        let status = unsafe {
+            DpapiUnprotectSecretEx(
+                blob.as_ptr(),
+                blob_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                c"WORKSTATION".as_ptr().cast(),
+                null(),
+                None,
+                (&raw const options_v1).cast::<DpapiOptions>(),
+                &mut secret,
+                &mut secret_len,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        assert_eq!(
+            api::take_last_kdc_url().as_deref(),
+            Some("https://gw.example.com:7171/jet/KdcProxy/v1-token")
+        );
+        assert_eq!(api::take_last_tunnel_url(), None);
+        unsafe { DpapiFree(secret) };
+    }
+
+    #[test]
+    fn unprotect_ex_rejects_conflicting_proxy_url_and_tunnel_url_callback() {
+        let blob = b"DPAPI_blob";
+        let blob_len = Dword::try_from(blob.len()).expect("blob length fits into u32");
+        let options = DpapiOptions {
+            struct_size: Dword::try_from(size_of::<DpapiOptions>()).expect("options size fits into u32"),
+            kdc_proxy_url: null(),
+            get_tunnel_url_fn: Some(api::get_tunnel_url),
+        };
+        let mut secret: LpByte = NonNull::dangling().as_ptr();
+        let mut secret_len = Dword::MAX;
+
+        let status = unsafe {
+            DpapiUnprotectSecretEx(
+                blob.as_ptr(),
+                blob_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                c"ws://dg.tbt.com:7171/".as_ptr().cast(),
+                Some(api::get_session_token),
                 &options,
                 &mut secret,
                 &mut secret_len,

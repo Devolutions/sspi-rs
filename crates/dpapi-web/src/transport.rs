@@ -1,7 +1,7 @@
 use std::io::{Error, ErrorKind};
 use std::time::Duration;
 
-use dpapi_transport::{ConnectOptions, Stream, Transport};
+use dpapi_transport::{ConnectOptions, Stream, Transport, parse_ws_tunnel_url};
 use futures_util::{AsyncRead, AsyncWrite};
 use gloo_net::websocket;
 use gloo_net::websocket::futures::WebSocket;
@@ -69,20 +69,7 @@ where
 pub(crate) struct WasmTransport;
 
 impl WasmTransport {
-    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
-    async fn ws_connect(
-        mut proxy: Url,
-        session_id: Uuid,
-        session_token: &SecretString,
-    ) -> Result<FuturesStream<ErasedReadWrite>, Error> {
-        proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
-
-        // The token goes only into the URL that opens the connection, so `proxy` is safe to log.
-        let mut ws_url = proxy.clone();
-        ws_url
-            .query_pairs_mut()
-            .append_pair("token", session_token.expose_secret());
-
+    async fn ws_connect_url(ws_url: &Url, display_url: &str) -> Result<FuturesStream<ErasedReadWrite>, Error> {
         let ws = WebSocket::open(ws_url.as_str()).map_err(Error::other)?;
 
         // NOTE: ideally, when the WebSocket can’t be opened, the above call should fail with details on why is that
@@ -98,17 +85,37 @@ impl WasmTransport {
                     ));
                 }
                 websocket::State::Connecting => {
-                    trace!("WebSocket is connecting to proxy at {proxy}...");
+                    trace!("WebSocket is connecting to proxy at {display_url}...");
                     gloo_timers::future::sleep(Duration::from_millis(50)).await;
                 }
                 websocket::State::Open => {
-                    debug!("WebSocket connected to {proxy} with success");
+                    debug!("WebSocket connected to {display_url} with success");
                     break;
                 }
             }
         }
 
         Ok(FuturesStream::new(Box::new(ws)))
+    }
+
+    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
+    async fn ws_connect(
+        mut proxy: Url,
+        session_id: Uuid,
+        session_token: &SecretString,
+    ) -> Result<FuturesStream<ErasedReadWrite>, Error> {
+        proxy
+            .path_segments_mut()
+            .map_err(|()| Error::new(ErrorKind::InvalidInput, "proxy URL cannot be a base"))?
+            .extend([session_id.to_string()]);
+
+        // The token goes only into the URL that opens the connection, so `proxy` is safe to log.
+        let mut ws_url = proxy.clone();
+        ws_url
+            .query_pairs_mut()
+            .append_pair("token", session_token.expose_secret());
+
+        Self::ws_connect_url(&ws_url, proxy.as_str()).await
     }
 }
 
@@ -132,6 +139,18 @@ impl Transport for WasmTransport {
                 let session_token = get_session_token(session_id, destination.clone()).await?;
 
                 Self::ws_connect(proxy.clone(), session_id, &session_token).await
+            }
+            ConnectOptions::WsUrl {
+                destination,
+                get_tunnel_url,
+            } => {
+                let raw_url = get_tunnel_url(destination.clone()).await?;
+                let tunnel_url = parse_ws_tunnel_url(raw_url.expose_secret())
+                    .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+                let mut redacted = tunnel_url.clone();
+                redacted.set_query(None);
+
+                Self::ws_connect_url(&tunnel_url, redacted.as_str()).await
             }
         }
     }
