@@ -15,6 +15,7 @@ use dpapi_native_transport::NativeTransport;
 use dpapi_transport::ProxyOptions;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use sspi::{KdcResolution, KerberosConfig};
 use tokio::runtime::Builder;
 use url::Url;
 use uuid::Uuid;
@@ -63,6 +64,40 @@ fn failure_status(status: u32) -> u32 {
 /// Any other value is a failure.
 type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
 
+/// Parses an optional KDC proxy URL into a [`KerberosConfig`].
+///
+/// # Safety
+///
+/// `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 C string.
+unsafe fn parse_kerberos_config(
+    kdc_proxy_url: LpCStr,
+    client_computer_name: Option<&str>,
+) -> Result<Option<KerberosConfig>, u32> {
+    if kdc_proxy_url.is_null() {
+        return Ok(None);
+    }
+
+    // SAFETY: Caller guarantees non-null `kdc_proxy_url` is a valid, null-terminated UTF-8 C string.
+    let raw = unsafe { CStr::from_ptr(kdc_proxy_url.cast()) }
+        .to_str()
+        .map_err(|_| NTE_INVALID_PARAMETER)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    let url = Url::parse(raw).map_err(|_| NTE_INVALID_PARAMETER)?;
+    if !matches!(url.scheme(), "http" | "https" | "tcp") || url.host().is_none() {
+        return Err(NTE_INVALID_PARAMETER);
+    }
+
+    let host = match client_computer_name {
+        Some(name) => name.to_owned(),
+        None => whoami::hostname().map_err(|_| NTE_INTERNAL_ERROR)?,
+    };
+
+    Ok(Some(KerberosConfig::new(KdcResolution::KdcUrl(Some(url)), host)))
+}
+
 /// Encrypts the secret using the DPAPI.
 ///
 /// This function simulated the `NCryptProtectSecret` function. Encryption requires making RPCs call to the domain.
@@ -89,6 +124,7 @@ type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDw
 ///   It receives the buffer size in its `token_len` parameter and must not write past it.
 ///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
 ///   It is then called once more with a buffer of that size, up to 65536 bytes.
+/// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
 /// * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
@@ -110,6 +146,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
     computer_name: LpCStr,
     proxy_url: LpCStr,
     get_session_token_fn: Option<GetSessionTokenFn>,
+    kdc_proxy_url: LpCStr,
     blob: *mut LpByte,
     blob_len: *mut Dword,
 ) -> u32 {
@@ -229,6 +266,11 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 
             None
         };
+        // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
+        let kerberos_config = match unsafe { parse_kerberos_config(kdc_proxy_url, client_computer_name.as_deref()) } {
+            Ok(config) => config,
+            Err(status) => return status,
+        };
         let mut network_client = network_client::SyncNetworkClient;
 
         let runtime  = try_execute!(Builder::new_current_thread().enable_all().build(), NTE_INTERNAL_ERROR);
@@ -244,7 +286,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
                     password,
                     client_computer_name,
                     network_client: &mut network_client,
-                    kerberos_config: None,
+                    kerberos_config,
                 }
             )),
             NTE_INTERNAL_ERROR
@@ -301,6 +343,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 ///   It receives the buffer size in its `token_len` parameter and must not write past it.
 ///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
 ///   It is then called once more with a buffer of that size, up to 65536 bytes.
+/// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
 /// * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
@@ -324,6 +367,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     computer_name: LpCStr,
     proxy_url: LpCStr,
     get_session_token_fn: Option<GetSessionTokenFn>,
+    kdc_proxy_url: LpCStr,
     secret: *mut LpByte,
     secret_len: *mut Dword,
 ) -> u32 {
@@ -419,6 +463,11 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
             None
         };
+        // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
+        let kerberos_config = match unsafe { parse_kerberos_config(kdc_proxy_url, client_computer_name.as_deref()) } {
+            Ok(config) => config,
+            Err(status) => return status,
+        };
         let mut network_client = network_client::SyncNetworkClient;
 
         let runtime  = try_execute!(Builder::new_current_thread().enable_all().build(), NTE_INTERNAL_ERROR);
@@ -430,7 +479,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                     username,
                     password,
                     client_computer_name,
-                    kerberos_config: None,
+                    kerberos_config,
                     network_client: &mut network_client
                 }));
 
@@ -520,7 +569,11 @@ mod tests {
     use super::*;
 
     /// Protects and unprotects a secret. A null `proxy_url` with no token callback means no proxy.
-    fn protect_unprotect_round_trip(proxy_url: *const u8, get_session_token: Option<GetSessionTokenFn>) {
+    fn protect_unprotect_round_trip(
+        proxy_url: *const u8,
+        get_session_token: Option<GetSessionTokenFn>,
+        kdc_proxy_url: *const u8,
+    ) {
         let secret = b"secret-to-encrypt";
         let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
         let sid = "S-1-5-21-1485435871-894665558-560847465-1104\0";
@@ -542,6 +595,7 @@ mod tests {
                 null(),
                 proxy_url,
                 get_session_token,
+                kdc_proxy_url,
                 &mut blob,
                 &mut blob_len,
             )
@@ -564,6 +618,7 @@ mod tests {
                 null(),
                 proxy_url,
                 get_session_token,
+                kdc_proxy_url,
                 &mut decrypted_secret,
                 &mut secret_len,
             )
@@ -595,6 +650,7 @@ mod tests {
                 null(),
                 null(),
                 None,
+                null(),
                 &mut secret,
                 &mut secret_len,
             )
@@ -635,6 +691,7 @@ mod tests {
                 null(),
                 null(),
                 None,
+                null(),
                 &mut blob,
                 &mut blob_len,
             )
@@ -664,6 +721,7 @@ mod tests {
                 null(),
                 null(),
                 None,
+                null(),
                 &mut blob,
                 &mut blob_len,
             )
@@ -690,6 +748,7 @@ mod tests {
                 null(),
                 null(),
                 None,
+                null(),
                 &mut secret,
                 &mut secret_len,
             )
@@ -738,6 +797,7 @@ mod tests {
                 null(),
                 null(),
                 None,
+                null(),
                 &mut blob,
                 &mut blob_len,
             )
@@ -749,13 +809,60 @@ mod tests {
 
     #[test]
     fn test_dpapi_protect_secret() {
-        protect_unprotect_round_trip(null(), None);
+        let _ = api::take_kdc_urls();
+        protect_unprotect_round_trip(null(), None, null());
+        assert_eq!(api::take_kdc_urls(), vec![None, None]);
     }
 
     #[test]
     fn test_dpapi_protect_secret_proxied() {
         let proxy_url = "ws://dg.tbt.com:7171/\0";
 
-        protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token));
+        protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token), null());
+    }
+
+    #[test]
+    fn kdc_proxy_url_is_forwarded_and_validated() {
+        let _ = api::take_kdc_urls();
+        let kdc_url = c"https://gw.example.com:7171/jet/KdcProxy/test-token";
+        protect_unprotect_round_trip(null(), None, kdc_url.as_ptr().cast());
+        assert_eq!(
+            api::take_kdc_urls(),
+            vec![
+                Some("https://gw.example.com:7171/jet/KdcProxy/test-token".to_owned()),
+                Some("https://gw.example.com:7171/jet/KdcProxy/test-token".to_owned()),
+            ]
+        );
+
+        let blob = b"DPAPI_blob";
+        let blob_len: u32 = blob.len().try_into().expect("blob length must fit into u32");
+        for bad in [
+            c"not a url",
+            c"ws://gw.example.com/jet/KdcProxy/t",
+            c"ftp://gw.example.com",
+            c"udp://dc.example.com:88",
+            c"tcp:dc.example.com",
+        ] {
+            let mut secret: LpByte = NonNull::dangling().as_ptr();
+            let mut secret_len = Dword::MAX;
+            let status = unsafe {
+                DpapiUnprotectSecret(
+                    blob.as_ptr(),
+                    blob_len,
+                    c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                    c"t2@tbt.com".as_ptr().cast(),
+                    c"qqqQQQ111!!!".as_ptr().cast(),
+                    null(),
+                    null(),
+                    None,
+                    bad.as_ptr().cast(),
+                    &mut secret,
+                    &mut secret_len,
+                )
+            };
+            assert_eq!(status, NTE_INVALID_PARAMETER);
+            assert!(secret.is_null());
+            assert_eq!(secret_len, 0);
+        }
     }
 }
