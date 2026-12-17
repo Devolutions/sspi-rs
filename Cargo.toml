@@ -120,7 +120,7 @@ num-traits = { version = "0.2", default-features = true }
 
 picky = { version = "=7.0.0-rc.31", default-features = false }
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
-picky-asn1-der = "0.5"
+picky-asn1-der = "0.5.7"
 picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
 picky-krb = "0.13.3"
 
@@ -131,7 +131,7 @@ winscard = { workspace = true, optional = true }
 secrecy = "0.10"
 rsa = { version = "0.10", default-features = false }
 tracing = { version = "0.1", default-features = true }
-tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt"] }
+tracing-subscriber = { version = "0.3.19", optional = true, default-features = false, features = ["fmt"] }
 serde = "1"
 byteorder = "1.5"
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
@@ -148,9 +148,9 @@ crypto-mac = "0.11"
 oid = "0.2"
 
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
-hickory-resolver = { version = "0.25", optional = true }
+hickory-resolver = { version = "0.25.2", optional = true }
 hickory-proto = { version = "0.25", optional = true }
-portpicker = { version = "0.1", optional = true }
+portpicker = { version = "0.1.1", optional = true }
 rustls = { version = "0.23.48", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 async-recursion = "1.1"
@@ -163,12 +163,12 @@ windows = { version = "0.62", features = [ "Win32_Foundation", "Win32_System", "
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1.23", default-features = false, features = ["js"]}
 getrandom = { version = "0.3", features = ["wasm_js"] }
-time = { version = "0.3", default-features = false, features = ["wasm-bindgen"] }
+time = { version = "0.3.46", default-features = false, features = ["wasm-bindgen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cryptoki = { version = "0.12", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
-time = { version = "0.3", features = ["std"] }
+time = { version = "0.3.46", features = ["std"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 rustls-platform-verifier = { version = "0.7", optional = true }
