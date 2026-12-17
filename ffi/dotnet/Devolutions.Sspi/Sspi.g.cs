@@ -569,6 +569,18 @@ namespace Devolutions.Sspi
         public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte** blob, uint* blob_len);
 
         /// <summary>
+        ///  Extended variant of [`DpapiProtectSecret`] that accepts optional [`DpapiOptions`] (such as a per-call KDC proxy URL).
+        ///
+        ///  # Safety
+        ///
+        ///  All preconditions of [`DpapiProtectSecret`] apply. Additionally, `options` must be NULL or point to a valid,
+        ///  properly-aligned [`DpapiOptions`] with `struct_size == size_of::&lt;DpapiOptions&gt;()` and valid UTF-8 C strings for any
+        ///  non-null string fields.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "DpapiProtectSecretEx", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern uint DpapiProtectSecretEx(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, DpapiOptions* options, byte** blob, uint* blob_len);
+
+        /// <summary>
         ///  Decrypt the DPAPI blob.
         ///
         ///  This function simulated the `NCryptUnprotectSecret` function. Decryption requires making RPC calls to the domain.
@@ -610,15 +622,28 @@ namespace Devolutions.Sspi
         public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte** secret, uint* secret_len);
 
         /// <summary>
-        ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
+        ///  Extended variant of [`DpapiUnprotectSecret`] that accepts optional [`DpapiOptions`] (such as a per-call KDC proxy URL).
+        ///
+        ///  # Safety
+        ///
+        ///  All preconditions of [`DpapiUnprotectSecret`] apply. Additionally, `options` must be NULL or point to a valid,
+        ///  properly-aligned [`DpapiOptions`] with `struct_size == size_of::&lt;DpapiOptions&gt;()` and valid UTF-8 C strings for any
+        ///  non-null string fields.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "DpapiUnprotectSecretEx", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern uint DpapiUnprotectSecretEx(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, DpapiOptions* options, byte** secret, uint* secret_len);
+
+        /// <summary>
+        ///  Frees the memory allocated by [DpapiProtectSecret], [DpapiProtectSecretEx], [DpapiUnprotectSecret], and
+        ///  [DpapiUnprotectSecretEx] functions.
         ///
         ///  Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
         ///  so a caller can free the outputs after a failure, which sets them to NULL.
         ///
         ///  # Safety
         ///
-        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
-        ///  [DpapiUnprotectSecret] functions.
+        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret], [DpapiProtectSecretEx],
+        ///  [DpapiUnprotectSecret], or [DpapiUnprotectSecretEx] functions.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiFree", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint DpapiFree(byte* buf);
@@ -1494,6 +1519,25 @@ namespace Devolutions.Sspi
         public uint cb_max_token;
         public byte* name;
         public byte* comment;
+    }
+
+    /// <summary>
+    ///  Extended options for [`DpapiProtectSecretEx`] and [`DpapiUnprotectSecretEx`].
+    ///
+    ///  Zero-initialize the struct and set `struct_size` to `size_of::&lt;DpapiOptions&gt;()`.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe partial struct DpapiOptions
+    {
+        /// <summary>
+        ///  Size of this struct in bytes (`size_of::&lt;DpapiOptions&gt;()`), checked for ABI compatibility.
+        /// </summary>
+        public uint struct_size;
+        /// <summary>
+        ///  Optional null-terminated UTF-8 KDC proxy URL (for example `https://gw.example.com:7171/jet/KdcProxy/&lt;token&gt;`).
+        ///  Pass NULL or an empty string to use default KDC resolution.
+        /// </summary>
+        public byte* kdc_proxy_url;
     }
 
     /// <summary>
