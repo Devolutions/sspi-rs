@@ -570,8 +570,8 @@ namespace Devolutions.Sspi
         ///  MSDN:
         ///  * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "DpapiProtectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** blob, uint* blob_len);
+        [DllImport(__DllName, EntryPoint = "DpapiProtectSecretV2", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern uint DpapiProtectSecretV2(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** blob, uint* blob_len);
 
         /// <summary>
         ///  Decrypt the DPAPI blob.
@@ -616,19 +616,19 @@ namespace Devolutions.Sspi
         ///  * 0x80090340 SEC_E_KDC_INVALID_REQUEST: Kerberos authentication failed
         ///  * 0x80070005: Access to the decryption key was denied
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "DpapiUnprotectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** secret, uint* secret_len);
+        [DllImport(__DllName, EntryPoint = "DpapiUnprotectSecretV2", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern uint DpapiUnprotectSecretV2(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** secret, uint* secret_len);
 
         /// <summary>
-        ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
+        ///  Frees the memory allocated by [DpapiProtectSecretV2] and [DpapiUnprotectSecretV2] functions.
         ///
         ///  Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
         ///  so a caller can free the outputs after a failure, which sets them to NULL.
         ///
         ///  # Safety
         ///
-        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
-        ///  [DpapiUnprotectSecret] functions.
+        ///  `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecretV2] or
+        ///  [DpapiUnprotectSecretV2] functions.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiFree", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint DpapiFree(byte* buf);

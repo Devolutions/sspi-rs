@@ -51,7 +51,7 @@ fn failure_status(status: u32) -> u32 {
 /// We need a callback because the dynamic RPC port is only learned after querying the Endpoint Mapper on port 135.
 ///
 /// Parameters:
-/// * `user_data` is the opaque pointer passed to [DpapiProtectSecret] or [DpapiUnprotectSecret].
+/// * `user_data` is the opaque pointer passed to [DpapiProtectSecretV2] or [DpapiUnprotectSecretV2].
 /// * `destination` is the null-terminated UTF-8 logical destination of the RPC connection.
 /// * `url_buf` is the connection URL buffer, allocated by the caller.
 /// * `url_len` is the connection URL length in bytes.
@@ -142,7 +142,7 @@ fn parse_kerberos_config(
 /// * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DpapiProtectSecret(
+pub unsafe extern "system" fn DpapiProtectSecretV2(
     secret: LpCByte,
     secret_len: Dword,
     sid: LpCStr,
@@ -356,7 +356,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * 0x80070005: Access to the decryption key was denied
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DpapiUnprotectSecret(
+pub unsafe extern "system" fn DpapiUnprotectSecretV2(
     blob: LpCByte,
     blob_len: Dword,
     server: LpCStr,
@@ -512,15 +512,15 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     }
 }
 
-/// Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
+/// Frees the memory allocated by [DpapiProtectSecretV2] and [DpapiUnprotectSecretV2] functions.
 ///
 /// Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
 /// so a caller can free the outputs after a failure, which sets them to NULL.
 ///
 /// # Safety
 ///
-/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
-/// [DpapiUnprotectSecret] functions.
+/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecretV2] or
+/// [DpapiUnprotectSecretV2] functions.
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
@@ -531,7 +531,7 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
 
         // The buffer is wiped before it is freed, because it can hold a decrypted secret; see the `output` module.
         //
-        // SAFETY: `buf` was returned by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions and is not freed yet.
+        // SAFETY: `buf` was returned by `DpapiProtectSecretV2` or `DpapiUnprotectSecretV2` and is not freed yet.
         unsafe { output::free(buf.cast_mut()) };
 
         ERROR_SUCCESS
@@ -544,7 +544,7 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
     reason = "undocumented unsafe is acceptable in tests"
 )]
 mod tests {
-    //! These tests simulate `DpapiProtectSecret`, `DpapiUnprotectSecret`, and `DpapiFree` function calls.
+    //! These tests simulate `DpapiProtectSecretV2`, `DpapiUnprotectSecretV2`, and `DpapiFree` function calls.
     //! Run them under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
     //!
     //! They check only the FFI layer, not the correctness of the DPAPI functions.
@@ -569,7 +569,7 @@ mod tests {
         let mut blob_len = 0;
 
         let result = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 sid.as_ptr(),
@@ -594,7 +594,7 @@ mod tests {
         let mut secret_len = 0;
 
         let result = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 blob,
                 blob_len,
                 server.as_ptr(),
@@ -617,7 +617,7 @@ mod tests {
         unsafe { DpapiFree(decrypted_secret) };
     }
 
-    /// Calls `DpapiUnprotectSecret` with outputs pre-set to garbage and returns the status and outputs.
+    /// Calls `DpapiUnprotectSecretV2` with outputs pre-set to garbage and returns the status and outputs.
     fn unprotect_failing_with_hresult(hresult: u32) -> (u32, LpByte, Dword) {
         let blob = b"DPAPI_blob";
         let blob_len: u32 = blob.len().try_into().expect("blob length must fit into u32");
@@ -626,7 +626,7 @@ mod tests {
 
         api::fail_next_call_with_hresult(hresult);
         let status = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 blob.as_ptr(),
                 blob_len,
                 c"win-956cqossjtf.tbt.com".as_ptr().cast(),
@@ -665,7 +665,7 @@ mod tests {
 
         api::fail_next_call_with_hresult(HRESULT_ERROR_ACCESS_DENIED);
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
@@ -695,7 +695,7 @@ mod tests {
         let mut blob_len = Dword::MAX;
 
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 null(),
@@ -724,7 +724,7 @@ mod tests {
         let mut secret_len = Dword::MAX;
 
         let status = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 null(),
                 0,
                 c"win-956cqossjtf.tbt.com".as_ptr().cast(),
@@ -754,7 +754,7 @@ mod tests {
         let mut blob_len = Dword::MAX;
 
         let protect_status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
@@ -777,7 +777,7 @@ mod tests {
         let mut decrypted: LpByte = NonNull::dangling().as_ptr();
         let mut decrypted_len = Dword::MAX;
         let unprotect_status = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"win-956cqossjtf.tbt.com".as_ptr().cast(),
@@ -822,7 +822,7 @@ mod tests {
         let mut blob_len = 0;
 
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
@@ -929,7 +929,7 @@ mod tests {
             let mut secret: LpByte = NonNull::dangling().as_ptr();
             let mut secret_len = Dword::MAX;
             let status = unsafe {
-                DpapiUnprotectSecret(
+                DpapiUnprotectSecretV2(
                     blob.as_ptr(),
                     blob_len,
                     c"win-956cqossjtf.tbt.com".as_ptr().cast(),
