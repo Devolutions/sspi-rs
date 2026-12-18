@@ -146,8 +146,13 @@ pub mod reqwest_network_client {
         }
 
         /// A scoped KDC proxy must not redirect a request to a different endpoint.
-        pub fn send_to_kdc_proxy(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
-            self.send_http(url, data, reqwest::redirect::Policy::none())
+        pub fn send_without_redirects(&self, request: &NetworkRequest) -> Result<Vec<u8>> {
+            match request.protocol {
+                NetworkProtocol::Http | NetworkProtocol::Https => {
+                    self.send_http(&request.url, &request.data, reqwest::redirect::Policy::none())
+                }
+                NetworkProtocol::Tcp | NetworkProtocol::Udp => self.send(request),
+            }
         }
 
         fn send_http(&self, url: &Url, data: &[u8], redirects: reqwest::redirect::Policy) -> Result<Vec<u8>> {
@@ -235,7 +240,7 @@ pub mod reqwest_network_client {
         use std::net::TcpListener;
         use std::time::Duration;
 
-        use super::{ErrorKind, ReqwestNetworkClient, Url};
+        use super::{ErrorKind, NetworkProtocol, NetworkRequest, ReqwestNetworkClient, Url};
 
         // oracle: mutant a redirect is followed or treated as a Kerberos reply, or a failure leaks the proxy URL.
         #[test]
@@ -259,7 +264,12 @@ pub mod reqwest_network_client {
                     )
                     .unwrap();
                 });
-                let error = ReqwestNetworkClient.send_to_kdc_proxy(&url, &[]).unwrap_err();
+                let request = NetworkRequest {
+                    protocol: NetworkProtocol::Http,
+                    url,
+                    data: Vec::new(),
+                };
+                let error = ReqwestNetworkClient.send_without_redirects(&request).unwrap_err();
                 assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
                 assert!(error.description.contains(&format!("HTTP {status}")));
                 assert!(!error.description.contains("private-"));
