@@ -20,8 +20,6 @@ pub const DEFAULT_RPC_PORT: u16 = 135;
 /// Maximum length in bytes of a DPAPI connection URL accepted by native transports (`http::Uri` max is `u16::MAX - 1`).
 pub const MAX_CONNECTION_URL_LEN: usize = 65_534;
 
-const WSS_SCHEME: &str = "wss";
-const WS_SCHEME: &str = "ws";
 const TCP_SCHEME: &str = "tcp";
 
 /// An error returned while building [`ConnectOptions`].
@@ -197,6 +195,7 @@ impl ConnectOptions {
     ///
     /// Returns an error if the provided destination URL is not valid.
     pub fn new(destination: &str, resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>) -> Result<Self> {
+        check_url_text(destination)?;
         let mut destination = Url::parse(&if destination.contains("://") {
             destination.to_owned()
         } else if let Ok(ip_attempt) = destination.parse::<IpAddr>() {
@@ -382,6 +381,7 @@ mod tests {
             "http://dc.example.com",
             "tcp:///no-host",
             "tcp://user@dc.example.com:135",
+            "tcp://dc.exa\nmple.com:135",
             "dc.example.com:135/path",
             "dc.example.com:135?query",
         ] {

@@ -160,10 +160,7 @@ impl DpapiConfig {
             proxy: proxy_url,
             get_session_token,
         } = proxy;
-        let proxy_url = Url::parse(&proxy_url)?;
-        if !matches!(proxy_url.scheme(), "ws" | "wss") {
-            return Err(anyhow::anyhow!("proxy URL must use ws or wss scheme").into());
-        }
+        let proxy_url = dpapi_transport::parse_websocket_url(&proxy_url).context("invalid proxy URL")?;
         let resolve_dpapi_connection_url = session_token_fn(proxy_url, get_session_token);
         // if kdc_proxy_url does not exit, give url parser a empty string, it will fail anyway and map to a None
         let kerberos_config = Url::parse(kdc_proxy_url.unwrap_or_default().as_str())

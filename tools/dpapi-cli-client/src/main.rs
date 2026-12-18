@@ -8,12 +8,11 @@ mod network_client;
 mod session_token;
 
 use std::fs;
-use std::io::{Error, ErrorKind, Read, Result, Write, stdin, stdout};
+use std::io::{Error, Read, Result, Write, stdin, stdout};
 
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs};
 use dpapi_native_transport::NativeTransport;
-use dpapi_transport::direct_tcp_resolver;
-use url::Url;
+use dpapi_transport::{direct_tcp_resolver, parse_websocket_url};
 
 use crate::cli::{Decrypt, Dpapi, DpapiCmd, Encrypt};
 
@@ -33,21 +32,7 @@ async fn run(data: Dpapi) -> Result<()> {
     } = data;
 
     let resolve_dpapi_connection_url = match proxy_address.as_ref() {
-        Some(proxy) => {
-            let proxy_url = Url::parse(proxy).map_err(|err| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("invalid proxy URL ({:?}): {:?}", proxy, err),
-                )
-            })?;
-            if !matches!(proxy_url.scheme(), "ws" | "wss") {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("unsupported proxy URL scheme: {}", proxy_url.scheme()),
-                ));
-            }
-            session_token::resolve_dpapi_connection_url_fn(proxy_url)
-        }
+        Some(proxy) => session_token::resolve_dpapi_connection_url_fn(parse_websocket_url(proxy)?),
         None => direct_tcp_resolver(),
     };
     let mut network_client = network_client::SyncNetworkClient;

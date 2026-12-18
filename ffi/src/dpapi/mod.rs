@@ -256,10 +256,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
                 NTE_INVALID_PARAMETER
             );
 
-            let proxy = try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER);
-            if !matches!(proxy.scheme(), "ws" | "wss") {
-                return NTE_INVALID_PARAMETER;
-            }
+            let proxy = try_execute!(dpapi_transport::parse_websocket_url(proxy_url), NTE_INVALID_PARAMETER);
             // SAFETY: The callback is valid for the duration of this call.
             let token = unsafe { connection_url::session_token_fn(get_session_token_fn) };
             connection_url::proxy_resolver(proxy, token)
@@ -453,10 +450,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                 NTE_INVALID_PARAMETER
             );
 
-            let proxy = try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER);
-            if !matches!(proxy.scheme(), "ws" | "wss") {
-                return NTE_INVALID_PARAMETER;
-            }
+            let proxy = try_execute!(dpapi_transport::parse_websocket_url(proxy_url), NTE_INVALID_PARAMETER);
             // SAFETY: The callback is valid for the duration of this call.
             let token = unsafe { connection_url::session_token_fn(get_session_token_fn) };
             connection_url::proxy_resolver(proxy, token)
