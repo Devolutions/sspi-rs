@@ -21,6 +21,7 @@ pub enum KdcResolution {
     ///
     /// That is, when the scheme is `http` or `https`, the KDC Proxy Protocol ([KKDCP]) will be
     /// used on top of the Kerberos protocol, wrapping the messages.
+    /// A configured proxy is scoped to the home realm, so referrals cannot trigger local KDC discovery.
     /// Otherwise, the scheme must be either `tcp` or `udp`, and the KDC protocol will be used
     /// in order to communicate with the KDC server directly.
     ///
@@ -34,7 +35,6 @@ pub enum KdcResolution {
 pub struct KerberosConfig {
     /// Strategy for resolving the KDC to use for Kerberos authentication.
     pub kdc_resolution: KdcResolution,
-    restrict_to_configured_kdc: bool,
     /// Computer name, or "workstation name", of the client machine performing the authentication attempt
     ///
     /// This is also referred to as the "Source Workstation", i.e.: the name of the computer attempting to logon.
@@ -73,21 +73,9 @@ impl KerberosConfig {
     pub fn new(kdc_resolution: KdcResolution, client_computer_name: String) -> Self {
         Self {
             kdc_resolution,
-            restrict_to_configured_kdc: false,
             client_computer_name,
             enforce_kdc_ca_cert: false,
         }
-    }
-
-    /// For a realm-scoped proxy, a referral must not cause a direct connection to a different KDC.
-    pub fn with_restricted_kdc(mut self) -> Self {
-        self.restrict_to_configured_kdc = true;
-        self
-    }
-
-    /// Whether referrals must stay on the configured KDC route.
-    pub fn is_kdc_restricted(&self) -> bool {
-        self.restrict_to_configured_kdc
     }
 
     pub fn new_with_kdc_url(kdc_url: &str, client_computer_name: String) -> Self {

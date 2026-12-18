@@ -313,15 +313,12 @@ impl Kerberos {
         data: &[u8],
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
-        if self.config.is_kdc_restricted() {
-            let KdcResolution::KdcUrl(Some(url)) = &self.config.kdc_resolution else {
-                return Err(Error::new(ErrorKind::InvalidParameter, "a fixed KDC URL is required"));
-            };
-            if !self
-                .realm
-                .as_deref()
-                .is_some_and(|home| home.eq_ignore_ascii_case(realm))
-            {
+        let home = self.realm.as_deref();
+        let resolution = &self.config.kdc_resolution;
+        if let KdcResolution::KdcUrl(Some(url)) = resolution
+            && matches!(url.scheme(), "http" | "https")
+        {
+            if !home.is_some_and(|home| home.eq_ignore_ascii_case(realm)) {
                 return Err(Error::new(
                     ErrorKind::TargetUnknown,
                     "the configured KDC does not serve the referral realm",
@@ -348,8 +345,6 @@ impl Kerberos {
             }
         }
 
-        let home = self.realm.as_deref();
-        let resolution = &self.config.kdc_resolution;
         let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
             matches!(resolution, KdcResolution::KdcUrl(None))
                 && home.is_some_and(|home| home.eq_ignore_ascii_case(realm))
@@ -1280,12 +1275,13 @@ mod select_kdc_urls_tests {
 
 #[cfg(test)]
 mod kdc_failover_tests {
+    use rstest::rstest;
     use url::Url;
 
     use super::Kerberos;
     use super::test_data::fake_client;
     use crate::generator::{Generator, GeneratorState, NetworkRequest};
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, KerberosConfig, NetworkProtocol};
 
     const REALM: &str = "EXAMPLE.COM";
     const DC1: &str = "tcp://dc1.example.com:88";
@@ -1320,7 +1316,7 @@ mod kdc_failover_tests {
                     ErrorKind::NoAuthenticatingAuthority,
                     format!("{} is unreachable", request.url),
                 ))
-            } else if request.protocol == crate::NetworkProtocol::Https {
+            } else if matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
                 Ok(request.data.clone())
             } else {
                 Ok(request.url.as_str().as_bytes().to_vec())
@@ -1368,12 +1364,13 @@ mod kdc_failover_tests {
     }
 
     // oracle: mutant a scoped proxy rejects the home realm or discovers a KDC for a referral.
-    #[test]
-    fn restricted_proxy_accepts_only_the_home_realm() {
-        let proxy = "https://gw.example.test/kdc";
+    #[rstest]
+    #[case::http("http://gw.example.test/kdc")]
+    #[case::https("https://gw.example.test/kdc")]
+    fn configured_proxy_accepts_only_the_home_realm(#[case] proxy: &str) {
         let mut client = fake_client();
         client.realm = Some(REALM.into());
-        client.config = crate::KerberosConfig::new_with_kdc_url(proxy, "client".into()).with_restricted_kdc();
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
         let mut network = FakeNetwork::default();
         assert_eq!(
             send_in_realm(&mut client, &mut network, "example.com", &[DC2]).unwrap(),
@@ -1385,14 +1382,26 @@ mod kdc_failover_tests {
     }
 
     #[test]
-    fn restricted_kdc_never_dials_a_discovered_referral_or_alternate() {
+    fn unreachable_proxy_does_not_fall_back_to_a_direct_kdc() {
+        let proxy = "https://gw.example.test/kdc";
         let mut client = fake_client();
         client.realm = Some(REALM.into());
-        client.config = crate::KerberosConfig::new_with_kdc_url(DC1, "client".into()).with_restricted_kdc();
-        let mut network = FakeNetwork::unreachable(&[DC1]);
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::unreachable(&[proxy]);
         assert!(send(&mut client, &mut network, &[DC2]).is_err());
-        assert!(send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).is_err());
-        assert_eq!(network.requests(), [DC1]);
+        assert_eq!(network.requests(), [proxy]);
+    }
+
+    #[rstest]
+    #[case::tcp(DC1)]
+    #[case::udp("udp://dc1.example.com:88")]
+    fn direct_kdc_allows_referral_discovery(#[case] kdc: &str) {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(kdc, "client".into());
+        let mut network = FakeNetwork::default();
+        send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).unwrap();
+        assert_eq!(network.requests(), [DC3]);
     }
 
     // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange

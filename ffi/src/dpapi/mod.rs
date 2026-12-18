@@ -98,9 +98,7 @@ fn parse_kerberos_config(
         None => whoami::hostname().map_err(|_| NTE_INTERNAL_ERROR)?,
     };
 
-    let is_proxy = matches!(url.scheme(), "http" | "https");
-    let config = KerberosConfig::new(KdcResolution::KdcUrl(Some(url)), host);
-    Ok(Some(if is_proxy { config.with_restricted_kdc() } else { config }))
+    Ok(Some(KerberosConfig::new(KdcResolution::KdcUrl(Some(url)), host)))
 }
 
 /// Encrypts the secret using the DPAPI.
@@ -905,19 +903,6 @@ mod tests {
             unsafe { copy_kdc_proxy_url(c"\xff".as_ptr().cast()) }.unwrap_err(),
             NTE_INVALID_PARAMETER
         );
-    }
-
-    // oracle: mutant an HTTP proxy permits local referral discovery or a direct TCP KDC suppresses it.
-    #[test]
-    fn only_http_proxies_restrict_kdc_discovery() {
-        for (url, restricted) in [
-            ("http://gw.example.test/kdc", true),
-            ("https://gw.example.test/kdc", true),
-            ("tcp://dc.example.test:88", false),
-        ] {
-            let config = parse_kerberos_config(url, Some("client")).unwrap().unwrap();
-            assert_eq!(config.is_kdc_restricted(), restricted);
-        }
     }
 
     #[test]
