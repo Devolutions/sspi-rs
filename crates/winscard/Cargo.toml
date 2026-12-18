@@ -19,7 +19,7 @@ name = "winscard"
 bitflags = "2.11"
 iso7816 = "0.1"
 iso7816-tlv = "0.4"
-picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+picky = { version = "7.0", default-features = false, features = ["x509"] }
 secrecy = "0.10.3"
 picky-asn1-x509 = "0.16"
 tracing = { version = "0.1.35", default-features = false, features = ["attributes"] }
