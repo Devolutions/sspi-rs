@@ -95,6 +95,13 @@ impl KerberosConfig {
         self
     }
 
+    pub(super) fn enforced_kdc_proxy(&self) -> Option<&Url> {
+        match &self.kdc_resolution {
+            KdcResolution::KdcUrl(Some(url)) if matches!(url.scheme(), "http" | "https") => Some(url),
+            _ => None,
+        }
+    }
+
     pub fn get_kdc_url(self, domain: &str) -> Option<Url> {
         match self.kdc_resolution {
             KdcResolution::IAKerb => None,

@@ -314,17 +314,14 @@ impl Kerberos {
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
         let home = self.realm.as_deref();
-        let resolution = &self.config.kdc_resolution;
-        if let KdcResolution::KdcUrl(Some(url)) = resolution
-            && matches!(url.scheme(), "http" | "https")
-        {
+        if let Some(proxy) = self.config.enforced_kdc_proxy() {
             if !home.is_some_and(|home| home.eq_ignore_ascii_case(realm)) {
                 return Err(Error::new(
                     ErrorKind::TargetUnknown,
                     "the configured KDC does not serve the referral realm",
                 ));
             }
-            return self.send_to(yield_point, realm, url.clone(), data).await;
+            return self.send_to(yield_point, realm, proxy.clone(), data).await;
         }
 
         let mut last_error = None;
@@ -345,6 +342,7 @@ impl Kerberos {
             }
         }
 
+        let resolution = &self.config.kdc_resolution;
         let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
             matches!(resolution, KdcResolution::KdcUrl(None))
                 && home.is_some_and(|home| home.eq_ignore_ascii_case(realm))
