@@ -1337,14 +1337,26 @@ mod kdc_failover_tests {
         realm: &str,
         candidates: &[&str],
     ) -> crate::Result<Vec<u8>> {
-        let candidates: Vec<Url> = candidates.iter().map(|kdc| url(kdc)).collect();
+        send_with(kerberos, network, realm, |lookup_realm| {
+            assert_eq!(lookup_realm, realm);
+            candidates.iter().map(|kdc| url(kdc)).collect()
+        })
+    }
+
+    fn unexpected_discovery(realm: &str) -> Vec<Url> {
+        panic!("unexpected local KDC discovery for {realm}")
+    }
+
+    fn send_with(
+        kerberos: &mut Kerberos,
+        network: &mut FakeNetwork,
+        realm: &str,
+        detect: impl FnOnce(&str) -> Vec<Url> + Send,
+    ) -> crate::Result<Vec<u8>> {
         let mut generator: Generator<'_, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<Vec<u8>>> =
             Generator::new(move |mut yield_point| async move {
                 kerberos
-                    .send_for_realm_with(&mut yield_point, realm, REQUEST, move |lookup_realm| {
-                        assert_eq!(lookup_realm, realm);
-                        candidates
-                    })
+                    .send_for_realm_with(&mut yield_point, realm, REQUEST, detect)
                     .await
             });
 
@@ -1371,10 +1383,10 @@ mod kdc_failover_tests {
         client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
         let mut network = FakeNetwork::default();
         assert_eq!(
-            send_in_realm(&mut client, &mut network, "example.com", &[DC2]).unwrap(),
+            send_with(&mut client, &mut network, "example.com", unexpected_discovery).unwrap(),
             REQUEST
         );
-        let error = send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).unwrap_err();
+        let error = send_with(&mut client, &mut network, "OTHER.EXAMPLE.COM", unexpected_discovery).unwrap_err();
         assert_eq!(error.error_type, ErrorKind::TargetUnknown);
         assert_eq!(network.requests(), [proxy]);
     }
@@ -1386,7 +1398,7 @@ mod kdc_failover_tests {
         client.realm = Some(REALM.into());
         client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
         let mut network = FakeNetwork::unreachable(&[proxy]);
-        assert!(send(&mut client, &mut network, &[DC2]).is_err());
+        assert!(send_with(&mut client, &mut network, REALM, unexpected_discovery).is_err());
         assert_eq!(network.requests(), [proxy]);
     }
 
