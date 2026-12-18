@@ -65,6 +65,7 @@ public class UnitTests
         }
     }
 
+    // oracle: mutant invalid options succeed, return the wrong HRESULT or leave stale outputs in the caller's slots.
     [Fact]
     public void DpapiUnprotectSecret_NullResolver_ReturnsInvalidParameter()
     {
@@ -79,8 +80,8 @@ public class UnitTests
 
             fixed (byte* pBlob = blob)
             {
-                byte* secret;
-                uint secretLen;
+                byte* secret = (byte*)1;
+                uint secretLen = uint.MaxValue;
                 uint returnCode = Sspi.DpapiUnprotectSecret(
                     pBlob,
                     (uint)blob.Length,

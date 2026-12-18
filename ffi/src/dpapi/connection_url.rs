@@ -208,6 +208,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    // oracle: mutant the adapter rejects or rewrites a DNS, IPv4 or IPv6 endpoint, or retries a successful call.
     #[test]
     fn tcp_url_is_accepted_after_one_call() {
         for tcp_url in ["tcp://dc.example.com:135", "tcp://127.0.0.1:50231", "tcp://[::1]:50231"] {
@@ -218,6 +219,7 @@ mod tests {
         }
     }
 
+    // oracle: mutant the adapter drops the caller's context or invokes it twice for a URL that fits.
     #[test]
     fn user_data_is_forwarded_to_callback() {
         struct Context {
@@ -289,6 +291,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    // oracle: mutant the adapter accepts or retries a non-RPC scheme, malformed WebSocket URL or non-host:port TCP URL.
     #[test]
     fn unsupported_or_malformed_url_is_rejected() {
         for bad in [
@@ -306,14 +309,16 @@ mod tests {
         }
     }
 
+    // oracle: mutant invalid UTF-8 is silently replaced or treated as a request for a larger buffer.
     #[test]
     fn non_utf8_url_is_rejected() {
-        let (result, calls) = resolve_connection_url(vec![0xff, 0xfe, 0xfd]);
+        let (result, calls) = resolve_connection_url(b"wss://gw.example.test/\xff".to_vec());
 
         assert!(result.is_err());
         assert_eq!(calls, 1);
     }
 
+    // oracle: mutant a second NTE_BUFFER_TOO_SMALL succeeds or causes a third callback.
     #[test]
     fn second_buffer_too_small_fails_without_third_call() {
         unsafe extern "system" fn always_too_small(
@@ -334,36 +339,45 @@ mod tests {
         assert_eq!(calls, 2);
     }
 
+    // oracle: mutant the adapter clamps a reported length to the buffer size and accepts the truncated URL.
     #[test]
     fn returned_length_exceeding_capacity_is_rejected() {
-        unsafe extern "system" fn bogus_len(_user_data: LpVoid, _dest: LpCStr, _buf: LpByte, url_len: LpDword) -> u32 {
-            CALLS.set(CALLS.get() + 1);
-            // SAFETY: `url_len` is a valid pointer as per the callback contract.
-            unsafe { *url_len = INITIAL_URL_CAPACITY + 1 };
+        unsafe extern "system" fn bogus_len(user_data: LpVoid, dest: LpCStr, buf: LpByte, url_len: LpDword) -> u32 {
+            // SAFETY: The callback forwards the same pointers and capacity it received.
+            let status = unsafe { connection_url_provider(user_data, dest, buf, url_len) };
+            if status != 0 {
+                return status;
+            }
+            // SAFETY: The caller provides a writable length slot.
+            unsafe { *url_len += 1 };
             0
         }
 
+        CONNECTION_URL.set(wss_url_of_len(usize::try_from(INITIAL_URL_CAPACITY).unwrap(), 'e').into_bytes());
         let (result, calls) = run_provider(bogus_len, null_mut());
 
         assert!(result.is_err());
         assert_eq!(calls, 1);
     }
 
+    // oracle: mutant the adapter ignores a failure status when the callback supplied a valid URL, or retries it.
     #[test]
     fn callback_error_code_is_rejected_without_retry() {
         unsafe extern "system" fn failing_provider(
-            _user_data: LpVoid,
-            _dest: LpCStr,
-            _buf: LpByte,
-            _url_len: LpDword,
+            user_data: LpVoid,
+            dest: LpCStr,
+            buf: LpByte,
+            url_len: LpDword,
         ) -> u32 {
-            CALLS.set(CALLS.get() + 1);
+            // SAFETY: The callback forwards the same pointers and capacity it received.
+            unsafe { connection_url_provider(user_data, dest, buf, url_len) };
             0x8007_0005
         }
 
+        CONNECTION_URL.set(b"tcp://dc.example.com:135".to_vec());
         let (result, calls) = run_provider(failing_provider, null_mut());
 
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Other);
         assert_eq!(calls, 1);
     }
 }

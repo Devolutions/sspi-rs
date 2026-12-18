@@ -745,6 +745,7 @@ mod tests {
         assert_eq!(secret_len, 0);
     }
 
+    // oracle: mutant either export accepts a null resolver, returns the wrong status or leaves stale outputs.
     #[test]
     fn null_resolver_callback_returns_invalid_parameter() {
         let secret = b"secret-to-encrypt";
