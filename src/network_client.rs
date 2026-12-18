@@ -145,7 +145,13 @@ pub mod reqwest_network_client {
             Ok(reply_buf)
         }
 
-        fn send_http(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
+        /// A scoped KDC proxy must not redirect a request to a different endpoint.
+        pub fn send_to_kdc_proxy(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
+            self.send_http(url, data, reqwest::redirect::Policy::none())
+                .map_err(|e| Error::new(e.error_type, "KDC proxy request failed"))
+        }
+
+        fn send_http(&self, url: &Url, data: &[u8], redirects: reqwest::redirect::Policy) -> Result<Vec<u8>> {
             crate::rustls::install_default_crypto_provider_if_necessary().map_err(|()| {
                 Error::new(
                     ErrorKind::SecurityPackageNotFound,
@@ -154,6 +160,7 @@ pub mod reqwest_network_client {
             })?;
 
             let client = crate::rustls::load_native_certs(reqwest::blocking::ClientBuilder::new())?
+                .redirect(redirects)
                 .build()
                 .map_err(|e| {
                     let mut msg = String::from("failed to build reqwest client: ");
@@ -197,7 +204,9 @@ pub mod reqwest_network_client {
             match request.protocol {
                 NetworkProtocol::Tcp => self.send_tcp(&request.url, &request.data),
                 NetworkProtocol::Udp => self.send_udp(&request.url, &request.data),
-                NetworkProtocol::Http | NetworkProtocol::Https => self.send_http(&request.url, &request.data),
+                NetworkProtocol::Http | NetworkProtocol::Https => {
+                    self.send_http(&request.url, &request.data, reqwest::redirect::Policy::default())
+                }
             }
         }
     }

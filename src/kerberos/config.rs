@@ -34,6 +34,7 @@ pub enum KdcResolution {
 pub struct KerberosConfig {
     /// Strategy for resolving the KDC to use for Kerberos authentication.
     pub kdc_resolution: KdcResolution,
+    pub(crate) restrict_to_configured_kdc: bool,
     /// Computer name, or "workstation name", of the client machine performing the authentication attempt
     ///
     /// This is also referred to as the "Source Workstation", i.e.: the name of the computer attempting to logon.
@@ -72,9 +73,16 @@ impl KerberosConfig {
     pub fn new(kdc_resolution: KdcResolution, client_computer_name: String) -> Self {
         Self {
             kdc_resolution,
+            restrict_to_configured_kdc: false,
             client_computer_name,
             enforce_kdc_ca_cert: false,
         }
+    }
+
+    /// For a realm-scoped proxy, a referral must not cause a direct connection to a different KDC.
+    pub fn with_restricted_kdc(mut self) -> Self {
+        self.restrict_to_configured_kdc = true;
+        self
     }
 
     pub fn new_with_kdc_url(kdc_url: &str, client_computer_name: String) -> Self {

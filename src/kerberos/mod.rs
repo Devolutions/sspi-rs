@@ -313,6 +313,23 @@ impl Kerberos {
         data: &[u8],
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
+        if self.config.restrict_to_configured_kdc {
+            let KdcResolution::KdcUrl(Some(url)) = &self.config.kdc_resolution else {
+                return Err(Error::new(ErrorKind::InvalidParameter, "a fixed KDC URL is required"));
+            };
+            if !self
+                .realm
+                .as_deref()
+                .is_some_and(|home| home.eq_ignore_ascii_case(realm))
+            {
+                return Err(Error::new(
+                    ErrorKind::TargetUnknown,
+                    "the configured KDC does not serve the referral realm",
+                ));
+            }
+            return self.send_to(yield_point, realm, url.clone(), data).await;
+        }
+
         let mut last_error = None;
         let mut failed = HashSet::new();
         // Realms are case-insensitive, so normalize the cache key to avoid duplicate entries.
@@ -1087,7 +1104,6 @@ pub mod test_data {
     use picky_krb::crypto::CipherSuite;
     use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
     use picky_krb::gss_api::MechTypeList;
-
     use secrecy::SecretBox;
 
     use super::{EncryptionParams, KerberosConfig, KerberosState};
@@ -1347,6 +1363,17 @@ mod kdc_failover_tests {
 
     fn pinned(kerberos: &Kerberos) -> Option<&str> {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    #[test]
+    fn restricted_kdc_never_dials_a_discovered_referral_or_alternate() {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = crate::KerberosConfig::new_with_kdc_url(DC1, "client".into()).with_restricted_kdc();
+        let mut network = FakeNetwork::unreachable(&[DC1]);
+        assert!(send(&mut client, &mut network, &[DC2]).is_err());
+        assert!(send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).is_err());
+        assert_eq!(network.requests(), [DC1]);
     }
 
     // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange
