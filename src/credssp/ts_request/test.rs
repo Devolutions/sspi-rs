@@ -498,6 +498,7 @@ fn ntlm_encode_with_error_code() {
     assert_eq!(buffer.as_slice(), expected_buffer.as_ref());
 }
 
+#[cfg_attr(not(any(feature = "kerberos", feature = "scard")), allow(irrefutable_let_patterns))]
 fn assert_auth_identity_eq(expected: &CredentialsBuffers, actual: &CredentialsBuffers) {
     let (CredentialsBuffers::AuthIdentity(expected), CredentialsBuffers::AuthIdentity(actual)) = (expected, actual)
     else {
@@ -608,6 +609,7 @@ fn encode_ts_credentials_credential_less_strips_nonempty_password_fields() {
     assert_eq!(encoded, TS_CREDENTIALS_WITH_RESTRICTED_ADMIN_MODE_REQUIRED);
 }
 
+#[cfg(feature = "kerberos")]
 fn keytab_credentials() -> CredentialsBuffers {
     CredentialsBuffers::Keytab(crate::KeytabIdentity {
         principal: Username::parse("synthetic@EXAMPLE.COM").unwrap(),
@@ -616,6 +618,7 @@ fn keytab_credentials() -> CredentialsBuffers {
     })
 }
 
+#[cfg(feature = "kerberos")]
 #[test]
 fn encode_ts_credentials_credential_less_accepts_keytab_as_empty_password_creds() {
     let encoded = write_ts_credentials(&keytab_credentials(), CredSspMode::CredentialLess).unwrap();
@@ -623,6 +626,7 @@ fn encode_ts_credentials_credential_less_accepts_keytab_as_empty_password_creds(
     assert_eq!(encoded, TS_CREDENTIALS_WITH_RESTRICTED_ADMIN_MODE_REQUIRED);
 }
 
+#[cfg(feature = "kerberos")]
 #[test]
 fn encode_ts_credentials_with_credentials_rejects_keytab() {
     let error = write_ts_credentials(&keytab_credentials(), CredSspMode::WithCredentials).unwrap_err();
@@ -630,6 +634,7 @@ fn encode_ts_credentials_with_credentials_rejects_keytab() {
     assert_eq!(error.error_type, ErrorKind::UnsupportedPreAuth);
 }
 
+#[cfg(feature = "kerberos")]
 #[test]
 fn encode_ts_credentials_remote_guard_rejects_keytab() {
     let error = write_ts_credentials(&keytab_credentials(), CredSspMode::RemoteGuard).unwrap_err();
