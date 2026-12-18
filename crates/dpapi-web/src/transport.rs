@@ -1,13 +1,11 @@
 use std::io::{Error, ErrorKind};
 use std::time::Duration;
 
-use dpapi_transport::{ConnectOptions, Stream, Transport};
+use dpapi_transport::{ConnectOptions, ResolvedConnectionUrl, Stream, Transport, WebSocketEndpoint};
 use futures_util::{AsyncRead, AsyncWrite};
 use gloo_net::websocket;
 use gloo_net::websocket::futures::WebSocket;
-use secrecy::{ExposeSecret, SecretString};
-use url::Url;
-use uuid::Uuid;
+use secrecy::ExposeSecret;
 
 pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin {}
 
@@ -69,21 +67,10 @@ where
 pub(crate) struct WasmTransport;
 
 impl WasmTransport {
-    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
-    async fn ws_connect(
-        mut proxy: Url,
-        session_id: Uuid,
-        session_token: &SecretString,
-    ) -> Result<FuturesStream<ErasedReadWrite>, Error> {
-        proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
-
-        // The token goes only into the URL that opens the connection, so `proxy` is safe to log.
-        let mut ws_url = proxy.clone();
-        ws_url
-            .query_pairs_mut()
-            .append_pair("token", session_token.expose_secret());
-
-        let ws = WebSocket::open(ws_url.as_str()).map_err(Error::other)?;
+    /// Connects to the RPC server via a validated WebSocket tunnel.
+    async fn ws_connect(endpoint: WebSocketEndpoint) -> Result<FuturesStream<ErasedReadWrite>, Error> {
+        let redacted_url = endpoint.redacted();
+        let ws = WebSocket::open(endpoint.url().expose_secret()).map_err(Error::other)?;
 
         // NOTE: ideally, when the WebSocket can’t be opened, the above call should fail with details on why is that
         // (e.g., the proxy hostname could not be resolved, proxy service is not running), but errors are never
@@ -98,11 +85,11 @@ impl WasmTransport {
                     ));
                 }
                 websocket::State::Connecting => {
-                    trace!("WebSocket is connecting to proxy at {proxy}...");
+                    trace!("WebSocket is connecting to proxy at {redacted_url}...");
                     gloo_timers::future::sleep(Duration::from_millis(50)).await;
                 }
                 websocket::State::Open => {
-                    debug!("WebSocket connected to {proxy} with success");
+                    debug!("WebSocket connected to {redacted_url} with success");
                     break;
                 }
             }
@@ -117,22 +104,12 @@ impl Transport for WasmTransport {
 
     #[instrument(err, skip_all)]
     async fn connect(connection_options: &ConnectOptions) -> Result<Self::Stream, Error> {
-        match connection_options {
-            ConnectOptions::Tcp(_) => Err(Error::new(
+        match connection_options.resolve_connection_url().await? {
+            ResolvedConnectionUrl::Tcp(_) => Err(Error::new(
                 ErrorKind::Unsupported,
                 "tcp transport is not supported for wasm32 target",
             )),
-            ConnectOptions::WsTunnel {
-                proxy,
-                destination,
-                get_session_token,
-            } => {
-                let session_id = Uuid::new_v4();
-                debug!("session token");
-                let session_token = get_session_token(session_id, destination.clone()).await?;
-
-                Self::ws_connect(proxy.clone(), session_id, &session_token).await
-            }
+            ResolvedConnectionUrl::WebSocket(endpoint) => Self::ws_connect(endpoint).await,
         }
     }
 }
