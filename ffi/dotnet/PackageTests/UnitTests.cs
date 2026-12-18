@@ -52,6 +52,7 @@ public class UnitTests
                     &ResolveDirectTcp,
                     null,
                     null,
+                    0,
                     &secret,
                     &secretLen);
 
@@ -66,8 +67,11 @@ public class UnitTests
     }
 
     // oracle: mutant invalid options succeed, return the wrong HRESULT or leave stale outputs in the caller's slots.
-    [Fact]
-    public void DpapiUnprotectSecret_NullResolver_ReturnsInvalidParameter()
+    [Theory]
+    [InlineData(false, 0u, null)]
+    [InlineData(true, 3u, null)]
+    [InlineData(true, 2u, "https://gateway.example.test/kdc")]
+    public void DpapiUnprotectSecret_InvalidOptions_ClearOutputs(bool hasResolver, uint authentication, string? kdcUrl)
     {
         unsafe
         {
@@ -79,6 +83,7 @@ public class UnitTests
             IntPtr computerNameUnmanaged = Marshal.StringToCoTaskMemUTF8(Environment.MachineName);
 
             fixed (byte* pBlob = blob)
+            fixed (byte* kdc = kdcUrl == null ? null : System.Text.Encoding.UTF8.GetBytes(kdcUrl + '\0'))
             {
                 byte* secret = (byte*)1;
                 uint secretLen = uint.MaxValue;
@@ -89,9 +94,10 @@ public class UnitTests
                     (byte*)usernameUnmanaged,
                     (byte*)passwordUnmanaged,
                     (byte*)computerNameUnmanaged,
+                    hasResolver ? &ResolveDirectTcp : null,
                     null,
-                    null,
-                    null,
+                    kdc,
+                    authentication,
                     &secret,
                     &secretLen);
 

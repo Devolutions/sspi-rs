@@ -10,7 +10,7 @@ use std::ptr::null_mut;
 use std::slice::from_raw_parts;
 
 use dpapi::rpc::auth::AuthError;
-use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
+use dpapi::{Authentication, CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword, LpVoid};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
@@ -64,6 +64,15 @@ fn failure_status(status: u32) -> u32 {
 /// on that retry the callback must write the same URL obtained on the first call.
 /// Any other value is a failure.
 type ResolveDpapiConnectionUrlFn = unsafe extern "system" fn(LpVoid, LpCStr, LpByte, LpDword) -> u32;
+
+fn parse_authentication(mode: Dword, has_kdc: bool) -> Result<Authentication, u32> {
+    match mode {
+        0 => Ok(Authentication::Negotiate),
+        1 => Ok(Authentication::Kerberos),
+        2 if !has_kdc => Ok(Authentication::Ntlm),
+        _ => Err(NTE_INVALID_PARAMETER),
+    }
+}
 
 /// # Safety
 ///
@@ -132,6 +141,7 @@ fn parse_kerberos_config(
 /// * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
 ///   `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
 /// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
+/// * `authentication` selects Negotiate (0), Kerberos only (1), or NTLM only without a KDC URL (2).
 /// * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
@@ -154,6 +164,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
     resolve_dpapi_connection_url_fn: Option<ResolveDpapiConnectionUrlFn>,
     resolve_dpapi_connection_url_user_data: LpVoid,
     kdc_proxy_url: LpCStr,
+    authentication: Dword,
     blob: *mut LpByte,
     blob_len: *mut Dword,
 ) -> u32 {
@@ -265,12 +276,17 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             Ok(config) => config,
             Err(status) => return status,
         };
+        let authentication = match parse_authentication(authentication, kerberos_config.is_some()) {
+            Ok(mode) => mode,
+            Err(status) => return status,
+        };
         let mut network_client = network_client::SyncNetworkClient;
 
         let runtime  = try_execute!(Builder::new_current_thread().enable_all().build(), NTE_INTERNAL_ERROR);
         let blob_data = try_execute!(
             runtime.block_on(n_crypt_protect_secret::<NativeTransport>(
                 CryptProtectSecretArgs {
+                    authentication,
                     data: secret,
                     sid,
                     root_key_id,
@@ -342,6 +358,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
 ///   `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
 /// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
+/// * `authentication` selects Negotiate (0), Kerberos only (1), or NTLM only without a KDC URL (2).
 /// * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
 /// * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
@@ -366,6 +383,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     resolve_dpapi_connection_url_fn: Option<ResolveDpapiConnectionUrlFn>,
     resolve_dpapi_connection_url_user_data: LpVoid,
     kdc_proxy_url: LpCStr,
+    authentication: Dword,
     secret: *mut LpByte,
     secret_len: *mut Dword,
 ) -> u32 {
@@ -453,11 +471,16 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             Ok(config) => config,
             Err(status) => return status,
         };
+        let authentication = match parse_authentication(authentication, kerberos_config.is_some()) {
+            Ok(mode) => mode,
+            Err(status) => return status,
+        };
         let mut network_client = network_client::SyncNetworkClient;
 
         let runtime  = try_execute!(Builder::new_current_thread().enable_all().build(), NTE_INTERNAL_ERROR);
         let secret_data_result = runtime.block_on(n_crypt_unprotect_secret::<NativeTransport>(
                 CryptUnprotectSecretArgs {
+                    authentication,
                     blob,
                     server,
                     resolve_dpapi_connection_url,
@@ -581,6 +604,7 @@ mod tests {
                 Some(resolve_fn),
                 user_data,
                 kdc_proxy_url,
+                0,
                 &mut blob,
                 &mut blob_len,
             )
@@ -604,6 +628,7 @@ mod tests {
                 Some(resolve_fn),
                 user_data,
                 kdc_proxy_url,
+                0,
                 &mut decrypted_secret,
                 &mut secret_len,
             )
@@ -636,6 +661,7 @@ mod tests {
                 Some(api::resolve_direct_tcp),
                 null_mut(),
                 null(),
+                0,
                 &mut secret,
                 &mut secret_len,
             )
@@ -677,6 +703,7 @@ mod tests {
                 Some(api::resolve_direct_tcp),
                 null_mut(),
                 null(),
+                0,
                 &mut blob,
                 &mut blob_len,
             )
@@ -707,6 +734,7 @@ mod tests {
                 Some(api::resolve_direct_tcp),
                 null_mut(),
                 null(),
+                0,
                 &mut blob,
                 &mut blob_len,
             )
@@ -734,6 +762,7 @@ mod tests {
                 Some(api::resolve_direct_tcp),
                 null_mut(),
                 null(),
+                0,
                 &mut secret,
                 &mut secret_len,
             )
@@ -766,6 +795,7 @@ mod tests {
                 None,
                 null_mut(),
                 null(),
+                0,
                 &mut blob,
                 &mut blob_len,
             )
@@ -787,6 +817,7 @@ mod tests {
                 None,
                 null_mut(),
                 null(),
+                0,
                 &mut decrypted,
                 &mut decrypted_len,
             )
@@ -834,6 +865,7 @@ mod tests {
                 Some(api::resolve_direct_tcp),
                 null_mut(),
                 null(),
+                0,
                 &mut blob,
                 &mut blob_len,
             )
@@ -939,6 +971,7 @@ mod tests {
                     Some(api::resolve_direct_tcp),
                     null_mut(),
                     bad.as_ptr().cast(),
+                    0,
                     &mut secret,
                     &mut secret_len,
                 )

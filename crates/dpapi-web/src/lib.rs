@@ -170,6 +170,7 @@ impl DpapiConfig {
         match command {
             Command::Encrypt { sid, secret } => Ok(Box::pin(dpapi::n_crypt_protect_secret::<WasmTransport>(
                 CryptProtectSecretArgs {
+                    authentication: dpapi::Authentication::Negotiate,
                     data: secret.into_bytes().into(),
                     sid,
                     root_key_id: None,
@@ -186,6 +187,7 @@ impl DpapiConfig {
             Command::Decrypt { blob } => Ok(secrecy::ExposeSecret::expose_secret(
                 &Box::pin(dpapi::n_crypt_unprotect_secret::<WasmTransport>(
                     CryptUnprotectSecretArgs {
+                        authentication: dpapi::Authentication::Negotiate,
                         blob: &blob,
                         server: &server,
                         resolve_dpapi_connection_url,

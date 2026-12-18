@@ -297,9 +297,18 @@ async fn get_key<T: Transport>(
     process_get_key_result(&response_pdu.try_into_response()?, security_trailer)
 }
 
+/// Mechanisms allowed for the authenticated RPC bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authentication {
+    Negotiate,
+    Kerberos,
+    Ntlm,
+}
+
 fn try_get_negotiate_config(
     client_computer_name: Option<String>,
     kerberos_config: Option<KerberosConfig>,
+    authentication: Authentication,
 ) -> Result<NegotiateConfig> {
     let client_computer_name = if let Some(kerberos_config) = kerberos_config.as_ref() {
         kerberos_config.client_computer_name.clone()
@@ -317,14 +326,17 @@ fn try_get_negotiate_config(
         })
     };
 
-    Ok(NegotiateConfig::from_protocol_config(
-        protocol_config,
-        client_computer_name,
-    ))
+    let packages = match authentication {
+        Authentication::Negotiate => None,
+        Authentication::Kerberos => Some("kerberos".to_owned()),
+        Authentication::Ntlm => Some("ntlm".to_owned()),
+    };
+    Ok(NegotiateConfig::new(protocol_config, packages, client_computer_name))
 }
 
 /// Arguments for `n_crypt_unprotect_secret` function.
 pub struct CryptUnprotectSecretArgs<'server, 'blob, 'username, 'a> {
+    pub authentication: Authentication,
     /// Secret to encrypt.
     pub blob: &'blob [u8],
     /// Target server hostname.
@@ -353,6 +365,7 @@ pub struct CryptUnprotectSecretArgs<'server, 'blob, 'username, 'a> {
 /// * [NCryptUnprotectSecret function (ncryptprotect.h)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptunprotectsecret).
 pub async fn n_crypt_unprotect_secret<T: Transport>(
     CryptUnprotectSecretArgs {
+        authentication,
         blob,
         server,
         resolve_dpapi_connection_url,
@@ -379,7 +392,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
         l2: dpapi_blob.key_identifier.l2,
         username,
         password,
-        negotiate_config: try_get_negotiate_config(client_computer_name, kerberos_config)?,
+        negotiate_config: try_get_negotiate_config(client_computer_name, kerberos_config, authentication)?,
         network_client,
     }))
     .await?;
@@ -391,6 +404,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
 
 /// Arguments for `n_crypt_protect_secret` function.
 pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
+    pub authentication: Authentication,
     /// Secret to encrypt.
     pub data: SecretSlice<u8>,
     /// User's SID.
@@ -423,6 +437,7 @@ pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
 /// * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
 pub async fn n_crypt_protect_secret<T: Transport>(
     CryptProtectSecretArgs {
+        authentication,
         data,
         sid,
         root_key_id,
@@ -455,7 +470,7 @@ pub async fn n_crypt_protect_secret<T: Transport>(
         l2,
         username,
         password,
-        negotiate_config: try_get_negotiate_config(client_computer_name, kerberos_config)?,
+        negotiate_config: try_get_negotiate_config(client_computer_name, kerberos_config, authentication)?,
         network_client,
     }))
     .await?;
@@ -463,4 +478,44 @@ pub async fn n_crypt_protect_secret<T: Transport>(
     debug!("Successfully requested root key");
 
     encrypt_blob(data.expose_secret(), &root_key, descriptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use sspi::{KerberosConfig, Negotiate, NegotiatedProtocol};
+
+    use super::{Authentication, try_get_negotiate_config};
+
+    #[test]
+    fn explicit_mechanisms_restrict_negotiate_even_without_a_kdc_override() {
+        let config = |mode| try_get_negotiate_config(Some("workstation".into()), None, mode).unwrap();
+        let kerberos = config(Authentication::Kerberos);
+        assert_eq!(kerberos.package_list.as_deref(), Some("kerberos"));
+        assert!(matches!(
+            Negotiate::new_client(kerberos).unwrap().negotiated_protocol(),
+            NegotiatedProtocol::Kerberos(_)
+        ));
+        let ntlm = config(Authentication::Ntlm);
+        assert_eq!(ntlm.package_list.as_deref(), Some("ntlm"));
+        assert!(matches!(
+            Negotiate::new_client(ntlm).unwrap().negotiated_protocol(),
+            NegotiatedProtocol::Ntlm(_)
+        ));
+        assert!(config(Authentication::Negotiate).package_list.is_none());
+    }
+
+    #[test]
+    fn negotiate_starts_with_the_configured_proxy() {
+        let proxy = "https://gateway.example.test/kdc";
+        let kdc = KerberosConfig::new_with_kdc_url(proxy, "workstation".into());
+        let config = try_get_negotiate_config(None, Some(kdc), Authentication::Negotiate).unwrap();
+        let client = Negotiate::new_client(config).unwrap();
+        let NegotiatedProtocol::Kerberos(kerberos) = client.negotiated_protocol() else {
+            panic!("expected Kerberos with a configured KDC");
+        };
+        assert_eq!(
+            kerberos.config().clone().get_kdc_url("EXAMPLE.TEST").unwrap().as_str(),
+            proxy
+        );
+    }
 }

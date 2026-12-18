@@ -47,6 +47,7 @@ async fn run(data: Dpapi) -> Result<()> {
 
             let blob = Box::pin(dpapi::n_crypt_protect_secret::<NativeTransport>(
                 CryptProtectSecretArgs {
+                    authentication: dpapi::Authentication::Negotiate,
                     data: secret.into(),
                     sid,
                     root_key_id: None,
@@ -73,6 +74,7 @@ async fn run(data: Dpapi) -> Result<()> {
 
             let secret = Box::pin(dpapi::n_crypt_unprotect_secret::<NativeTransport>(
                 CryptUnprotectSecretArgs {
+                    authentication: dpapi::Authentication::Negotiate,
                     blob: &blob,
                     server: &server,
                     resolve_dpapi_connection_url,

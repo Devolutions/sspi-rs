@@ -255,6 +255,14 @@ impl<'a> AuthProvider<'a> {
             .await?;
 
         self.is_finished = result.status == SecurityStatus::Ok;
+        if self.is_finished
+            && let SspiContext::Negotiate(context) = &self.security_context
+        {
+            debug!(
+                protocol = context.negotiated_protocol().protocol_name(),
+                "DPAPI RPC authentication completed"
+            );
+        }
 
         self.credentials_handle = credentials_handle;
         let auth_value = output_token.remove(0).buffer;
