@@ -9,7 +9,7 @@ use crate::{Error, ErrorKind};
 pub mod as_exchange;
 pub mod tgs_exchange;
 
-fn decode_kdc_reply<T: DeserializeOwned>(
+pub(super) fn decode_kdc_reply<T: DeserializeOwned>(
     response: &[u8],
     iakerb: bool,
     iakerb_cookie: &mut IAKerbCookie,

@@ -151,6 +151,12 @@ impl Kerberos {
     }
 
     pub fn new_client_from_config(config: KerberosConfig) -> Result<Self> {
+        if config.requires_fast() && matches!(config.kdc_resolution, KdcResolution::IAKerb) {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "FAST does not support IAKerb",
+            ));
+        }
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {
@@ -177,6 +183,9 @@ impl Kerberos {
     }
 
     pub fn new_server_from_config(config: KerberosConfig, server_properties: ServerProperties) -> Result<Self> {
+        if config.requires_fast() {
+            return Err(Error::new(ErrorKind::UnsupportedFunction, "FAST armor is client-only"));
+        }
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {

@@ -8,6 +8,25 @@ use crate::kerberos::ServerProperties;
 use crate::negotiate::{NegotiatedProtocol, ProtocolConfig};
 use crate::{Kerberos, Result};
 
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+type ArmorCallback =
+    dyn Fn(&str) -> Result<(picky_krb::messages::ApReq, super::client::generators::EncKey)> + Send + Sync;
+
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub(super) enum ArmorProvider {
+    Platform(std::sync::Arc<ArmorCallback>),
+    #[cfg(feature = "scard")]
+    SystemCard(std::sync::Arc<crate::SmartCardIdentityBuffers>),
+}
+
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+impl Debug for ArmorProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ArmorProvider([REDACTED])")
+    }
+}
+
 /// Strategy for resolving the KDC to use for Kerberos authentication.
 #[derive(Clone, Debug)]
 pub enum KdcResolution {
@@ -45,6 +64,8 @@ pub struct KerberosConfig {
     /// If it is not set, the logon continues with a warning when the system trust store does not vouch for the
     /// KDC certificate. A configured CA certificate is always enforced.
     pub enforce_kdc_ca_cert: bool,
+    #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+    pub(super) armor: Option<ArmorProvider>,
 }
 
 impl ProtocolConfig for KerberosConfig {
@@ -74,6 +95,8 @@ impl KerberosConfig {
             kdc_resolution,
             client_computer_name,
             enforce_kdc_ca_cert: false,
+            #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+            armor: None,
         }
     }
 
@@ -92,6 +115,44 @@ impl KerberosConfig {
     pub fn with_enforce_kdc_ca_cert(mut self, enforce_kdc_ca_cert: bool) -> Self {
         self.enforce_kdc_ca_cert = enforce_kdc_ca_cert;
         self
+    }
+
+    /// Requires FAST for password logon and each subsequent ticket request on a trusted native host.
+    ///
+    /// For each AS request, return a fresh AP-REQ and its derived armor key (see [Ticket-Based Armors]).
+    /// Never return the host TGT session key or authenticator subkey.
+    /// The provider must keep host credentials local and authorize use of the host identity.
+    /// An unavailable provider or an unprotected reply ends the exchange without fallback.
+    ///
+    /// [Ticket-Based Armors]: https://www.rfc-editor.org/rfc/rfc6113.html#section-5.4.1.1
+    #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_fast_armor(mut self, provider: std::sync::Arc<ArmorCallback>) -> Self {
+        self.armor = Some(ArmorProvider::Platform(provider));
+        self
+    }
+
+    /// Obtains armor from a local system smart card using PKINIT with mandatory KDC trust checks.
+    ///
+    /// Use a separate host principal in `name@REALM` form in the user's realm.
+    /// Emulated cards and caller-supplied private keys are not supported.
+    #[cfg(all(feature = "fast", feature = "scard", not(target_arch = "wasm32")))]
+    pub fn with_fast_system_card(mut self, identity: crate::SmartCardIdentity) -> Result<Self> {
+        if identity.private_key.is_some() || matches!(identity.scard_type, crate::SmartCardType::Emulated { .. }) {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidParameter,
+                "FAST armor requires a system card without an exported private key",
+            ));
+        }
+        self.armor = Some(ArmorProvider::SystemCard(std::sync::Arc::new(identity.try_into()?)));
+        Ok(self)
+    }
+
+    pub(crate) fn requires_fast(&self) -> bool {
+        #[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+        return self.armor.is_some();
+        #[cfg(not(all(feature = "fast", not(target_arch = "wasm32"))))]
+        false
     }
 
     pub fn get_kdc_url(self, domain: &str) -> Option<Url> {

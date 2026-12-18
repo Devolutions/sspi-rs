@@ -58,6 +58,8 @@ mod logon;
 mod ntlm;
 mod session;
 mod wrap;
+#[cfg(all(feature = "fast", not(target_arch = "wasm32")))]
+pub(crate) use wrap::constant_time_eq;
 
 use std::fmt;
 
@@ -535,6 +537,12 @@ impl Kerberos {
     ///
     /// Must be called before the first `initialize_security_context` call.
     pub(crate) fn enable_remote_guard(&mut self) -> crate::Result<()> {
+        if self.config.requires_fast() {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "FAST does not support Remote Credential Guard",
+            ));
+        }
         if !self.is_client() {
             return Err(Error::new(
                 ErrorKind::UnsupportedFunction,

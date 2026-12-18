@@ -381,6 +381,12 @@ impl CredSspClient {
                     .context
                     .as_mut()
                     .expect("Should not panic because the CredSSP context is set before");
+                if let SspiContext::Negotiate(nego) = &cred_ssp_context.sspi_context
+                    && let negotiate::NegotiatedProtocol::Kerberos(kerberos) = nego.negotiated_protocol()
+                    && kerberos.config().requires_fast()
+                {
+                    context_requirements.remove(ClientRequestFlags::USE_SESSION_KEY);
+                }
                 let mut builder = cred_ssp_context
                     .sspi_context
                     .initialize_security_context()

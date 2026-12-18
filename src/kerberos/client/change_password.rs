@@ -34,6 +34,12 @@ pub async fn change_password<'a>(
     yield_point: &mut YieldPointLocal,
     change_password: ChangePassword<'a>,
 ) -> Result<()> {
+    if client.config.requires_fast() {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "FAST does not support password changes",
+        ));
+    }
     if client.is_iakerb() {
         return Err(Error::new(
             ErrorKind::UnsupportedFunction,

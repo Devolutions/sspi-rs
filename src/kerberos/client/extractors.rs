@@ -264,7 +264,16 @@ pub(crate) fn extract_checked_tgs_session_key(
     session_key: &SecretSlice<u8>,
     expected_nonce: &IntegerAsn1,
 ) -> Result<SessionKey> {
-    let enc_part = decrypt_tgs_rep(tgs_rep, session_key)?;
+    extract_checked_tgs_key_with_usage(tgs_rep, session_key, expected_nonce, TGS_REP_ENC_SESSION_KEY)
+}
+
+pub(super) fn extract_checked_tgs_key_with_usage(
+    tgs_rep: &TgsRep,
+    session_key: &SecretSlice<u8>,
+    expected_nonce: &IntegerAsn1,
+    usage: i32,
+) -> Result<SessionKey> {
+    let enc_part = decrypt_tgs_rep(tgs_rep, session_key, usage)?;
 
     if !nonce_values_match(&enc_part.nonce.0, expected_nonce) {
         return Err(Error::new(
@@ -291,24 +300,26 @@ pub fn extract_session_key_from_tgs_rep(
     session_key: &SecretSlice<u8>,
     _enc_params: &EncryptionParams,
 ) -> Result<SecretSlice<u8>> {
-    Ok(decrypt_tgs_rep(tgs_rep, session_key)?.key.0.key_value.0.to_vec().into())
+    Ok(decrypt_tgs_rep(tgs_rep, session_key, TGS_REP_ENC_SESSION_KEY)?
+        .key
+        .0
+        .key_value
+        .0
+        .to_vec()
+        .into())
 }
 
 /// Decrypts the encrypted part of the TGS-REP with the session key of the TGT.
 ///
 /// The cipher is the one that the KDC states for the encrypted part, which is the type of that key.
-fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>) -> Result<EncKdcRepPart> {
+fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>, usage: i32) -> Result<EncKdcRepPart> {
     let cipher = CipherSuite::try_from(tgs_rep.0.enc_part.0.etype.0.0.as_slice())?.cipher();
 
-    let enc_data = cipher
-        .decrypt(
-            session_key.expose_secret(),
-            TGS_REP_ENC_SESSION_KEY,
-            &tgs_rep.0.enc_part.0.cipher.0.0,
-        )
-        .map_err(|e| Error::new(ErrorKind::DecryptFailure, format!("{e:?}")))?;
-
-    trace!(?enc_data, "Plain TgsRep::EncData");
+    let enc_data = Zeroizing::new(
+        cipher
+            .decrypt(session_key.expose_secret(), usage, &tgs_rep.0.enc_part.0.cipher.0.0)
+            .map_err(|e| Error::new(ErrorKind::DecryptFailure, format!("{e:?}")))?,
+    );
 
     let enc_tgs_rep_part: EncTgsRepPart = picky_asn1_der::from_bytes(&enc_data)?;
 
@@ -636,7 +647,7 @@ pub(crate) mod as_rep_regressions {
     }
 
     // Outer None means no hint; Some(None) means an entry with no salt field.
-    fn hint(salt: Option<Option<&str>>) -> Asn1SequenceOf<PaData> {
+    pub(in crate::kerberos::client) fn hint(salt: Option<Option<&str>>) -> Asn1SequenceOf<PaData> {
         Asn1SequenceOf::from(
             salt.map(|salt| PaData {
                 padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ETYPE_INFO2_TYPE.to_vec())),
@@ -721,7 +732,7 @@ pub(crate) mod as_rep_regressions {
         (reply, key)
     }
 
-    fn preauth_error(data: Option<Asn1SequenceOf<PaData>>) -> KrbError {
+    pub(in crate::kerberos::client) fn preauth_error(data: Option<Asn1SequenceOf<PaData>>) -> KrbError {
         KrbError::from(KrbErrorInner {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
             msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![30])),

@@ -168,7 +168,7 @@ fn encode_enc_timestamp_pa_data(
 }
 
 /// Build the PA-PAC-REQUEST pre-auth value (always requests a PAC).
-fn encode_pac_request_pa_data() -> Result<PaData> {
+pub(super) fn encode_pac_request_pa_data() -> Result<PaData> {
     Ok(PaData {
         padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_PAC_REQUEST_TYPE.to_vec())),
         padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(picky_asn1_der::to_vec(&KerbPaPacRequest {
@@ -402,7 +402,7 @@ pub struct GenerateTgsReqOptions<'a> {
     pub context_requirements: ClientRequestFlags,
 }
 
-#[instrument(level = "debug", ret)]
+#[instrument(level = "debug", skip_all)]
 pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     let GenerateTgsReqOptions {
         realm,
@@ -804,7 +804,7 @@ pub fn generate_tgs_ap_req(
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
     let cipher = encryption_type.cipher();
 
-    let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
+    let encoded_authenticator = zeroize::Zeroizing::new(picky_asn1_der::to_vec(&authenticator)?);
     let encrypted_authenticator = cipher.encrypt(
         session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
@@ -815,11 +815,6 @@ pub fn generate_tgs_ap_req(
         ?session_key,
         ?encryption_type,
         "TGS AP_REQ authenticator encryption params",
-    );
-    trace!(
-        plain = ?encoded_authenticator,
-        encrypted = ?encrypted_authenticator,
-        "TGS AP_REQ authenticator",
     );
 
     Ok(ApReq::from(ApReqInner {
@@ -849,7 +844,7 @@ pub fn generate_ap_req(
     let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
     let cipher = encryption_type.cipher();
 
-    let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
+    let encoded_authenticator = zeroize::Zeroizing::new(picky_asn1_der::to_vec(&authenticator)?);
     let encrypted_authenticator = cipher.encrypt(
         session_key.expose_secret(),
         AP_REQ_AUTHENTICATOR,

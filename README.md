@@ -75,6 +75,27 @@ let mut negotiate = SecurityPackage::from_package_type(
 );
 ```
 
+## Kerberos FAST on native hosts
+
+Enable `fast` and pass a `KerberosConfig` with `with_fast_armor` to Kerberos or Negotiate.
+The trusted host provider must authorize each request and return a fresh [ticket-based armor] AP-REQ and its derived armor key for the user's realm.
+Keep the host's credentials and TGT session key inside the provider.
+With `scard`, `with_fast_system_card` can instead obtain a separate host TGT using a system card and a trusted KDC certificate.
+
+FAST requires a user password and protects the initial AS request and subsequent TGS requests.
+CredSSP uses service tickets rather than user-to-user Kerberos.
+An unavailable provider or an unprotected reply stops authentication without NTLM fallback.
+IAKerb, Remote Credential Guard, user-to-user Kerberos, password changes, server mode and WebAssembly are not supported.
+Enabling the feature alone does not change authentication.
+
+The published `picky-krb` 0.14.0 lacks the FAST API.
+For local builds, use a separate Cargo configuration with `[patch.crates-io]` path entries for `picky-krb`, `picky-asn1`, `picky-asn1-der` and `picky-asn1-x509` from the same `picky-rs` checkout at `c2e89fb399be47b41f26b52e62f19671b423a1e8`.
+Keep `picky-krb` 0.13 for the existing API and use one source for each ASN.1 crate across both versions.
+To preserve the registry lockfile, set `CARGO_RESOLVER_LOCKFILE_PATH` to an absolute path to a separate copy named `Cargo.lock`.
+For a lockfile pinned to the older ASN.1 versions, run `cargo --config <patch> update -p picky-asn1@0.10.2 -p picky-asn1-x509@0.16.0` before `cargo test --config <patch> -p sspi --features fast`.
+
+[ticket-based armor]: https://www.rfc-editor.org/rfc/rfc6113.html#section-5.4.1.1
+
 ## CredSSP delegation modes
 
 Both `CredSspClient::new` and, with the `tsssp` feature, `SspiCredSsp::new_client_with_mode` accept an explicit `CredSspMode`.
