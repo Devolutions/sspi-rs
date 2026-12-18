@@ -6,7 +6,6 @@ use std::pin::Pin;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::{Host, Url};
-use uuid::Uuid;
 
 /// Callback that resolves a logical target RPC destination (for example `tcp://dc.example.com:135`)
 /// into the actual connection URL (`tcp://`, `ws://`, or `wss://`), including any auth query parameters.
@@ -21,8 +20,6 @@ pub const DEFAULT_RPC_PORT: u16 = 135;
 /// Maximum length in bytes of a DPAPI connection URL accepted by native transports (`http::Uri` max is `u16::MAX - 1`).
 pub const MAX_CONNECTION_URL_LEN: usize = 65_534;
 
-const WSS_SCHEME: &str = "wss";
-const WS_SCHEME: &str = "ws";
 const TCP_SCHEME: &str = "tcp";
 
 /// An error returned while building [`ConnectOptions`].
@@ -127,37 +124,10 @@ impl ExposeSecret<str> for ResolvedConnectionUrl {
     }
 }
 
-/// Type that represents a function for obtaining the session token.
-///
-/// We need it because we don't know the destination address in advance.
-///
-/// Parameters:
-/// * `Uuid` is the session id.
-/// * `Url` is the destination of the proxied connection.
-pub type GetSessionTokenFn = dyn Fn(Uuid, Url) -> Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
-
 /// Target server connection options.
-pub enum ConnectOptions {
-    /// Regular TCP connection. Contains target RPC server address.
-    Tcp(Url),
-
-    /// Tunneled connection via Devolutions Gateway using a WebSocket.
-    WsTunnel {
-        /// Devolutions Gateway address.
-        proxy: Url,
-        /// Target RPC server address.
-        destination: Url,
-        /// Callback for obtaining proxy session token.
-        get_session_token: Box<GetSessionTokenFn>,
-    },
-}
-
-/// Proxy connection options.
-pub struct ProxyOptions {
-    /// Devolutions Gateway address.
-    pub proxy: Url,
-    /// Callback for obtaining proxy session token.
-    pub get_session_token: Box<GetSessionTokenFn>,
+pub struct ConnectOptions {
+    destination: TcpEndpoint,
+    resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>,
 }
 
 /// Returns a [`ResolveDpapiConnectionUrlFn`] that connects directly to each RPC destination over TCP.
@@ -220,11 +190,12 @@ impl ConnectOptions {
     /// Constructs a new [ConnectOptions] object.
     ///
     /// Parameters:
-    /// * `destination` - target RPC server URL.
-    /// * `proxy_options` - proxying options.
+    /// * `destination` - logical target RPC server address.
+    /// * `resolve_dpapi_connection_url` - callback resolving each RPC destination to the actual `tcp://`, `ws://`, or `wss://` endpoint.
     ///
-    /// Returns an error if the provided URLs are not valid.
-    pub fn new(destination: &str, proxy_options: Option<ProxyOptions>) -> Result<Self> {
+    /// Returns an error if the provided destination URL is not valid.
+    pub fn new(destination: &str, resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>) -> Result<Self> {
+        check_url_text(destination)?;
         let mut destination = Url::parse(&if destination.contains("://") {
             destination.to_owned()
         } else if let Ok(ip_attempt) = destination.parse::<IpAddr>() {
@@ -238,65 +209,84 @@ impl ConnectOptions {
             format!("tcp://{destination}")
         })?;
 
-        if destination.scheme().is_empty() {
-            destination.set_scheme(TCP_SCHEME).expect("TCP_SCHEME value is valid");
-        }
-        if destination.scheme() != TCP_SCHEME || destination.host().is_none() {
-            return Err(Error::InvalidUrl("target server URL scheme or host is invalid"));
-        }
         if destination.port().is_none() {
             destination
                 .set_port(Some(DEFAULT_RPC_PORT))
                 .map_err(|()| Error::InvalidUrl("target server URL cannot have a port"))?;
         }
 
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = proxy_options
-        {
-            match (proxy.scheme(), destination.scheme()) {
-                (WS_SCHEME | WSS_SCHEME, TCP_SCHEME) => (),
-                _ => {
-                    return Err(Error::InvalidUrl(
-                        "WS proxy or target server URL scheme is invalid or unsupported",
-                    ));
-                }
-            }
-
-            Ok(ConnectOptions::WsTunnel {
-                proxy,
-                destination,
-                get_session_token,
-            })
-        } else {
-            if destination.scheme() != TCP_SCHEME {
-                return Err(Error::InvalidUrl(
-                    "WS proxy or target server URL scheme is invalid or unsupported",
-                ));
-            }
-
-            Ok(ConnectOptions::Tcp(destination))
-        }
+        Ok(Self {
+            destination: destination.try_into()?,
+            resolve_dpapi_connection_url,
+        })
     }
 
-    /// Sets the new port for the destination RPC server.
-    pub fn set_destination_port(&mut self, new_port: u16) {
-        match self {
-            Self::Tcp(addr) => addr.set_port(Some(new_port)),
-            Self::WsTunnel {
-                destination: tcp_addr, ..
-            } => tcp_addr.set_port(Some(new_port)),
-        }
-        .expect("URL isn't `cannot-be-a-base`, so it should not fail");
+    /// Returns the logical target RPC server destination URL.
+    pub fn destination(&self) -> &Url {
+        self.destination.as_url()
+    }
+
+    /// Sets the new port for the logical destination RPC server.
+    pub fn set_destination_port(&mut self, new_port: u16) -> Result<()> {
+        let mut destination = self.destination.as_url().clone();
+        destination
+            .set_port(Some(new_port))
+            .map_err(|()| Error::InvalidUrl("target server URL cannot have a port"))?;
+        self.destination = destination.try_into()?;
+        Ok(())
+    }
+
+    /// Resolves the current logical destination to a validated endpoint.
+    pub async fn resolve_connection_url(&self) -> std::io::Result<ResolvedConnectionUrl> {
+        (self.resolve_dpapi_connection_url)(self.destination.clone()).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
     use secrecy::{ExposeSecret, SecretString};
 
-    use super::{ConnectOptions, MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, parse_connection_url};
+    use super::{
+        ConnectOptions, MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, direct_tcp_resolver, parse_connection_url,
+    };
+
+    // oracle: mutant the second RPC connection reuses the first endpoint or updates the forwarded host's port.
+    #[test]
+    fn port_change_resolves_the_new_logical_destination() {
+        let destinations = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::clone(&destinations);
+        let mut options = ConnectOptions::new(
+            "dc.example.test",
+            Box::new(move |destination| {
+                calls.borrow_mut().push(destination.as_url().to_string());
+                let port = 40000 + calls.borrow().len();
+                Box::pin(std::future::ready(parse_connection_url(SecretString::from(format!(
+                    "tcp://127.0.0.1:{port}"
+                )))))
+            }),
+        )
+        .unwrap();
+        let resolve = |options: &ConnectOptions| {
+            let mut future = std::pin::pin!(options.resolve_connection_url());
+            let Poll::Ready(Ok(ResolvedConnectionUrl::Tcp(url))) =
+                future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("expected the synchronous resolver to return a TCP endpoint");
+            };
+            url
+        };
+        assert_eq!(resolve(&options).as_url().as_str(), "tcp://127.0.0.1:40001");
+        options.set_destination_port(50123).unwrap();
+        assert_eq!(resolve(&options).as_url().as_str(), "tcp://127.0.0.1:40002");
+        assert_eq!(
+            *destinations.borrow(),
+            ["tcp://dc.example.test:135", "tcp://dc.example.test:50123"]
+        );
+    }
 
     #[test]
     fn parse_connection_url_accepts_tcp_ws_and_wss_and_redacts_secrets() {
@@ -383,10 +373,22 @@ mod tests {
         }
     }
 
+    // oracle: mutant a malformed logical destination reaches a resolver that would replace it with a valid endpoint.
     #[test]
-    fn connect_options_rejects_non_tcp_or_hostless_urls_without_panicking() {
-        for bad in ["file:///etc/passwd", "http://dc.example.com", "tcp:///no-host"] {
-            assert!(ConnectOptions::new(bad, None).is_err(), "expected error for {bad}");
+    fn connect_options_rejects_invalid_destinations_before_resolution() {
+        for bad in [
+            "file:///etc/passwd",
+            "http://dc.example.com",
+            "tcp:///no-host",
+            "tcp://user@dc.example.com:135",
+            "tcp://dc.exa\nmple.com:135",
+            "dc.example.com:135/path",
+            "dc.example.com:135?query",
+        ] {
+            assert!(
+                ConnectOptions::new(bad, direct_tcp_resolver()).is_err(),
+                "expected error for {bad}"
+            );
         }
     }
 }

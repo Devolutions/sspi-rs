@@ -8,12 +8,11 @@ mod network_client;
 mod session_token;
 
 use std::fs;
-use std::io::{Error, ErrorKind, Read, Result, Write, stdin, stdout};
+use std::io::{Error, Read, Result, Write, stdin, stdout};
 
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs};
 use dpapi_native_transport::NativeTransport;
-use dpapi_transport::ProxyOptions;
-use url::Url;
+use dpapi_transport::{direct_tcp_resolver, parse_websocket_url};
 
 use crate::cli::{Decrypt, Dpapi, DpapiCmd, Encrypt};
 
@@ -32,20 +31,10 @@ async fn run(data: Dpapi) -> Result<()> {
         subcommand,
     } = data;
 
-    let proxy = proxy_address
-        .as_ref()
-        .map(|proxy| {
-            Result::Ok(ProxyOptions {
-                proxy: Url::parse(proxy).map_err(|err| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid proxy URL ({:?}): {:?}", proxy, err),
-                    )
-                })?,
-                get_session_token: Box::new(session_token::get_session_token),
-            })
-        })
-        .transpose()?;
+    let resolve_dpapi_connection_url = match proxy_address.as_ref() {
+        Some(proxy) => session_token::resolve_dpapi_connection_url_fn(parse_websocket_url(proxy)?),
+        None => direct_tcp_resolver(),
+    };
     let mut network_client = network_client::SyncNetworkClient;
 
     match subcommand {
@@ -62,7 +51,7 @@ async fn run(data: Dpapi) -> Result<()> {
                     sid,
                     root_key_id: None,
                     server: &server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username: &username,
                     password: password.into(),
                     client_computer_name: computer_name,
@@ -86,7 +75,7 @@ async fn run(data: Dpapi) -> Result<()> {
                 CryptUnprotectSecretArgs {
                     blob: &blob,
                     server: &server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username: &username,
                     password: password.into(),
                     client_computer_name: computer_name,
