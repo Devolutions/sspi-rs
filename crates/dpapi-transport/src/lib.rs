@@ -7,9 +7,9 @@ use std::future::Future;
 use std::io::Result;
 
 pub use connect_options::{
-    ConnectOptions, DEFAULT_RPC_PORT, Error as ConnectOptionsError, GetSessionTokenFn, MAX_CONNECTION_URL_LEN,
-    ProxyOptions, ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl, TcpEndpoint, WebSocketEndpoint,
-    direct_tcp_resolver, parse_connection_url, parse_websocket_url,
+    ConnectOptions, DEFAULT_RPC_PORT, Error as ConnectOptionsError, MAX_CONNECTION_URL_LEN,
+    ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl, TcpEndpoint, WebSocketEndpoint, direct_tcp_resolver,
+    parse_connection_url, parse_websocket_url,
 };
 
 /// Represents a transport for communicating with the target server.
