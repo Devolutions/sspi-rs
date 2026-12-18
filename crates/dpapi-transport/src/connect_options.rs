@@ -148,16 +148,16 @@ pub fn parse_connection_url(raw: SecretString) -> std::io::Result<ResolvedConnec
         return Ok(ResolvedConnectionUrl::Tcp(url));
     }
 
-    let Some(rest) = raw_str.strip_prefix("ws://").or_else(|| raw_str.strip_prefix("wss://")) else {
+    if !raw_str.starts_with("ws://") && !raw_str.starts_with("wss://") {
         return Err(IoError::new(
             ErrorKind::InvalidData,
             "DPAPI connection URL must start with tcp://, ws://, or wss://",
         ));
-    };
+    }
 
-    // URL parsing normalizes extra slashes, but the WebSocket client uses the original authority.
-    if rest.starts_with('/') || rest.contains('\\') {
-        return Err(IoError::new(ErrorKind::InvalidData, "invalid WebSocket authority"));
+    // Tungstenite parses the original URI, not the normalized URL used for redaction.
+    if raw_str.contains('\\') || raw_str.parse::<http::Uri>().is_err() {
+        return Err(IoError::new(ErrorKind::InvalidData, "invalid WebSocket URI"));
     }
 
     let mut url = Url::parse(raw_str)

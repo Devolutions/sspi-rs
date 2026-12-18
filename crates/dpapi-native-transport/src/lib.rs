@@ -162,15 +162,27 @@ mod tests {
     use secrecy::{ExposeSecret, SecretString};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+    // oracle: reference tungstenite's IntoClientRequest checks the unmodified WebSocket URI.
     #[test]
-    fn empty_websocket_authority_is_rejected_before_normalization() {
+    fn websocket_validation_matches_the_dialer_before_normalization() {
         for raw in [
             "ws:///gw.example.test/tunnel",
             "wss:///gw.example.test/tunnel?token=secret",
+            "wss://gw.example.test/<tunnel>",
+            "wss://%67w.example.test/tunnel",
         ] {
             assert!(raw.into_client_request().is_err());
             assert!(parse_connection_url(SecretString::from(raw)).is_err());
         }
+
+        let raw = "wss://user%40example:p%40ss@gw.example.test/tunnel?token=test";
+        assert!(raw.into_client_request().is_ok());
+        let ResolvedConnectionUrl::WebSocket { url, redacted } = parse_connection_url(SecretString::from(raw)).unwrap()
+        else {
+            panic!("expected WebSocket");
+        };
+        assert_eq!(url.expose_secret(), raw);
+        assert_eq!(redacted, "wss://gw.example.test/tunnel");
     }
 
     #[test]
