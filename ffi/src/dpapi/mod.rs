@@ -746,6 +746,56 @@ mod tests {
     }
 
     #[test]
+    fn null_resolver_callback_returns_invalid_parameter() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        let protect_status = unsafe {
+            DpapiProtectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                None,
+                null_mut(),
+                null(),
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+        assert_eq!(protect_status, NTE_INVALID_PARAMETER);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
+
+        let mut decrypted: LpByte = NonNull::dangling().as_ptr();
+        let mut decrypted_len = Dword::MAX;
+        let unprotect_status = unsafe {
+            DpapiUnprotectSecret(
+                secret.as_ptr(),
+                secret_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                None,
+                null_mut(),
+                null(),
+                &mut decrypted,
+                &mut decrypted_len,
+            )
+        };
+        assert_eq!(unprotect_status, NTE_INVALID_PARAMETER);
+        assert!(decrypted.is_null());
+        assert_eq!(decrypted_len, 0);
+    }
+
+    #[test]
     fn free_accepts_null() {
         // oracle: LocalFree documentation: "If the hMem parameter is NULL, LocalFree ignores the parameter".
         assert_eq!(unsafe { DpapiFree(null()) }, ERROR_SUCCESS);
