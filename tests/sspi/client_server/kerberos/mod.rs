@@ -4,6 +4,7 @@ mod acceptor_as_exchange;
 mod context_validator;
 mod iakerb;
 pub(super) mod kdc;
+mod mutual_auth;
 pub(super) mod network_client;
 
 use std::collections::HashMap;
@@ -163,6 +164,19 @@ pub(super) fn initialize_security_context(
     in_token: Vec<u8>,
     network_client: &mut dyn NetworkClient,
 ) -> (SecurityStatus, Vec<u8>) {
+    try_initialize_security_context(client, credentials_handle, flags, target_name, in_token, network_client)
+        .expect("Kerberos initialize_security_context should not fail")
+}
+
+/// Same as [initialize_security_context], but returns the error instead of panicking.
+pub(super) fn try_initialize_security_context(
+    client: &mut SspiContext,
+    credentials_handle: &mut Option<CredentialsBuffers>,
+    flags: ClientRequestFlags,
+    target_name: &str,
+    in_token: Vec<u8>,
+    network_client: &mut dyn NetworkClient,
+) -> sspi::Result<(SecurityStatus, Vec<u8>)> {
     let mut input_token = [SecurityBuffer::new(in_token, BufferType::Token)];
     let mut output_token = vec![SecurityBuffer::new(Vec::with_capacity(1024), BufferType::Token)];
 
@@ -175,12 +189,10 @@ pub(super) fn initialize_security_context(
         .with_input(&mut input_token)
         .with_output(&mut output_token);
     let result = client
-        .initialize_security_context_impl(&mut builder)
-        .expect("Kerberos initialize_security_context should not fail")
-        .resolve_with_client(network_client)
-        .expect("Kerberos initialize_security_context should not fail");
+        .initialize_security_context_impl(&mut builder)?
+        .resolve_with_client(network_client)?;
 
-    (result.status, output_token.remove(0).buffer)
+    Ok((result.status, output_token.remove(0).buffer))
 }
 
 /// Does all preparations and calls the [accept_security_context] function

@@ -618,7 +618,12 @@ pub async fn accept_security_context(
             // ...the server need not explicitly reply to the KRB_AP_REQ. However, if mutual authentication is being performed,
             // the KRB_AP_REQ message will have MUTUAL-REQUIRED set in its ap-options field, and a KRB_AP_REP message
             // is required in response.
-            let status = if ap_options.contains(ApOptions::MUTUAL_REQUIRED) {
+            //
+            // [Three-Leg DCE-Style Mutual Authentication](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/190ab8de-dc42-49cf-bf1b-ea5705b7a087)
+            // DCE style is a mutual authentication, so its AP-REQ is answered with a KRB_AP_REP as well.
+            let status = if ap_options.contains(ApOptions::MUTUAL_REQUIRED)
+                || builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE)
+            {
                 let key_size = session_key_type.cipher().key_size();
                 server.encryption_params.encryption_type = Some(session_key_type);
                 let mut sub_session_key = vec![0; key_size];
@@ -683,6 +688,8 @@ pub async fn accept_security_context(
                 if let Some(subkey) = authenticator_subkey {
                     server.encryption_params.sub_session_key = Some(subkey);
                 }
+                // No acceptor subkey protects the per-message tokens.
+                server.acceptor_subkey_flag = false;
 
                 // Number the outgoing per-message tokens from the initiator's sequence number, as captured above.
                 // `next_seq_number()` pre-increments, so seed one below.
@@ -1168,12 +1175,24 @@ mod tests {
             accept_token_with_output(kerberos, token).map(|(result, _output)| result)
         }
 
-        /// Feeds the encoded AP-REQ to the acceptor as the first token of a new context.
+        /// Feeds the encoded AP-REQ to the acceptor as the first token of a new DCE-style context.
         ///
+        /// DCE style lets the token be the bare AP-REQ, without the GSS-API framing.
         /// Returns the result and the output token.
         fn accept_token_with_output(
             kerberos: &mut Kerberos,
             token: &[u8],
+        ) -> Result<(AcceptSecurityContextResult, Vec<u8>)> {
+            accept_token_with_requirements(kerberos, token, ServerRequestFlags::USE_DCE_STYLE)
+        }
+
+        /// Feeds the token to the acceptor as the first token of a new context with the given requirements.
+        ///
+        /// Returns the result and the output token.
+        fn accept_token_with_requirements(
+            kerberos: &mut Kerberos,
+            token: &[u8],
+            context_requirements: ServerRequestFlags,
         ) -> Result<(AcceptSecurityContextResult, Vec<u8>)> {
             kerberos.state = KerberosState::Server(KerberosServerState::Preauthentication);
 
@@ -1183,7 +1202,7 @@ mod tests {
             let builder = kerberos
                 .accept_security_context()
                 .with_credentials_handle(&mut credentials_handle)
-                .with_context_requirements(ServerRequestFlags::USE_DCE_STYLE)
+                .with_context_requirements(context_requirements)
                 .with_target_data_representation(DataRepresentation::Native)
                 .with_input(&mut input)
                 .with_output(&mut output);
@@ -1266,9 +1285,10 @@ mod tests {
 
             use crate::{SecurityBufferRef, Sspi};
 
+            // Not DCE style, which always answers with an AP-REP.
             let mut kerberos = acceptor_for(&spec.cipher_suite);
-            let token = picky_asn1_der::to_vec(&ap_req(spec)).unwrap();
-            accept_token(&mut kerberos, &token).unwrap();
+            let token = generate_krb_message(oids::krb5(), AP_REQ_TOKEN_ID, ap_req(spec)).unwrap();
+            accept_token_with_requirements(&mut kerberos, &token, ServerRequestFlags::empty()).unwrap();
 
             // Sent by the initiator, not sealed.
             // The checksum covers `plaintext | header`, with EC and RRC zero.
