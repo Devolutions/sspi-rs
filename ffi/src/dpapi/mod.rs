@@ -581,6 +581,7 @@ mod tests {
         resolve_fn: ResolveDpapiConnectionUrlFn,
         user_data: LpVoid,
         kdc_proxy_url: *const u8,
+        authentication: Dword,
     ) {
         let secret = b"secret-to-encrypt";
         let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
@@ -604,7 +605,7 @@ mod tests {
                 Some(resolve_fn),
                 user_data,
                 kdc_proxy_url,
-                0,
+                authentication,
                 &mut blob,
                 &mut blob_len,
             )
@@ -628,7 +629,7 @@ mod tests {
                 Some(resolve_fn),
                 user_data,
                 kdc_proxy_url,
-                0,
+                authentication,
                 &mut decrypted_secret,
                 &mut secret_len,
             )
@@ -774,9 +775,33 @@ mod tests {
         assert_eq!(secret_len, 0);
     }
 
-    // oracle: mutant either export accepts a null resolver, returns the wrong status or leaves stale outputs.
+    // oracle: mutant either export ignores the selected mechanism or swaps the two restricted modes.
     #[test]
-    fn null_resolver_callback_returns_invalid_parameter() {
+    fn both_exports_forward_the_selected_authentication() {
+        let _ = api::take_authentications();
+        for (mode, expected) in [
+            (0, Authentication::Negotiate),
+            (1, Authentication::Kerberos),
+            (2, Authentication::Ntlm),
+        ] {
+            protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), null(), mode);
+            assert_eq!(api::take_authentications(), [expected, expected]);
+        }
+    }
+
+    // oracle: mutant either export accepts invalid options, returns the wrong status or leaves stale outputs.
+    #[test]
+    fn invalid_options_clear_both_exports_outputs() {
+        assert_invalid_options(None, 0, null());
+        assert_invalid_options(Some(api::resolve_direct_tcp), 3, null());
+        assert_invalid_options(
+            Some(api::resolve_direct_tcp),
+            2,
+            c"https://gateway.example.test/kdc".as_ptr().cast(),
+        );
+    }
+
+    fn assert_invalid_options(resolver: Option<ResolveDpapiConnectionUrlFn>, mode: Dword, kdc: LpCStr) {
         let secret = b"secret-to-encrypt";
         let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
         let mut blob: LpByte = NonNull::dangling().as_ptr();
@@ -792,10 +817,10 @@ mod tests {
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                None,
+                resolver,
                 null_mut(),
-                null(),
-                0,
+                kdc,
+                mode,
                 &mut blob,
                 &mut blob_len,
             )
@@ -814,10 +839,10 @@ mod tests {
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                None,
+                resolver,
                 null_mut(),
-                null(),
-                0,
+                kdc,
+                mode,
                 &mut decrypted,
                 &mut decrypted_len,
             )
@@ -879,7 +904,7 @@ mod tests {
     fn test_dpapi_protect_secret_direct_tcp() {
         let _ = api::take_kdc_urls();
         let _ = api::take_resolved_endpoints();
-        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), null());
+        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), null(), 0);
         assert_eq!(api::take_kdc_urls(), vec![None, None]);
         assert_eq!(
             api::take_resolved_endpoints(),
@@ -912,6 +937,7 @@ mod tests {
             api::resolve_ws_tunnel,
             std::ptr::from_mut(&mut call_count).cast(),
             null(),
+            0,
         );
         assert_eq!(call_count, 4);
         let endpoints = api::take_resolved_endpoints();
@@ -940,7 +966,7 @@ mod tests {
         assert!(parse_kerberos_config("", None).unwrap().is_none());
         let _ = api::take_kdc_urls();
         let kdc_url = c"https://gw.example.com:7171/jet/KdcProxy/test-token";
-        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), kdc_url.as_ptr().cast());
+        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), kdc_url.as_ptr().cast(), 0);
         assert_eq!(
             api::take_kdc_urls(),
             vec![

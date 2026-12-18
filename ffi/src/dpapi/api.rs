@@ -19,7 +19,7 @@ mod inner {
     use std::slice::from_raw_parts_mut;
 
     use dpapi::gkdi::GkdiError;
-    use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
+    use dpapi::{Authentication, CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
     use dpapi_transport::Transport;
     use ffi_types::{Dword, LpByte, LpCStr, LpDword, LpVoid};
     use secrecy::{ExposeSecret, SecretSlice};
@@ -28,6 +28,7 @@ mod inner {
 
     thread_local! {
         static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
+        static AUTHENTICATIONS: RefCell<Vec<Authentication>> = const { RefCell::new(Vec::new()) };
         static KDC_URLS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
         static RESOLVED_ENDPOINTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     }
@@ -35,6 +36,10 @@ mod inner {
     /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
     pub(crate) fn fail_next_call_with_hresult(hresult: u32) {
         NEXT_HRESULT_ERROR.set(Some(hresult));
+    }
+
+    pub(crate) fn take_authentications() -> Vec<Authentication> {
+        AUTHENTICATIONS.with_borrow_mut(std::mem::take)
     }
 
     /// Returns and clears the KDC URLs passed to mocked DPAPI calls on this thread.
@@ -66,6 +71,7 @@ mod inner {
     pub(crate) async fn n_crypt_unprotect_secret<T: Transport>(
         args: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
     ) -> Result<SecretSlice<u8>> {
+        AUTHENTICATIONS.with_borrow_mut(|modes| modes.push(args.authentication));
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 
@@ -87,6 +93,7 @@ mod inner {
     pub(crate) async fn n_crypt_protect_secret<T: Transport>(
         args: CryptProtectSecretArgs<'_, '_, '_>,
     ) -> Result<Vec<u8>> {
+        AUTHENTICATIONS.with_borrow_mut(|modes| modes.push(args.authentication));
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 

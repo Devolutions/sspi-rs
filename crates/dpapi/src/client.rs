@@ -26,6 +26,9 @@ use crate::{Error, Result};
 
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error("NTLM-only authentication cannot use a Kerberos configuration")]
+    ConflictingAuthentication,
+
     #[error("BindAcknowledge doesn't contain desired context element")]
     MissingDesiredContext,
 
@@ -310,6 +313,10 @@ fn try_get_negotiate_config(
     kerberos_config: Option<KerberosConfig>,
     authentication: Authentication,
 ) -> Result<NegotiateConfig> {
+    if authentication == Authentication::Ntlm && kerberos_config.is_some() {
+        return Err(ClientError::ConflictingAuthentication.into());
+    }
+
     let client_computer_name = if let Some(kerberos_config) = kerberos_config.as_ref() {
         kerberos_config.client_computer_name.clone()
     } else if let Some(name) = client_computer_name {
@@ -484,7 +491,17 @@ pub async fn n_crypt_protect_secret<T: Transport>(
 mod tests {
     use sspi::{KerberosConfig, Negotiate, NegotiatedProtocol};
 
-    use super::{Authentication, try_get_negotiate_config};
+    use super::{Authentication, ClientError, Error, try_get_negotiate_config};
+
+    // oracle: mutant Rust callers can silently discard a configured KDC by selecting NTLM only.
+    #[test]
+    fn ntlm_rejects_a_kerberos_configuration() {
+        let config = KerberosConfig::new_with_kdc_url("https://gateway.example.test/kdc", "workstation".into());
+        assert!(matches!(
+            try_get_negotiate_config(None, Some(config), Authentication::Ntlm),
+            Err(Error::Client(ClientError::ConflictingAuthentication))
+        ));
+    }
 
     #[test]
     fn explicit_mechanisms_restrict_negotiate_even_without_a_kdc_override() {
