@@ -135,13 +135,13 @@ fn extract_etype_info_from_krb_error(error: &KrbError) -> Result<Option<(Salt, O
 ///
 /// [kdc-rep]: https://www.rfc-editor.org/rfc/rfc4120#section-5.4.2
 pub(crate) fn decrypt_as_rep(as_rep: &AsRep, key: &[u8], enc_params: &EncryptionParams) -> Result<EncKdcRepPart> {
-    let cipher = enc_params
-        .encryption_type
-        .as_ref()
-        .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-        .cipher();
+    let cipher_suite = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
 
-    let enc_data = Zeroizing::new(cipher.decrypt(key, AS_REP_ENC, &as_rep.0.enc_part.0.cipher.0.0)?);
+    let enc_data = Zeroizing::new(
+        cipher_suite
+            .decryptor(key, AS_REP_ENC)?
+            .decrypt(&as_rep.0.enc_part.0.cipher.0.0)?,
+    );
 
     // MIT Kerberos tags the enc-part EncTGSRepPart (APPLICATION 26) instead of EncASRepPart (APPLICATION 25).
     // [5.4.2.  KRB_KDC_REP Definition](https://www.rfc-editor.org/rfc/rfc4120#section-5.4.2)
@@ -167,7 +167,7 @@ pub fn extract_session_key_from_as_rep(
     password: &str,
     enc_params: &EncryptionParams,
 ) -> Result<SecretSlice<u8>> {
-    let key = password_key(password, salt, enc_params)?;
+    let key = password_key(password, salt, enc_params);
 
     extract_session_key_from_as_rep_with_key(as_rep, &key, enc_params)
 }
@@ -185,13 +185,15 @@ pub(crate) fn default_salt(realm: &str, name: &PrincipalName) -> String {
 }
 
 /// Derives the long-term key from the password with the negotiated encryption type.
-pub(crate) fn password_key(password: &str, salt: &str, enc_params: &EncryptionParams) -> Result<Vec<u8>> {
-    Ok(enc_params
-        .encryption_type
-        .as_ref()
-        .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-        .cipher()
-        .generate_key_from_password(password.as_bytes(), salt.as_bytes())?)
+pub(crate) fn password_key(password: &str, salt: &str, enc_params: &EncryptionParams) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        enc_params
+            .encryption_type
+            .as_ref()
+            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
+            .key_generator()
+            .generate_key_from_password(password.as_bytes(), salt.as_bytes()),
+    )
 }
 
 /// Extracts a session key from the [AsRep] using a pre-derived long-term key
@@ -298,17 +300,14 @@ pub fn extract_session_key_from_tgs_rep(
 ///
 /// The cipher is the one that the KDC states for the encrypted part, which is the type of that key.
 fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>) -> Result<EncKdcRepPart> {
-    let cipher = CipherSuite::try_from(tgs_rep.0.enc_part.0.etype.0.0.as_slice())?.cipher();
+    let cipher_suite = CipherSuite::try_from(tgs_rep.0.enc_part.0.etype.0.0.as_slice())?;
 
-    let enc_data = cipher
-        .decrypt(
-            session_key.expose_secret(),
-            TGS_REP_ENC_SESSION_KEY,
-            &tgs_rep.0.enc_part.0.cipher.0.0,
-        )
-        .map_err(|e| Error::new(ErrorKind::DecryptFailure, format!("{e:?}")))?;
-
-    trace!(?enc_data, "Plain TgsRep::EncData");
+    let enc_data = Zeroizing::new(
+        cipher_suite
+            .decryptor(session_key.expose_secret(), TGS_REP_ENC_SESSION_KEY)
+            .and_then(|decryptor| decryptor.decrypt(&tgs_rep.0.enc_part.0.cipher.0.0))
+            .map_err(|e| Error::new(ErrorKind::DecryptFailure, format!("{e:?}")))?,
+    );
 
     let enc_tgs_rep_part: EncTgsRepPart = picky_asn1_der::from_bytes(&enc_data)?;
 
@@ -409,10 +408,11 @@ pub fn extract_status_code_from_krb_priv_response(
                 .unwrap_or(&((&DEFAULT_ENCRYPTION_TYPE).into())),
         ))?);
 
-    let cipher = encryption_type.cipher();
-
-    let enc_part: EncKrbPrivPart =
-        picky_asn1_der::from_bytes(&cipher.decrypt(auth_key, KRB_PRIV_ENC_PART, &krb_priv.0.enc_part.0.cipher.0.0)?)?;
+    let enc_part: EncKrbPrivPart = picky_asn1_der::from_bytes(
+        &encryption_type
+            .decryptor(auth_key, KRB_PRIV_ENC_PART)?
+            .decrypt(&krb_priv.0.enc_part.0.cipher.0.0)?,
+    )?;
     let user_data = enc_part.0.user_data.0.0;
 
     let Some((status_code, _)) = user_data.split_first_chunk::<2>() else {
@@ -432,20 +432,19 @@ pub fn decrypt_ap_rep(
     session_key: &SecretSlice<u8>,
     enc_params: &EncryptionParams,
 ) -> Result<EncApRepPart> {
-    let cipher = enc_params
-        .encryption_type
-        .as_ref()
-        .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-        .cipher();
+    let cipher_suite = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
 
-    let res = cipher
-        .decrypt(session_key.expose_secret(), AP_REP_ENC, &ap_rep.0.enc_part.cipher.0.0)
-        .map_err(|err| {
-            Error::new(
-                ErrorKind::DecryptFailure,
-                format!("cannot decrypt ap_rep.enc_part: {err:?}"),
-            )
-        })?;
+    let res = Zeroizing::new(
+        cipher_suite
+            .decryptor(session_key.expose_secret(), AP_REP_ENC)
+            .and_then(|decryptor| decryptor.decrypt(&ap_rep.0.enc_part.cipher.0.0))
+            .map_err(|err| {
+                Error::new(
+                    ErrorKind::DecryptFailure,
+                    format!("cannot decrypt ap_rep.enc_part: {err:?}"),
+                )
+            })?,
+    );
 
     Ok(picky_asn1_der::from_bytes(&res)?)
 }
@@ -617,6 +616,7 @@ pub(crate) mod as_rep_regressions {
     use time::OffsetDateTime;
 
     use super::*;
+    use crate::log_capture::LogCapture;
 
     const SESSION_KEY: [u8; 32] = [0x3d; 32];
     const PASSWORD: &str = "Correct horse battery staple!";
@@ -666,15 +666,15 @@ pub(crate) mod as_rep_regressions {
 
     /// An AS-REP encrypted with the AES256 long-term key, whose session key has the given encryption type.
     fn encrypted_as_rep_with_session_key(tag: u8, salt: &str, session_key_suite: &CipherSuite) -> (AsRep, Vec<u8>) {
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
-        let key = cipher
-            .generate_key_from_password(PASSWORD.as_bytes(), salt.as_bytes())
-            .unwrap();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
+        let key = cipher_suite
+            .key_generator()
+            .generate_key_from_password(PASSWORD.as_bytes(), salt.as_bytes());
         let part = EncKdcRepPart {
             key: ExplicitContextTag0::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![session_key_suite.into()])),
                 key_value: ExplicitContextTag1::from(OctetStringAsn1::from(
-                    SESSION_KEY[..session_key_suite.cipher().key_size()].to_vec(),
+                    SESSION_KEY[..session_key_suite.key_generator().key_size()].to_vec(),
                 )),
             }),
             last_req: ExplicitContextTag1::from(LastReq::from(Vec::new())),
@@ -716,7 +716,13 @@ pub(crate) mod as_rep_regressions {
                 sname: ExplicitContextTag2::from(principal(&["krbtgt", "RePlY.EXAMPLE"])),
                 enc_part: ExplicitContextTag3::from(encrypted(vec![0x55; 32])),
             })),
-            enc_part: ExplicitContextTag6::from(encrypted(cipher.encrypt(&key, AS_REP_ENC, &plaintext).unwrap())),
+            enc_part: ExplicitContextTag6::from(encrypted(
+                cipher_suite
+                    .encryptor(&key, AS_REP_ENC)
+                    .unwrap()
+                    .encrypt(&plaintext)
+                    .unwrap(),
+            )),
         });
         (reply, key)
     }
@@ -1129,7 +1135,7 @@ pub(crate) mod as_rep_regressions {
             key: ExplicitContextTag0::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![session_key_suite.into()])),
                 key_value: ExplicitContextTag1::from(OctetStringAsn1::from(
-                    SESSION_KEY[..session_key_suite.cipher().key_size()].to_vec(),
+                    SESSION_KEY[..session_key_suite.key_generator().key_size()].to_vec(),
                 )),
             }),
             last_req: ExplicitContextTag1::from(LastReq::from(Vec::new())),
@@ -1151,7 +1157,7 @@ pub(crate) mod as_rep_regressions {
             cipher: ExplicitContextTag2::from(OctetStringAsn1::from(data)),
         };
         let plaintext = picky_asn1_der::to_vec(&EncTgsRepPart::from(part)).unwrap();
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
 
         let reply = TgsRep::from(KdcRep {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
@@ -1166,8 +1172,10 @@ pub(crate) mod as_rep_regressions {
                 enc_part: ExplicitContextTag3::from(encrypted(vec![0x55; 32])),
             })),
             enc_part: ExplicitContextTag6::from(encrypted(
-                cipher
-                    .encrypt(tgt_session_key.expose_secret(), TGS_REP_ENC_SESSION_KEY, &plaintext)
+                cipher_suite
+                    .encryptor(tgt_session_key.expose_secret(), TGS_REP_ENC_SESSION_KEY)
+                    .unwrap()
+                    .encrypt(&plaintext)
                     .unwrap(),
             )),
         });
@@ -1187,6 +1195,19 @@ pub(crate) mod as_rep_regressions {
         let key = extract_checked_tgs_session_key(&reply, &tgt_session_key, &nonce(0x0102_0304)).unwrap();
 
         assert_eq!(key.key.expose_secret(), &SESSION_KEY);
+    }
+
+    // oracle: mutant the decrypted TGS-REP, which contains the session key, is logged
+    #[test]
+    fn tgs_rep_session_key_is_not_logged() {
+        let (reply, tgt_session_key) = encrypted_tgs_rep(vec![1, 2, 3, 4], &["krbtgt", "NEXT.EXAMPLE"], "NEXT.EXAMPLE");
+
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("TGS-REP session key", &SESSION_KEY);
+
+        extract_session_key_from_tgs_rep(&reply, &tgt_session_key, &EncryptionParams::default_for_client()).unwrap();
+
+        capture.assert_no_secrets();
     }
 
     #[test]

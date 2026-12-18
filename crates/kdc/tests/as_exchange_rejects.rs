@@ -73,10 +73,9 @@ fn valid_request() -> AsReq {
     )]),
     KDC_ERR_ETYPE_NOSUPP
 )]
-// The cipher of this etype is not used by the KDC, and it must not be asked to decrypt untrusted data:
-// the DES3 decryption of picky-krb panics on a short ciphertext.
-// oracle: spec RFC 4120 §5.9.1 - KDC_ERR_ETYPE_NOSUPP, "KDC has no support for encryption type".
-#[case::timestamp_with_unsupported_etype_and_short_cipher(
+// oracle: spec RFC 4120 §5.9.1 - KDC_ERR_ETYPE_NOSUPP, "KDC has no support for encryption type";
+// RFC 8429 deprecates DES3.
+#[case::timestamp_with_deprecated_etype(
     |r: &mut AsReq| r.0.padata = padata_field(vec![raw_pa_data(
         &PA_ENC_TIMESTAMP,
         picky_asn1_der::to_vec(&encrypted_data(etype_byte(DES3_CBC_SHA1_KD), vec![0])).unwrap(),
@@ -120,6 +119,27 @@ fn error_code(#[case] mutate: fn(&mut AsReq), #[case] expected: u32) {
     mutate(&mut req);
 
     assert_eq!(send_as(&req, &kdc_config()).unwrap_err_code(), expected);
+}
+
+// An AES ciphertext holds at least a 16-octet confounder and a 12-octet checksum (RFC 3962 §6).
+// The client is not authenticated yet, so a shorter one must be answered with an error, not a panic.
+// oracle: spec RFC 4120 §5.9.1 - KDC_ERR_PREAUTH_FAILED, "Pre-authentication information was invalid".
+#[rstest]
+#[case::empty(0)]
+#[case::one_octet(1)]
+#[case::one_octet_too_short(27)]
+#[case::shortest_with_a_wrong_checksum(28)]
+fn timestamp_with_a_malformed_aes_ciphertext_is_rejected(#[case] len: usize) {
+    let timestamp = encrypted_data(u8::from(CipherSuite::Aes256CtsHmacSha196), vec![0; len]);
+    let req = as_req(
+        Some(vec![raw_pa_data(
+            &PA_ENC_TIMESTAMP,
+            picky_asn1_der::to_vec(&timestamp).unwrap(),
+        )]),
+        as_req_body(),
+    );
+
+    assert_eq!(send_as(&req, &kdc_config()).unwrap_err_code(), KDC_ERR_PREAUTH_FAILED);
 }
 
 #[test]

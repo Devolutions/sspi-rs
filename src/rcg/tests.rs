@@ -4,6 +4,8 @@
 //! `context_continues_native_credssp_sequence_into_rdpear` are the sequence numbers observed in a capture of a
 //! native Windows Remote Credential Guard connection, but the token contents are not native.
 
+use std::num::NonZeroU32;
+
 use md5::{Digest as _, Md5};
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
@@ -16,7 +18,6 @@ use picky_krb::constants::error_codes::KDC_ERR_S_PRINCIPAL_UNKNOWN;
 use picky_krb::constants::key_usages::KRB_CRED_ENC_PART;
 use picky_krb::constants::types::{KRB_CRED_MSG_TYPE, NT_PRINCIPAL, NT_SRV_HST, NT_SRV_INST};
 use picky_krb::credssp::{TsCredentials, TsRemoteGuardCreds};
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::data_types::{
     Authenticator, AuthenticatorInner, AuthorizationData, AuthorizationDataInner, Checksum, EncApRepPart,
     EncApRepPartInner, EncKrbCredPart, EncryptedData, KerberosFlags, KerberosStringAsn1, KerberosTime, LastReqInner,
@@ -74,12 +75,17 @@ const COMPUTER_TICKET_MARKER: u8 = 0xB1;
 const FORWARDED_TGT_MARKER: u8 = 0xB2;
 
 /// Key usages (RFC 4120 7.5.1).
-const USAGE_TGS_REQ_CHECKSUM: i32 = 6;
-const USAGE_TGS_REQ_AUTHENTICATOR: i32 = 7;
-const USAGE_TGS_REP_SESSION_KEY: i32 = 8;
-const USAGE_TGS_REP_SUB_KEY: i32 = 9;
-const USAGE_AP_REQ_AUTHENTICATOR: i32 = 11;
-const USAGE_AP_REP: i32 = 12;
+const USAGE_TGS_REQ_CHECKSUM: NonZeroU32 = NonZeroU32::new(6).unwrap();
+const USAGE_TGS_REQ_AUTHENTICATOR: NonZeroU32 = NonZeroU32::new(7).unwrap();
+const USAGE_TGS_REP_SESSION_KEY: NonZeroU32 = NonZeroU32::new(8).unwrap();
+const USAGE_TGS_REP_SUB_KEY: NonZeroU32 = NonZeroU32::new(9).unwrap();
+const USAGE_AP_REQ_AUTHENTICATOR: NonZeroU32 = NonZeroU32::new(11).unwrap();
+const USAGE_AP_REP: NonZeroU32 = NonZeroU32::new(12).unwrap();
+
+/// Converts a key usage number of RFC 4120 section 7.5.1 into a key usage.
+fn usage(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).expect("key usage is not zero")
+}
 
 const AES256_SUITE: CipherSuite = CipherSuite::Aes256CtsHmacSha196;
 
@@ -153,17 +159,18 @@ fn encrypted_data(etype: u8, cipher: Vec<u8>) -> EncryptedData {
     }
 }
 
-fn encrypt_der(key: &[u8], usage: i32, plaintext: &[u8]) -> Vec<u8> {
-    let cipher = AES256_SUITE.cipher().encrypt(key, usage, plaintext).unwrap();
+fn encrypt_der(key: &[u8], usage: NonZeroU32, plaintext: &[u8]) -> Vec<u8> {
+    let cipher = AES256_SUITE.encryptor(key, usage).unwrap().encrypt(plaintext).unwrap();
     picky_asn1_der::to_vec(&encrypted_data(18, cipher)).unwrap()
 }
 
-fn decrypt_der(key: &[u8], usage: i32, encrypted: &[u8]) -> Vec<u8> {
+fn decrypt_der(key: &[u8], usage: NonZeroU32, encrypted: &[u8]) -> Vec<u8> {
     let encrypted: EncryptedData = picky_asn1_der::from_bytes(encrypted).unwrap();
     assert_eq!(encrypted.etype.0, IntegerAsn1::from(vec![18]));
     AES256_SUITE
-        .cipher()
-        .decrypt(key, usage, &encrypted.cipher.0.0)
+        .decryptor(key, usage)
+        .unwrap()
+        .decrypt(&encrypted.cipher.0.0)
         .unwrap()
 }
 
@@ -1233,15 +1240,6 @@ fn captured_tgt_requires_an_aes_key_of_the_right_length() {
         )),
         ErrorKind::AlgorithmMismatch
     );
-    assert!(
-        CapturedTgt::new(
-            REALM.to_owned(),
-            ticket(krbtgt(), HOME_TGT_MARKER),
-            CipherSuite::Des3CbcSha1Kd,
-            SecretSlice::from(vec![0x11; 24]),
-        )
-        .is_err()
-    );
 }
 
 /// Operation failures are reported to the server; they neither disable nor advance message protection.
@@ -1272,7 +1270,7 @@ fn authenticator_request<'a>(key: &'a [u8], client_name: &'a [String]) -> Create
     }
 }
 
-fn decrypt_authenticator(key: &[u8], usage: i32, authenticator: &ApReqAuthenticator) -> AuthenticatorInner {
+fn decrypt_authenticator(key: &[u8], usage: NonZeroU32, authenticator: &ApReqAuthenticator) -> AuthenticatorInner {
     let plaintext = decrypt_der(key, usage, &authenticator.authenticator);
     picky_asn1_der::from_bytes::<Authenticator>(&plaintext).unwrap().0
 }
@@ -1294,7 +1292,10 @@ fn compute_tgs_checksum_uses_the_referenced_tgt_key() {
     assert_eq!(checksum.cksumtype.0, IntegerAsn1::from(vec![16]));
     assert_eq!(
         checksum.checksum.0.0,
-        checksum_sha_aes(&FORWARDED_TGT_KEY, USAGE_TGS_REQ_CHECKSUM, &body, &AesSize::Aes256).unwrap()
+        AES256_SUITE
+            .hasher(&FORWARDED_TGT_KEY, USAGE_TGS_REQ_CHECKSUM)
+            .unwrap()
+            .checksum(&body)
     );
     assert_protection_untouched(&mut session);
 }
@@ -1729,7 +1730,7 @@ fn check_authenticator_clock(skews: &[i64], offsets: &[Duration]) {
                     "usage={usage}, skew={skew}, offset={offset}: {lower} <= {} <= {upper}",
                     output.authenticator_time
                 );
-                let inner = decrypt_authenticator(raw_key, i32::try_from(usage).unwrap(), &output);
+                let inner = decrypt_authenticator(raw_key, self::usage(usage), &output);
                 let cusec = integer_to_i32(&inner.cusec.0).unwrap();
                 assert!((0..1_000_000).contains(&cusec));
                 let seconds = OffsetDateTime::try_from(inner.ctime.0.0).unwrap().unix_timestamp();
@@ -1808,7 +1809,7 @@ fn create_ap_req_authenticator_rejects_adjacent_out_of_range_skew_and_i64_extrem
     let output = session
         .create_ap_req_authenticator(authenticator_request(&service_handle, &alice))
         .unwrap();
-    assert_eq!(decrypt_authenticator(&SERVICE_KEY, 11, &output).cname.0, user());
+    assert_eq!(decrypt_authenticator(&SERVICE_KEY, usage(11), &output).cname.0, user());
 }
 
 #[test]
@@ -1828,7 +1829,7 @@ fn build_encrypted_auth_data_uses_session_key_or_remembered_subkey() {
             plain_auth_data: &auth_data,
         })
         .unwrap();
-    assert_eq!(decrypt_der(&FORWARDED_TGT_KEY, 4, &encrypted), auth_data);
+    assert_eq!(decrypt_der(&FORWARDED_TGT_KEY, usage(4), &encrypted), auth_data);
 
     let subkey_request = BuildEncryptedAuthDataRequest {
         key_usage: 5,
@@ -1848,7 +1849,7 @@ fn build_encrypted_auth_data_uses_session_key_or_remembered_subkey() {
         .unwrap();
 
     let encrypted = session.build_encrypted_auth_data(subkey_request).unwrap();
-    assert_eq!(decrypt_der(&SERVER_SUBKEY, 5, &encrypted), auth_data);
+    assert_eq!(decrypt_der(&SERVER_SUBKEY, usage(5), &encrypted), auth_data);
 
     let cases = [
         (
@@ -1954,7 +1955,7 @@ fn server_subkeys_are_bounded() {
     assert_eq!(kind(encrypt_with(&mut session, [1; 32])), ErrorKind::NoKerbKey);
     for subkey in [[2; 32], [0xF0; 32]] {
         let encrypted = encrypt_with(&mut session, subkey).unwrap();
-        assert_eq!(decrypt_der(&subkey, 5, &encrypted), auth_data);
+        assert_eq!(decrypt_der(&subkey, usage(5), &encrypted), auth_data);
     }
 }
 
@@ -2091,7 +2092,7 @@ fn create_ap_req_authenticator_supports_tgs_without_a_subkey() {
             ..authenticator_request(&tgt_handle, &alice)
         })
         .unwrap();
-    let inner = decrypt_authenticator(&FORWARDED_TGT_KEY, 7, &output);
+    let inner = decrypt_authenticator(&FORWARDED_TGT_KEY, usage(7), &output);
     assert_eq!(inner.crealm.0, realm(REALM));
     assert_eq!(inner.cname.0, user());
     assert_eq!(
@@ -2131,7 +2132,7 @@ fn create_ap_req_authenticator_keeps_service_subkeys_usable_for_safe_followup_op
                 ..authenticator_request(&service_handle, &alice)
             })
             .unwrap();
-        let inner = decrypt_authenticator(&SERVICE_KEY, 11, &output);
+        let inner = decrypt_authenticator(&SERVICE_KEY, usage(11), &output);
         assert_eq!(
             inner.subkey.0.unwrap().0,
             encryption_key(u8::try_from(encryption_type).unwrap(), &subkey)
@@ -2145,13 +2146,18 @@ fn create_ap_req_authenticator_keeps_service_subkeys_usable_for_safe_followup_op
             .unwrap();
         let encrypted: EncryptedData = picky_asn1_der::from_bytes(&encrypted).unwrap();
         assert_eq!(
-            suite.cipher().decrypt(&subkey, 5, &encrypted.cipher.0.0).unwrap(),
+            suite
+                .decryptor(&subkey, usage(5))
+                .unwrap()
+                .decrypt(&encrypted.cipher.0.0)
+                .unwrap(),
             auth_data
         );
         let part = EncTgsRepPart::from(tgs_reply_part(encryption_key(18, &NEW_TICKET_KEY), computer()));
         let cipher = suite
-            .cipher()
-            .encrypt(&subkey, 9, &picky_asn1_der::to_vec(&part).unwrap())
+            .encryptor(&subkey, usage(9))
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&part).unwrap())
             .unwrap();
         let encrypted = picky_asn1_der::to_vec(&encrypted_data(u8::from(&suite), cipher)).unwrap();
         let unpacked = session
@@ -2176,7 +2182,7 @@ fn tgs_reply_part(key: EncryptionKey, sname: PrincipalName) -> EncKdcRepPart {
     )
 }
 
-fn encrypted_reply<T: serde::Serialize>(key: &[u8], usage: i32, part: &T) -> Vec<u8> {
+fn encrypted_reply<T: serde::Serialize>(key: &[u8], usage: NonZeroU32, part: &T) -> Vec<u8> {
     encrypt_der(key, usage, &picky_asn1_der::to_vec(part).unwrap())
 }
 
@@ -2237,7 +2243,7 @@ fn unpack_kdc_reply_body_replaces_the_ticket_key_with_a_handle() {
     let checksum: Checksum = picky_asn1_der::from_bytes(&checksum).unwrap();
     assert_eq!(
         checksum.checksum.0.0,
-        checksum_sha_aes(&NEW_TICKET_KEY, 6, &body, &AesSize::Aes256).unwrap()
+        AES256_SUITE.hasher(&NEW_TICKET_KEY, usage(6)).unwrap().checksum(&body)
     );
     assert_eq!(
         kind(session.create_ap_req_authenticator(authenticator_request(&handle, &alice))),
@@ -2274,7 +2280,10 @@ fn unpack_kdc_reply_body_keeps_the_tgt_role_and_the_as_rep_tag() {
     let checksum: Checksum = picky_asn1_der::from_bytes(&checksum).unwrap();
     assert_eq!(
         checksum.checksum.0.0,
-        checksum_sha_aes(&NEW_TICKET_KEY, USAGE_TGS_REQ_CHECKSUM, &body, &AesSize::Aes256).unwrap()
+        AES256_SUITE
+            .hasher(&NEW_TICKET_KEY, USAGE_TGS_REQ_CHECKSUM)
+            .unwrap()
+            .checksum(&body)
     );
     assert_eq!(
         kind(session.create_ap_req_authenticator(authenticator_request(&handle, &alice))),
@@ -2329,8 +2338,9 @@ fn unpack_kdc_reply_body_with_a_remembered_subkey() {
     let encrypted: EncryptedData = picky_asn1_der::from_bytes(&authenticator.authenticator).unwrap();
     assert_eq!(encrypted.etype.0, IntegerAsn1::from(vec![17]));
     CipherSuite::Aes128CtsHmacSha196
-        .cipher()
-        .decrypt(&aes128_ticket_key, USAGE_AP_REQ_AUTHENTICATOR, &encrypted.cipher.0.0)
+        .decryptor(&aes128_ticket_key, USAGE_AP_REQ_AUTHENTICATOR)
+        .unwrap()
+        .decrypt(&encrypted.cipher.0.0)
         .unwrap();
 }
 
@@ -2361,8 +2371,9 @@ fn unpack_kdc_reply_body_rejects_invalid_requests() {
     let not_a_reply = encrypt_der(&FORWARDED_TGT_KEY, USAGE_TGS_REP_SESSION_KEY, &enc_ap_rep_part());
     let aes128_etype = {
         let cipher = AES256_SUITE
-            .cipher()
-            .encrypt(&FORWARDED_TGT_KEY, USAGE_TGS_REP_SESSION_KEY, b"reply")
+            .encryptor(&FORWARDED_TGT_KEY, USAGE_TGS_REP_SESSION_KEY)
+            .unwrap()
+            .encrypt(b"reply")
             .unwrap();
         picky_asn1_der::to_vec(&encrypted_data(17, cipher)).unwrap()
     };
@@ -2486,14 +2497,14 @@ fn check_service_key_preservation(suite: CipherSuite, as_rep: bool) {
         tgt_handle,
         ..
     } = session_with_keys();
-    let raw_key = vec![0x98; suite.cipher().key_size()];
+    let raw_key = vec![0x98; suite.key_generator().key_size()];
     let part = tgs_reply_part(encryption_key(u8::from(&suite), &raw_key), computer());
     let expected = if as_rep {
         picky_asn1_der::to_vec(&EncAsRepPart::from(part.clone())).unwrap()
     } else {
         picky_asn1_der::to_vec(&EncTgsRepPart::from(part.clone())).unwrap()
     };
-    let encrypted = encrypt_der(&FORWARDED_TGT_KEY, 8, &expected);
+    let encrypted = encrypt_der(&FORWARDED_TGT_KEY, usage(8), &expected);
     let output = session
         .unpack_kdc_reply_body(unpack_request(&encrypted, &tgt_handle))
         .unwrap();
@@ -2529,7 +2540,11 @@ fn check_service_operations(
         .unwrap();
     let encrypted: EncryptedData = picky_asn1_der::from_bytes(&authenticator.authenticator).unwrap();
     assert_eq!(integer_to_i32(&encrypted.etype.0).unwrap(), reference.encryption_type);
-    let decrypted = suite.cipher().decrypt(raw_key, 11, &encrypted.cipher.0.0).unwrap();
+    let decrypted = suite
+        .decryptor(raw_key, usage(11))
+        .unwrap()
+        .decrypt(&encrypted.cipher.0.0)
+        .unwrap();
     let inner = picky_asn1_der::from_bytes::<Authenticator>(&decrypted).unwrap().0;
     assert_eq!(inner.cname.0, user());
     assert_eq!(inner.crealm.0, realm(REALM));
@@ -2555,14 +2570,15 @@ fn check_service_operations(
     );
     assert_eq!(
         suite
-            .cipher()
-            .decrypt(raw_key, 12, &packed.0.enc_part.0.cipher.0.0)
+            .decryptor(raw_key, usage(12))
+            .unwrap()
+            .decrypt(&packed.0.enc_part.0.cipher.0.0)
             .unwrap(),
         body
     );
 
     // Construct the inbound reply independently rather than round-tripping the packer.
-    let cipher = suite.cipher().encrypt(raw_key, 12, &body).unwrap();
+    let cipher = suite.encryptor(raw_key, usage(12)).unwrap().encrypt(&body).unwrap();
     let inbound = picky_asn1_der::to_vec(&encrypted_data(u8::from(suite), cipher)).unwrap();
     assert_eq!(
         session
@@ -2613,10 +2629,10 @@ fn unpack_kdc_reply_body_hides_tgt_and_referral_keys_for_both_aes_sizes_and_tags
                     service_handle,
                     ..
                 } = session_with_keys();
-                let raw_key = vec![0xA9; suite.cipher().key_size()];
+                let raw_key = vec![0xA9; suite.key_generator().key_size()];
                 let etype = i32::from(u8::from(&suite));
                 // Exercise AES128 as the input/decryption key as well as the returned key.
-                let input_key = vec![0xB9; suite.cipher().key_size()];
+                let input_key = vec![0xB9; suite.key_generator().key_size()];
                 let input_reference = if key_usage == 8 {
                     session
                         .key_store
@@ -2649,11 +2665,15 @@ fn unpack_kdc_reply_body_hides_tgt_and_referral_keys_for_both_aes_sizes_and_tags
                 } else {
                     picky_asn1_der::to_vec(&EncTgsRepPart::from(part.clone())).unwrap()
                 };
-                let cipher = suite.cipher().encrypt(&input_key, key_usage, &plaintext).unwrap();
+                let cipher = suite
+                    .encryptor(&input_key, usage(key_usage))
+                    .unwrap()
+                    .encrypt(&plaintext)
+                    .unwrap();
                 let encrypted = picky_asn1_der::to_vec(&encrypted_data(u8::from(&suite), cipher)).unwrap();
                 let output = session
                     .unpack_kdc_reply_body(UnpackKdcReplyBodyRequest {
-                        key_usage: u32::try_from(key_usage).unwrap(),
+                        key_usage,
                         key: KeyReference {
                             encryption_type: etype,
                             value: &input_reference,
@@ -2687,7 +2707,7 @@ fn unpack_kdc_reply_body_hides_tgt_and_referral_keys_for_both_aes_sizes_and_tags
                 let checksum: Checksum = picky_asn1_der::from_bytes(&checksum).unwrap();
                 assert_eq!(
                     checksum.checksum.0.0,
-                    checksum_sha_aes(&raw_key, 6, &body, &wrap::aes_size(&suite).unwrap()).unwrap()
+                    suite.hasher(&raw_key, usage(6)).unwrap().checksum(&body)
                 );
                 assert_eq!(
                     kind(session.compute_tgs_checksum(ComputeTgsChecksumRequest {
@@ -2723,7 +2743,7 @@ fn unpack_kdc_reply_body_classifies_only_exact_first_krbtgt_component_as_tgt() {
             encryption_key(18, &NEW_TICKET_KEY),
             principal(NT_SRV_INST, &names),
         ));
-        let encrypted = encrypted_reply(&FORWARDED_TGT_KEY, 8, &part);
+        let encrypted = encrypted_reply(&FORWARDED_TGT_KEY, usage(8), &part);
         let output = session
             .unpack_kdc_reply_body(unpack_request(&encrypted, &tgt_handle))
             .unwrap();
@@ -2762,7 +2782,7 @@ fn service_operations_reject_unretained_foreign_and_tgt_key_bytes() {
             kind(session.create_ap_req_authenticator(authenticator_request(raw_key, &alice))),
             ErrorKind::NoKerbKey
         );
-        let encrypted = encrypt_der(raw_key, 12, &body);
+        let encrypted = encrypt_der(raw_key, usage(12), &body);
         assert_eq!(
             kind(session.decrypt_ap_reply(DecryptApReplyRequest {
                 encrypted_reply: &encrypted,
@@ -2814,7 +2834,7 @@ fn service_key_references_preserve_enctype_and_role_authorization() {
             })),
             ErrorKind::AlgorithmMismatch
         );
-        let encrypted = encrypt_der(&SERVICE_KEY, 12, &ap_body);
+        let encrypted = encrypt_der(&SERVICE_KEY, usage(12), &ap_body);
         assert_eq!(
             kind(session.decrypt_ap_reply(DecryptApReplyRequest {
                 encrypted_reply: &encrypted,
@@ -2884,7 +2904,7 @@ fn unpack_kdc_reply_body_preserves_key_store_capacity_and_failed_insert_atomicit
         let mut raw_key = vec![0xA5; 32];
         raw_key[..8].copy_from_slice(&n.to_le_bytes());
         let reply = EncTgsRepPart::from(tgs_reply_part(encryption_key(18, &raw_key), computer()));
-        let encrypted = encrypted_reply(&FORWARDED_TGT_KEY, 8, &reply);
+        let encrypted = encrypted_reply(&FORWARDED_TGT_KEY, usage(8), &reply);
         let output = session
             .unpack_kdc_reply_body(unpack_request(&encrypted, &tgt_handle))
             .unwrap();
@@ -2987,7 +3007,7 @@ fn build_encrypted_auth_data_checks_exact_input_size_boundary() {
             plain_auth_data: &boundary,
         })
         .unwrap();
-    assert_eq!(decrypt_der(&FORWARDED_TGT_KEY, 4, &encrypted), boundary);
+    assert_eq!(decrypt_der(&FORWARDED_TGT_KEY, usage(4), &encrypted), boundary);
     for input in [&[][..], vec![0; MAX_OPERATION_INPUT_LEN + 1].as_slice()] {
         assert_eq!(
             kind(session.build_encrypted_auth_data(BuildEncryptedAuthDataRequest {
@@ -3013,7 +3033,7 @@ fn poisoned_session_rejects_retained_raw_service_keys() {
     let alice = vec![USER.to_owned()];
     let body = enc_ap_rep_part();
     let template = valid_ap_rep_template();
-    let encrypted = encrypt_der(&SERVICE_KEY, 12, &body);
+    let encrypted = encrypt_der(&SERVICE_KEY, usage(12), &body);
     assert_eq!(
         kind(session.create_ap_req_authenticator(authenticator_request(&SERVICE_KEY, &alice))),
         ErrorKind::ContextExpired
@@ -3351,7 +3371,7 @@ struct ReplySpec {
     cname: PrincipalName,
     etype: u8,
     encryption_key: [u8; 32],
-    usage: i32,
+    usage: NonZeroU32,
     plaintext: Option<Vec<u8>>,
     as_rep_tag: bool,
     nonce: IntegerAsn1,
@@ -3387,8 +3407,9 @@ impl ReplySpec {
             }
         });
         let cipher = AES256_SUITE
-            .cipher()
-            .encrypt(&self.encryption_key, self.usage, &plaintext)
+            .encryptor(&self.encryption_key, self.usage)
+            .unwrap()
+            .encrypt(&plaintext)
             .unwrap();
 
         TgsRep::from(KdcRep {
@@ -3616,12 +3637,9 @@ impl FakeKdc {
         );
 
         let authenticator = AES256_SUITE
-            .cipher()
-            .decrypt(
-                &tgt_key,
-                USAGE_TGS_REQ_AUTHENTICATOR,
-                &ap_req.0.authenticator.0.cipher.0.0,
-            )
+            .decryptor(&tgt_key, USAGE_TGS_REQ_AUTHENTICATOR)
+            .unwrap()
+            .decrypt(&ap_req.0.authenticator.0.cipher.0.0)
             .unwrap();
         let authenticator = picky_asn1_der::from_bytes::<Authenticator>(&authenticator).unwrap().0;
         assert_eq!(authenticator.crealm.0, realm(REALM));
@@ -3630,13 +3648,10 @@ impl FakeKdc {
         assert_eq!(checksum.cksumtype.0, IntegerAsn1::from(vec![16]));
         assert_eq!(
             checksum.checksum.0.0,
-            checksum_sha_aes(
-                &tgt_key,
-                USAGE_TGS_REQ_CHECKSUM,
-                &picky_asn1_der::to_vec(body).unwrap(),
-                &AesSize::Aes256
-            )
-            .unwrap()
+            AES256_SUITE
+                .hasher(&tgt_key, USAGE_TGS_REQ_CHECKSUM)
+                .unwrap()
+                .checksum(&picky_asn1_der::to_vec(body).unwrap())
         );
 
         let mut nonce = body.nonce.0.clone();
@@ -3646,12 +3661,9 @@ impl FakeKdc {
 
         let part = enc_kdc_rep_part(encryption_key(18, &reply_key), nonce, &[flags, 0, 0, 0], sname.clone());
         let cipher = AES256_SUITE
-            .cipher()
-            .encrypt(
-                &tgt_key,
-                USAGE_TGS_REP_SESSION_KEY,
-                &picky_asn1_der::to_vec(&EncTgsRepPart::from(part)).unwrap(),
-            )
+            .encryptor(&tgt_key, USAGE_TGS_REP_SESSION_KEY)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&EncTgsRepPart::from(part)).unwrap())
             .unwrap();
         let tgs_rep = TgsRep::from(KdcRep {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
@@ -3783,8 +3795,9 @@ fn remote_guard_credentials_delegate_a_forwarded_tgt_to_the_computer_account() {
     assert_eq!(krb_cred.enc_part.0.etype.0, IntegerAsn1::from(vec![18]));
 
     let enc_part = AES256_SUITE
-        .cipher()
-        .decrypt(&COMPUTER_TICKET_KEY, KRB_CRED_ENC_PART, &krb_cred.enc_part.0.cipher.0.0)
+        .decryptor(&COMPUTER_TICKET_KEY, KRB_CRED_ENC_PART)
+        .unwrap()
+        .decrypt(&krb_cred.enc_part.0.cipher.0.0)
         .unwrap();
     let enc_part: EncKrbCredPart = picky_asn1_der::from_bytes(&enc_part).unwrap();
     let info = &enc_part.0.ticket_info.0.0[0];
@@ -3812,7 +3825,10 @@ fn remote_guard_credentials_delegate_a_forwarded_tgt_to_the_computer_account() {
     let checksum: Checksum = picky_asn1_der::from_bytes(&checksum).unwrap();
     assert_eq!(
         checksum.checksum.0.0,
-        checksum_sha_aes(&FORWARDED_TGT_KEY, USAGE_TGS_REQ_CHECKSUM, &body, &AesSize::Aes256).unwrap()
+        AES256_SUITE
+            .hasher(&FORWARDED_TGT_KEY, USAGE_TGS_REQ_CHECKSUM)
+            .unwrap()
+            .checksum(&body)
     );
 }
 
@@ -4266,7 +4282,10 @@ fn ntlm_response_preserves_kdc_clock_offset_without_server_timestamp() {
             independent_filetime(before_authenticator + skew) <= authenticator.authenticator_time
                 && authenticator.authenticator_time <= independent_filetime(after_authenticator + skew)
         );
-        assert_eq!(decrypt_authenticator(&SERVICE_KEY, 11, &authenticator).cname.0, user());
+        assert_eq!(
+            decrypt_authenticator(&SERVICE_KEY, usage(11), &authenticator).cname.0,
+            user()
+        );
         assert_eq!(session.clock_offset, offset);
         let buffers = NtlmRequestBuffers::new(ms_nlmp_server_name());
         let before = OffsetDateTime::now_utc();

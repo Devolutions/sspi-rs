@@ -11,7 +11,6 @@ use picky_krb::constants::gss_api::AP_REP_TOKEN_ID;
 use picky_krb::constants::key_usages::{AP_REP_ENC, INITIATOR_SIGN};
 use picky_krb::constants::types::AP_REP_MSG_TYPE;
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::data_types::{
     EncApRepPart, EncApRepPartInner, EncryptedData, EncryptionKey, KerberosTime, Microseconds,
 };
@@ -50,12 +49,9 @@ fn ap_rep_with_aes128_subkey(client: &Kerberos) -> ApRep {
         seq_number: Optional::from(Some(ExplicitContextTag3::from(IntegerAsn1::from(vec![0x2a])))),
     });
     let cipher = aes256
-        .cipher()
-        .encrypt(
-            session_key.expose_secret(),
-            AP_REP_ENC,
-            &picky_asn1_der::to_vec(&enc_part).unwrap(),
-        )
+        .encryptor(session_key.expose_secret(), AP_REP_ENC)
+        .unwrap()
+        .encrypt(&picky_asn1_der::to_vec(&enc_part).unwrap())
         .unwrap();
 
     ApRep::from(ApRepInner {
@@ -115,7 +111,10 @@ fn assert_mic_follows_the_subkey_type(client: &mut Kerberos) {
 
     let mut checksum_input = data.to_vec();
     checksum_input.extend_from_slice(&mic_token.header());
-    let expected = checksum_sha_aes(&AES128_SUBKEY, INITIATOR_SIGN, &checksum_input, &AesSize::Aes128).unwrap();
+    let expected = CipherSuite::Aes128CtsHmacSha196
+        .hasher(&AES128_SUBKEY, INITIATOR_SIGN)
+        .unwrap()
+        .checksum(&checksum_input);
 
     assert_eq!(mic_token.checksum, expected);
 }

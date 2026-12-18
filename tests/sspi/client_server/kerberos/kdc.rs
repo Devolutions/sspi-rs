@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::time::Duration as StdDuration;
 
 use picky_asn1::date::GeneralizedTime;
@@ -362,17 +363,16 @@ impl KdcMock {
         )
         .map_err(|_| err_preauth!(failed))?;
 
-        let cipher = CipherSuite::try_from(enc_data.etype.0.0.as_slice())
-            .map_err(|_| err_preauth!(failed))?
-            .cipher();
+        let cipher_suite = CipherSuite::try_from(enc_data.etype.0.0.as_slice()).map_err(|_| err_preauth!(failed))?;
 
-        let key = cipher
-            .generate_key_from_password(&creds.password, creds.salt.as_bytes())
-            .unwrap();
+        let key = cipher_suite
+            .key_generator()
+            .generate_key_from_password(&creds.password, creds.salt.as_bytes());
 
         let timestamp: PaEncTsEnc = picky_asn1_der::from_bytes(
-            &cipher
-                .decrypt(&key, PA_ENC_TIMESTAMP_KEY_USAGE, &enc_data.cipher.0.0)
+            &cipher_suite
+                .decryptor(&key, PA_ENC_TIMESTAMP_KEY_USAGE)
+                .and_then(|decryptor| decryptor.decrypt(&enc_data.cipher.0.0))
                 .map_err(|_| err_preauth!(failed))?,
         )
         .map_err(|_| err_preauth!(failed))?;
@@ -423,12 +423,9 @@ impl KdcMock {
         });
 
         let ticket_enc_data = CipherSuite::Aes256CtsHmacSha196
-            .cipher()
-            .encrypt(
-                service_key,
-                TICKET_REP,
-                &picky_asn1_der::to_vec(&ticket_enc_part).unwrap(),
-            )
+            .encryptor(service_key, TICKET_REP)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&ticket_enc_part).unwrap())
             .unwrap();
 
         Ticket::from(TicketInner {
@@ -524,24 +521,22 @@ impl KdcMock {
             ));
         }
 
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
 
         let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
-        let mut session_key = vec![0; cipher.key_size()];
+        let mut session_key = vec![0; cipher_suite.key_generator().key_size()];
         rng.fill_bytes(&mut session_key);
         LogCapture::record_secret("TGT session key", &session_key);
 
-        let (user_cipher, user_etype) = if self.aes128_user_key {
-            (CipherSuite::Aes128CtsHmacSha196.cipher(), AES128_ENC_TYPE)
+        let (user_cipher_suite, user_etype) = if self.aes128_user_key {
+            (CipherSuite::Aes128CtsHmacSha196, AES128_ENC_TYPE)
         } else {
-            (CipherSuite::Aes256CtsHmacSha196.cipher(), AES256_ENC_TYPE)
+            (CipherSuite::Aes256CtsHmacSha196, AES256_ENC_TYPE)
         };
-        let initial_key = user_cipher
-            .generate_key_from_password(
-                &creds.password,
-                self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
-            )
-            .unwrap();
+        let initial_key = user_cipher_suite.key_generator().generate_key_from_password(
+            &creds.password,
+            self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
+        );
 
         let auth_time = OffsetDateTime::now_utc();
         let end_time = auth_time + Duration::days(1);
@@ -582,7 +577,11 @@ impl KdcMock {
             picky_asn1_der::to_vec(&EncAsRepPart::from(enc_kdc_rep_part))
         }
         .unwrap();
-        let as_rep_enc_data = user_cipher.encrypt(&initial_key, AS_REP_ENC, &as_rep_enc_part).unwrap();
+        let as_rep_enc_data = user_cipher_suite
+            .encryptor(&initial_key, AS_REP_ENC)
+            .unwrap()
+            .encrypt(&as_rep_enc_part)
+            .unwrap();
 
         let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
         let etype_info2 = (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
@@ -616,7 +615,7 @@ impl KdcMock {
         sname: PrincipalName,
         realm: Realm,
         pa_datas: &Asn1SequenceOf<PaData>,
-    ) -> Result<(Vec<u8>, PrincipalName, i32), KrbError> {
+    ) -> Result<(Vec<u8>, PrincipalName, NonZeroU32), KrbError> {
         macro_rules! err_preauth {
             (failed) => {
                 Self::make_err::<{ KDC_ERR_PREAUTH_FAILED }>(sname.clone(), realm.clone(), None, self.clock_offset)
@@ -651,17 +650,18 @@ impl KdcMock {
             ..
         } = ticket.0.0;
 
-        let cipher = CipherSuite::try_from(ticket_enc_data.etype.0.0.as_slice())
-            .map_err(|_| err_preauth!(failed))?
-            .cipher();
+        let cipher_suite =
+            CipherSuite::try_from(ticket_enc_data.etype.0.0.as_slice()).map_err(|_| err_preauth!(failed))?;
 
         let service_key = self
             .keys
             .get(&UserName(ticket_sname.0))
             .expect("service's key must present in KDC database");
         let ticket_enc_part: EncTicketPart = picky_asn1_der::from_bytes(
-            &cipher
-                .decrypt(service_key, TICKET_REP, &ticket_enc_data.cipher.0.0)
+            &cipher_suite
+                .decryptor(service_key, TICKET_REP)
+                .unwrap()
+                .decrypt(&ticket_enc_data.cipher.0.0)
                 .expect("TGS REQ - TGT Ticket decryption should not fail"),
         )
         .expect("TGT Ticket enc part decoding should not fail");
@@ -670,17 +670,14 @@ impl KdcMock {
         let session_key = key.0.key_value.0.0;
 
         let authenticator_enc_data = authenticator.0;
-        let cipher = CipherSuite::try_from(authenticator_enc_data.etype.0.0.as_slice())
-            .map_err(|_| err_preauth!(failed))?
-            .cipher();
+        let cipher_suite =
+            CipherSuite::try_from(authenticator_enc_data.etype.0.0.as_slice()).map_err(|_| err_preauth!(failed))?;
 
         let authenticator: Authenticator = picky_asn1_der::from_bytes(
-            &cipher
-                .decrypt(
-                    &session_key,
-                    TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
-                    &authenticator_enc_data.cipher.0.0,
-                )
+            &cipher_suite
+                .decryptor(&session_key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR)
+                .unwrap()
+                .decrypt(&authenticator_enc_data.cipher.0.0)
                 .expect("TGS REQ - Authenticator decryption should no fail"),
         )
         .expect("Authenticator decoding should not fail");
@@ -768,13 +765,16 @@ impl KdcMock {
                 kvno: _,
             } = enc_part.0;
 
-            let cipher = CipherSuite::try_from(etype.0.0.as_slice())
-                .expect("ticket etype should be valid")
-                .cipher();
+            let cipher_suite = CipherSuite::try_from(etype.0.0.as_slice()).expect("ticket etype should be valid");
 
-            let ticket_enc_part: EncTicketPart =
-                picky_asn1_der::from_bytes(&cipher.decrypt(key, TICKET_REP, &ticket_enc_data.0.0).unwrap())
-                    .expect("TGT Ticket enc part decoding should not fail");
+            let ticket_enc_part: EncTicketPart = picky_asn1_der::from_bytes(
+                &cipher_suite
+                    .decryptor(key, TICKET_REP)
+                    .unwrap()
+                    .decrypt(&ticket_enc_data.0.0)
+                    .unwrap(),
+            )
+            .expect("TGT Ticket enc part decoding should not fail");
             ticket_enc_part.0.key.0.key_value.0.0
         } else {
             self.keys
@@ -784,7 +784,7 @@ impl KdcMock {
         };
 
         // The reply is encrypted with the key of the TGT, the service ticket session key has its own type.
-        let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+        let cipher_suite = CipherSuite::Aes256CtsHmacSha196;
         let session_key_suite = self
             .service_session_key_type
             .clone()
@@ -792,7 +792,7 @@ impl KdcMock {
         let session_key_type = u8::from(&session_key_suite);
 
         let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
-        let mut session_key = vec![0; session_key_suite.cipher().key_size()];
+        let mut session_key = vec![0; session_key_suite.key_generator().key_size()];
         rng.fill_bytes(&mut session_key);
         LogCapture::record_secret("service ticket session key", &session_key);
 
@@ -823,12 +823,10 @@ impl KdcMock {
             caddr: Optional::from(None),
             encrypted_pa_data: Optional::from(None),
         });
-        let tgs_rep_enc_data = cipher
-            .encrypt(
-                &initial_key,
-                tgs_rep_key_usage,
-                &picky_asn1_der::to_vec(&tgs_rep_enc_part).unwrap(),
-            )
+        let tgs_rep_enc_data = cipher_suite
+            .encryptor(&initial_key, tgs_rep_key_usage)
+            .unwrap()
+            .encrypt(&picky_asn1_der::to_vec(&tgs_rep_enc_part).unwrap())
             .unwrap();
 
         Ok(TgsRep::from(KdcRep {

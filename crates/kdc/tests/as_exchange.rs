@@ -102,9 +102,8 @@ fn timestamp_encrypted_with_a_wrong_password_is_rejected() {
     // which clients use to tell a wrong password from a damaged message.
     let etype = CipherSuite::Aes256CtsHmacSha196;
     let wrong_key = etype
-        .cipher()
-        .generate_key_from_password(b"wrong", SALT.as_bytes())
-        .unwrap();
+        .key_generator()
+        .generate_key_from_password(b"wrong", SALT.as_bytes());
     let req = as_req(
         Some(vec![enc_timestamp(&etype, &wrong_key, OffsetDateTime::now_utc())]),
         as_req_body(),

@@ -13,12 +13,12 @@ pub(crate) mod utils;
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
 use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, OctetStringAsn1, Optional};
-use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
-use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
+use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum};
 use picky_krb::data_types::KerberosStringAsn1;
 use picky_krb::gss_api::WrapToken;
 use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
@@ -47,7 +47,7 @@ use crate::pk_init::KeyAgreement;
 #[doc(no_inline)]
 pub use crate::rcg as remote_guard;
 use crate::security_buffer::BufferSummaryExt as _;
-use crate::utils::{extract_encrypted_data, get_encryption_key, save_decrypted_data};
+use crate::utils::{constant_time_eq, extract_encrypted_data, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, BufferType, ContextNames, ContextSizes,
     CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind, PACKAGE_ID_NONE,
@@ -481,16 +481,12 @@ impl Sspi for Kerberos {
 
         // checks if the Token buffer present
         let _ = SecurityBufferRef::find_buffer(message, BufferType::Token)?;
-        // Find `Data` buffers but skip `Data` buffers with the `READONLY_WITH_CHECKSUM`/`READONLY` flag.
-        let data_to_encrypt =
-            SecurityBufferRef::buffers_of_type_and_flags(message, BufferType::Data, SecurityBufferFlags::NONE);
 
-        let cipher = self
+        let cipher_suite = self
             .encryption_params
             .encryption_type
-            .as_ref()
-            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-            .cipher();
+            .clone()
+            .unwrap_or(DEFAULT_ENCRYPTION_TYPE);
 
         let seq_number = self.next_seq_number();
 
@@ -514,43 +510,25 @@ impl Sspi for Kerberos {
         }
         wrap_token.ec = self.encryption_params.ec;
 
-        let mut payload = data_to_encrypt.fold(Vec::new(), |mut acc, buffer| {
-            acc.extend_from_slice(buffer.data());
-            acc
-        });
-        // Add filler bytes to payload vector.
-        // More info:
-        // * [4.2.3.  EC Field](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.3):
-        //   In Wrap tokens with confidentiality, the EC field SHALL be used to encode the number of octets in the filler.
-        // * [4.2.4.  Encryption and Checksum Operations](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.4):
-        //   payload = plaintext-data | filler | "header"
-        payload.extend_from_slice(&vec![0; usize::from(self.encryption_params.ec)]);
-        payload.extend_from_slice(&wrap_token.header());
+        let mut encryptor = cipher_suite.encryptor(key.expose_secret(), key_usage)?;
 
-        let EncryptWithoutChecksum {
-            mut encrypted,
-            confounder,
-            ki: _,
-        } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
+        // The checksum covers every `Data` buffer in message order.
+        // Only `Data` buffers without flags are encrypted; flagged ones, such as `READONLY_WITH_CHECKSUM` ones, are only signed.
+        for buffer in SecurityBufferRef::buffers_of_type(message, BufferType::Data) {
+            if buffer.buffer_flags() == SecurityBufferFlags::NONE {
+                encryptor.encrypt_update(buffer.data());
+            } else {
+                encryptor.checksum_update(buffer.data());
+            }
+        }
 
-        // Find `Data` buffers (including `Data` buffers with the `READONLY_WITH_CHECKSUM` flag).
-        let mut data_to_sign =
-            SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut acc, buffer| {
-                acc.extend_from_slice(buffer.data());
-                acc
-            });
-        // Add filler bytes to payload vector.
-        // More info:
-        // * [4.2.3.  EC Field](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.3):
-        //   In Wrap tokens with confidentiality, the EC field SHALL be used to encode the number of octets in the filler.
-        // * [4.2.4.  Encryption and Checksum Operations](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.4):
-        //   payload = plaintext-data | filler | "header"
-        data_to_sign.extend_from_slice(&vec![0; usize::from(self.encryption_params.ec)]);
-        data_to_sign.extend_from_slice(&wrap_token.header());
-
-        let checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
-
-        encrypted.extend_from_slice(&checksum);
+        // [4.2.4. Encryption and Checksum Operations](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.4):
+        // payload = plaintext-data | filler | "header"
+        //
+        // [4.2.3. EC Field](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.3):
+        // In Wrap tokens with confidentiality, the EC field SHALL be used to encode the number of octets in the filler.
+        encryptor.encrypt_update(&vec![0; usize::from(self.encryption_params.ec)]);
+        let mut encrypted = encryptor.encrypt(&wrap_token.header())?;
 
         // [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550):
         // The trailing metadata H1 is rotated by RRC+EC bytes, which is different from RRC alone.
@@ -601,12 +579,11 @@ impl Sspi for Kerberos {
 
         let encrypted = extract_encrypted_data(message)?;
 
-        let cipher = self
+        let cipher_suite = self
             .encryption_params
             .encryption_type
             .as_ref()
-            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE)
-            .cipher();
+            .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
 
         let key = get_encryption_key(&self.encryption_params)?;
 
@@ -642,18 +619,15 @@ impl Sspi for Kerberos {
         // RFC 4752 security-layer negotiation reply, so the acceptor must
         // accept it instead of demanding confidentiality.
         if wrap_token.flags & 0b10 != 0b10 {
-            // The integrity-only checksum is the AES-SHA1 keyed HMAC
-            // (`checksum_sha_aes`), which is only defined for the AES cipher
-            // suites. Reject non-AES contexts (e.g. `Des3CbcSha1Kd`) explicitly
-            // rather than silently treating them as AES-256, which would produce
-            // incorrect checksum validation.
-            let aes_size = self.encryption_params.aes_size().ok_or_else(|| {
+            // The checksum type follows the negotiated cipher suite.
+            // Falling back to the default suite could validate the checksum with a type the peer did not use, so the token is refused instead.
+            let cipher_suite = self.encryption_params.encryption_type.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorKind::UnsupportedFunction,
-                    "integrity-only WRAP tokens are only supported for AES cipher suites",
+                    "integrity-only WRAP tokens require a negotiated cipher suite",
                 )
             })?;
-            return decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message);
+            return decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), cipher_suite, key_usage, message);
         }
 
         // The header inside the encrypted body repeats the outer header, with RRC zero (RFC 4121 §4.2.4).
@@ -665,8 +639,8 @@ impl Sspi for Kerberos {
         }
         .header();
 
-        let mut checksum = wrap_token.checksum;
-        if checksum.is_empty() {
+        let mut body = wrap_token.checksum;
+        if body.is_empty() {
             return Err(Error::new(ErrorKind::DecryptFailure, "empty sealed WRAP token"));
         }
         // [RFC 4121 §4.2.5](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.5): the receiver must honor
@@ -674,15 +648,14 @@ impl Sspi for Kerberos {
         //
         // [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550):
         // The trailing metadata H1 is rotated by RRC+EC bytes, which is different from RRC alone.
-        let rotation = (usize::from(wrap_token.rrc) + usize::from(wrap_token.ec)) % checksum.len();
-        checksum.rotate_left(rotation);
+        let rotation = (usize::from(wrap_token.rrc) + usize::from(wrap_token.ec)) % body.len();
+        body.rotate_left(rotation);
 
+        let mut decryptor = cipher_suite.decryptor(key.expose_secret(), key_usage)?;
         let DecryptWithoutChecksum {
             plaintext: decrypted,
-            confounder,
             checksum,
-            ki: _,
-        } = cipher.decrypt_no_checksum(key.expose_secret(), key_usage, &checksum)?;
+        } = decryptor.decrypt_no_checksum(&mut body)?;
 
         if decrypted.len() < usize::from(wrap_token.ec) + WrapToken::header_len() {
             return Err(Error::new(ErrorKind::DecryptFailure, "decrypted data is too short"));
@@ -703,28 +676,19 @@ impl Sspi for Kerberos {
         let plaintext = &decrypted[0..plaintext_len];
         let wrap_token_header = &decrypted[plaintext_len..];
 
-        // Find `Data` buffers (including `Data` buffers with the `READONLY_WITH_CHECKSUM` flag).
-        let mut data_to_sign =
-            SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut acc, buffer| {
-                if buffer
-                    .buffer_flags()
-                    .contains(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM)
-                {
-                    acc.extend_from_slice(buffer.data());
-                } else {
-                    // The `Data` buffer contains encrypted data, but the checksum was calculated over the decrypted data.
-                    // So, we replace encrypted data with decrypted one.
-                    // Note: our implementation expect maximum one plain `DATA` buffer but multiple `DATA` buffers
-                    // with `SECBUFFER_READONLY_WITH_CHECKSUM` flag are allowed.
-                    acc.extend_from_slice(plaintext);
-                }
-                acc
-            });
-        data_to_sign.extend_from_slice(wrap_token_header);
+        // The checksum covers every `Data` buffer in message order.
+        for buffer in SecurityBufferRef::buffers_of_type(message, BufferType::Data) {
+            if buffer.buffer_flags() == SecurityBufferFlags::NONE {
+                // The checksum covers the plaintext of the encrypted `Data` buffer.
+                // Only one such buffer is supported, while any number of read-only buffers are allowed.
+                decryptor.checksum_update(plaintext);
+            } else {
+                decryptor.checksum_update(buffer.data());
+            }
+        }
+        decryptor.checksum_update(wrap_token_header);
 
-        let calculated_checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
-
-        if calculated_checksum != checksum {
+        if !constant_time_eq(&decryptor.checksum_finalize(), &checksum) {
             return Err(picky_krb::crypto::KerberosCryptoError::IntegrityCheck.into());
         }
 
@@ -855,8 +819,8 @@ impl Sspi for Kerberos {
 fn decrypt_integrity_only_wrap(
     wrap_token: &WrapToken,
     key: &[u8],
-    aes_size: &AesSize,
-    key_usage: i32,
+    cipher_suite: &CipherSuite,
+    key_usage: NonZeroU32,
     message: &mut [SecurityBufferRef<'_>],
 ) -> Result<DecryptionFlags> {
     // `WrapToken::decode` stores everything after the 16-octet header in
@@ -889,9 +853,9 @@ fn decrypt_integrity_only_wrap(
     let mut to_sign = plaintext.to_vec();
     to_sign.extend_from_slice(&header);
 
-    let calculated = checksum_sha_aes(key, key_usage, &to_sign, aes_size)?;
+    let calculated = cipher_suite.hasher(key, key_usage)?.checksum(&to_sign);
 
-    if calculated.as_slice() != received_checksum {
+    if !constant_time_eq(&calculated, received_checksum) {
         return Err(picky_krb::crypto::KerberosCryptoError::IntegrityCheck.into());
     }
 
@@ -1036,17 +1000,17 @@ impl SspiEx for Kerberos {
             .sub_session_key
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::InternalError, "kerberos sub-session key is not set"))?;
-        let aes_size = self
+        let cipher_suite = self
             .encryption_params
-            .active_key_aes_size()
-            .or_else(|| self.encryption_params.aes_size())
-            .unwrap_or(AesSize::Aes256);
+            .active_key_cipher_suite()
+            .or_else(|| self.encryption_params.encryption_type.clone())
+            .unwrap_or(DEFAULT_ENCRYPTION_TYPE);
         utils::generate_mic_token(
             self.is_client(),
             u64::from(seq_number),
             data.to_vec(),
             session_key,
-            &aes_size,
+            &cipher_suite,
         )
     }
 }

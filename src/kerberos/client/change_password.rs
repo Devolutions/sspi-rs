@@ -83,7 +83,7 @@ pub async fn change_password<'a>(
 
     let (session_key, service_realm) = extract_checked_session_key(
         &as_rep,
-        &password_key(password.expose_secret(), &salt, &client.encryption_params)?,
+        &password_key(password.expose_secret(), &salt, &client.encryption_params),
         &client.encryption_params,
         nonce,
     )?;

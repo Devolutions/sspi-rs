@@ -153,7 +153,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 enc_params,
                 nonces,
             } => {
-                let key = password_key(password.expose_secret(), salt, enc_params)?;
+                let key = password_key(password.expose_secret(), salt, enc_params);
 
                 extract_checked_session_key(as_rep, &key, enc_params, nonces.kdc_req)
             }
@@ -202,8 +202,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 let ca_cert = ca_cert.map(picky_asn1_x509::Certificate::from);
 
                 enc_params.encryption_type = Some(CipherSuite::try_from(as_rep.0.enc_part.0.etype.0.0.as_slice())?);
-                let cipher =
-                    check_if_empty!(enc_params.encryption_type.as_ref(), "encryption type is not set").cipher();
+                let cipher_suite = check_if_empty!(enc_params.encryption_type.as_ref(), "encryption type is not set");
 
                 let key = match key_agreement {
                     KeyAgreement::Dh(dh_parameters) => {
@@ -229,7 +228,7 @@ impl AsRepSessionKeyExtractor<'_> {
                                     "dh server nonce is not set"
                                 ),
                             }),
-                            cipher.as_ref(),
+                            &cipher_suite.key_generator(),
                         )?
                     }
                     KeyAgreement::Ecdh(ecdh_parameters) => {
@@ -244,7 +243,7 @@ impl AsRepSessionKeyExtractor<'_> {
                                 client_nonce: &ecdh_parameters.client_nonce,
                                 server_nonce: &server_nonce,
                             }),
-                            cipher.as_ref(),
+                            &cipher_suite.key_generator(),
                         )?
                     }
                 };
