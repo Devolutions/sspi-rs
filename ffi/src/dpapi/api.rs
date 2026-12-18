@@ -20,9 +20,9 @@ mod inner {
 
     use dpapi::gkdi::GkdiError;
     use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Result};
-    use dpapi_transport::{ProxyOptions, Transport};
+    use dpapi_transport::Transport;
     use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
-    use secrecy::SecretSlice;
+    use secrecy::{ExposeSecret, SecretSlice};
     use sspi::KdcResolution;
     use url::Url;
     use uuid::Uuid;
@@ -30,6 +30,7 @@ mod inner {
     thread_local! {
         static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
         static KDC_URLS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+        static RESOLVED_ENDPOINTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
@@ -40,6 +41,11 @@ mod inner {
     /// Returns and clears the KDC URLs passed to mocked DPAPI calls on this thread.
     pub(crate) fn take_kdc_urls() -> Vec<Option<String>> {
         KDC_URLS.with_borrow_mut(std::mem::take)
+    }
+
+    /// Returns and clears `(destination, resolved_url)` pairs recorded on this thread.
+    pub(crate) fn take_resolved_endpoints() -> Vec<(String, String)> {
+        RESOLVED_ENDPOINTS.with_borrow_mut(std::mem::take)
     }
 
     fn record_kdc_url(kerberos_config: &Option<sspi::KerberosConfig>) {
@@ -64,18 +70,15 @@ mod inner {
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = args.proxy
-        {
-            println!("proxy: {proxy}");
-            println!(
-                "token: {:?}",
-                get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
-                    .await
-                    .unwrap()
-            );
+        for dest in [
+            "tcp://win-956cqossjtf.tbt.com:135",
+            "tcp://win-956cqossjtf.tbt.com:50123",
+        ] {
+            let resolved = (args.resolve_dpapi_connection_url)(Url::parse(dest).unwrap().try_into().unwrap())
+                .await
+                .unwrap();
+            RESOLVED_ENDPOINTS
+                .with_borrow_mut(|endpoints| endpoints.push((dest.to_owned(), resolved.expose_secret().to_owned())));
         }
 
         Ok(b"secret-to-encrypt".to_vec().into())
@@ -88,18 +91,15 @@ mod inner {
         record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 
-        if let Some(ProxyOptions {
-            proxy,
-            get_session_token,
-        }) = args.proxy
-        {
-            println!("proxy: {proxy}");
-            println!(
-                "token: {:?}",
-                get_session_token(Uuid::new_v4(), Url::parse("tcp://win-956cqossjtf.tbt.com:125").unwrap())
-                    .await
-                    .unwrap()
-            );
+        for dest in [
+            "tcp://win-956cqossjtf.tbt.com:135",
+            "tcp://win-956cqossjtf.tbt.com:50123",
+        ] {
+            let resolved = (args.resolve_dpapi_connection_url)(Url::parse(dest).unwrap().try_into().unwrap())
+                .await
+                .unwrap();
+            RESOLVED_ENDPOINTS
+                .with_borrow_mut(|endpoints| endpoints.push((dest.to_owned(), resolved.expose_secret().to_owned())));
         }
 
         Ok(b"DPAPI_blob".to_vec())

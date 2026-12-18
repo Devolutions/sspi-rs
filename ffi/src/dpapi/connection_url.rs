@@ -2,13 +2,31 @@ use std::ffi::CString;
 use std::io::{Error, ErrorKind};
 use std::str;
 
-use dpapi_transport::GetSessionTokenFn;
+use dpapi_transport::{ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl};
 use ffi_types::Uuid as CUuid;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretSlice, SecretString};
 use url::Url;
 use uuid::Uuid;
 
 use super::{GetSessionTokenFn as CGetSessionTokenFn, NTE_BUFFER_TOO_SMALL};
+
+type GetSessionTokenFn = dyn Fn(Uuid, Url) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
+
+pub(super) fn proxy_resolver(proxy: Url, get_token: Box<GetSessionTokenFn>) -> Box<ResolveDpapiConnectionUrlFn> {
+    Box::new(move |destination| {
+        let session_id = Uuid::new_v4();
+        let token = get_token(session_id, destination.as_url().clone());
+        let mut url = proxy.clone();
+        Box::pin(async move {
+            let token = token.await?;
+            url.path_segments_mut()
+                .map_err(|()| Error::other("proxy URL cannot be a base"))?
+                .push(&session_id.to_string());
+            url.query_pairs_mut().append_pair("token", token.expose_secret());
+            ResolvedConnectionUrl::websocket(url)
+        })
+    })
+}
 
 /// Size of the token buffer passed to the first callback call.
 const INITIAL_TOKEN_CAPACITY: u32 = 2048;

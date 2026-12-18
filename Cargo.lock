@@ -793,7 +793,6 @@ dependencies = [
  "tracing",
  "transport",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -820,7 +819,6 @@ dependencies = [
  "secrecy",
  "thiserror",
  "url",
- "uuid",
 ]
 
 [[package]]

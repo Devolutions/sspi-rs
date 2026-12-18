@@ -12,7 +12,7 @@ use std::io::{Error, ErrorKind, Read, Result, Write, stdin, stdout};
 
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs};
 use dpapi_native_transport::NativeTransport;
-use dpapi_transport::ProxyOptions;
+use dpapi_transport::direct_tcp_resolver;
 use url::Url;
 
 use crate::cli::{Decrypt, Dpapi, DpapiCmd, Encrypt};
@@ -32,20 +32,24 @@ async fn run(data: Dpapi) -> Result<()> {
         subcommand,
     } = data;
 
-    let proxy = proxy_address
-        .as_ref()
-        .map(|proxy| {
-            Result::Ok(ProxyOptions {
-                proxy: Url::parse(proxy).map_err(|err| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid proxy URL ({:?}): {:?}", proxy, err),
-                    )
-                })?,
-                get_session_token: Box::new(session_token::get_session_token),
-            })
-        })
-        .transpose()?;
+    let resolve_dpapi_connection_url = match proxy_address.as_ref() {
+        Some(proxy) => {
+            let proxy_url = Url::parse(proxy).map_err(|err| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid proxy URL ({:?}): {:?}", proxy, err),
+                )
+            })?;
+            if !matches!(proxy_url.scheme(), "ws" | "wss") {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unsupported proxy URL scheme: {}", proxy_url.scheme()),
+                ));
+            }
+            session_token::resolve_dpapi_connection_url_fn(proxy_url)
+        }
+        None => direct_tcp_resolver(),
+    };
     let mut network_client = network_client::SyncNetworkClient;
 
     match subcommand {
@@ -62,7 +66,7 @@ async fn run(data: Dpapi) -> Result<()> {
                     sid,
                     root_key_id: None,
                     server: &server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username: &username,
                     password: password.into(),
                     client_computer_name: computer_name,
@@ -86,7 +90,7 @@ async fn run(data: Dpapi) -> Result<()> {
                 CryptUnprotectSecretArgs {
                     blob: &blob,
                     server: &server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username: &username,
                     password: password.into(),
                     client_computer_name: computer_name,

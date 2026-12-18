@@ -1,9 +1,9 @@
 #[macro_use]
 mod macros;
 mod api;
+mod connection_url;
 mod network_client;
 mod output;
-mod session_token;
 
 use std::ffi::CStr;
 use std::ptr::null_mut;
@@ -12,7 +12,7 @@ use std::slice::from_raw_parts;
 use dpapi::rpc::auth::AuthError;
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
-use dpapi_transport::ProxyOptions;
+use dpapi_transport::direct_tcp_resolver;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use sspi::{KdcResolution, KerberosConfig};
@@ -244,7 +244,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             None
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
+        let resolve_dpapi_connection_url = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
             info!("Proxy parameters are not empty. Proceeding with tunnelled connection.");
 
             let proxy_url = try_execute!(
@@ -256,17 +256,15 @@ pub unsafe extern "system" fn DpapiProtectSecret(
                 NTE_INVALID_PARAMETER
             );
 
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
+            let proxy = try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER);
+            if !matches!(proxy.scheme(), "ws" | "wss") {
+                return NTE_INVALID_PARAMETER;
+            }
+            // SAFETY: The callback is valid for the duration of this call.
+            let token = unsafe { connection_url::session_token_fn(get_session_token_fn) };
+            connection_url::proxy_resolver(proxy, token)
         } else {
-            info!("Proxy parameters are empty. Proceeding with direct connection.");
-
-            None
+            direct_tcp_resolver()
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
         let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
@@ -285,7 +283,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
                     sid,
                     root_key_id,
                     server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username,
                     password,
                     client_computer_name,
@@ -443,7 +441,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             None
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
+        let resolve_dpapi_connection_url = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
             info!("Proxy parameters are not empty. Proceeding  with tunnelled connection.");
 
             let proxy_url = try_execute!(
@@ -455,17 +453,15 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                 NTE_INVALID_PARAMETER
             );
 
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
+            let proxy = try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER);
+            if !matches!(proxy.scheme(), "ws" | "wss") {
+                return NTE_INVALID_PARAMETER;
+            }
+            // SAFETY: The callback is valid for the duration of this call.
+            let token = unsafe { connection_url::session_token_fn(get_session_token_fn) };
+            connection_url::proxy_resolver(proxy, token)
         } else {
-            info!("Proxy parameters are empty. Proceeding  with direct connection.");
-
-            None
+            direct_tcp_resolver()
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
         let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
@@ -481,7 +477,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                 CryptUnprotectSecretArgs {
                     blob,
                     server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username,
                     password,
                     client_computer_name,
@@ -814,10 +810,32 @@ mod tests {
     }
 
     #[test]
-    fn test_dpapi_protect_secret() {
+    fn test_dpapi_protect_secret_direct_tcp() {
         let _ = api::take_kdc_urls();
+        let _ = api::take_resolved_endpoints();
         protect_unprotect_round_trip(null(), None, null());
         assert_eq!(api::take_kdc_urls(), vec![None, None]);
+        assert_eq!(
+            api::take_resolved_endpoints(),
+            vec![
+                (
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                ),
+            ]
+        );
     }
 
     #[test]
