@@ -14,7 +14,7 @@ mod inner {
     //! The FFI tests should not care about returned data correctness but rather check
     //! for memory corruptions and memory leaks.
 
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::CStr;
     use std::slice::from_raw_parts_mut;
 
@@ -23,16 +23,31 @@ mod inner {
     use dpapi_transport::{ProxyOptions, Transport};
     use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
     use secrecy::SecretSlice;
+    use sspi::KdcResolution;
     use url::Url;
     use uuid::Uuid;
 
     thread_local! {
         static NEXT_HRESULT_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
+        static KDC_URLS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Makes the next mocked DPAPI call on this thread fail with a GetKey response carrying `hresult`.
     pub(crate) fn fail_next_call_with_hresult(hresult: u32) {
         NEXT_HRESULT_ERROR.set(Some(hresult));
+    }
+
+    /// Returns and clears the KDC URLs passed to mocked DPAPI calls on this thread.
+    pub(crate) fn take_kdc_urls() -> Vec<Option<String>> {
+        KDC_URLS.with_borrow_mut(std::mem::take)
+    }
+
+    fn record_kdc_url(kerberos_config: &Option<sspi::KerberosConfig>) {
+        let url = kerberos_config.as_ref().and_then(|cfg| match &cfg.kdc_resolution {
+            KdcResolution::KdcUrl(url) => url.as_ref().map(|u| u.as_str().to_owned()),
+            KdcResolution::IAKerb => None,
+        });
+        KDC_URLS.with_borrow_mut(|urls| urls.push(url));
     }
 
     fn take_hresult_error() -> Result<()> {
@@ -46,6 +61,7 @@ mod inner {
     pub(crate) async fn n_crypt_unprotect_secret<T: Transport>(
         args: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
     ) -> Result<SecretSlice<u8>> {
+        record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 
         if let Some(ProxyOptions {
@@ -69,6 +85,7 @@ mod inner {
     pub(crate) async fn n_crypt_protect_secret<T: Transport>(
         args: CryptProtectSecretArgs<'_, '_, '_>,
     ) -> Result<Vec<u8>> {
+        record_kdc_url(&args.kerberos_config);
         take_hresult_error()?;
 
         if let Some(ProxyOptions {

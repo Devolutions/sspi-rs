@@ -31,6 +31,7 @@ public class UnitTests
                     (byte*)computerNameUnmanaged,
                     null,
                     null,
+                    null,
                     &secret,
                     &secretLen);
                 

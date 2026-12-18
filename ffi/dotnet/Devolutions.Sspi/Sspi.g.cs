@@ -556,6 +556,7 @@ namespace Devolutions.Sspi
         ///    It receives the buffer size in its `token_len` parameter and must not write past it.
         ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
         ///    It is then called once more with a buffer of that size, up to 65536 bytes.
+        ///  * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
         ///  * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `blob_len` must be a non-null, valid pointer to the length of the output `blob` buffer.
@@ -566,7 +567,7 @@ namespace Devolutions.Sspi
         ///  * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiProtectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte** blob, uint* blob_len);
+        public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte* kdc_proxy_url, byte** blob, uint* blob_len);
 
         /// <summary>
         ///  Decrypt the DPAPI blob.
@@ -593,6 +594,7 @@ namespace Devolutions.Sspi
         ///    It receives the buffer size in its `token_len` parameter and must not write past it.
         ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
         ///    It is then called once more with a buffer of that size, up to 65536 bytes.
+        ///  * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
         ///  * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
         ///  * `secret_len` must be a non-null, valid pointer to the length of the output `secret` buffer.
@@ -607,7 +609,7 @@ namespace Devolutions.Sspi
         ///  * 0x80070005: Access to the decryption key was denied
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiUnprotectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte** secret, uint* secret_len);
+        public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte* kdc_proxy_url, byte** secret, uint* secret_len);
 
         /// <summary>
         ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
