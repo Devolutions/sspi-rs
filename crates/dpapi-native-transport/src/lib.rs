@@ -155,3 +155,52 @@ impl Transport for NativeTransport {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use dpapi_transport::{MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, parse_connection_url};
+    use secrecy::{ExposeSecret, SecretString};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // oracle: reference tungstenite's IntoClientRequest checks the unmodified WebSocket URI.
+    #[test]
+    fn websocket_validation_matches_the_dialer_before_normalization() {
+        for raw in [
+            "ws:///gw.example.test/tunnel",
+            "wss:///gw.example.test/tunnel?token=secret",
+            "wss://gw.example.test/<tunnel>",
+            "wss://%67w.example.test/tunnel",
+        ] {
+            assert!(raw.into_client_request().is_err());
+            assert!(parse_connection_url(SecretString::from(raw)).is_err());
+        }
+
+        let raw = "wss://user%40example:p%40ss@gw.example.test/tunnel?token=test";
+        assert!(raw.into_client_request().is_ok());
+        let ResolvedConnectionUrl::WebSocket(endpoint) = parse_connection_url(SecretString::from(raw)).unwrap() else {
+            panic!("expected WebSocket");
+        };
+        assert_eq!(endpoint.url().expose_secret(), raw);
+        assert_eq!(endpoint.redacted(), "wss://gw.example.test/tunnel");
+    }
+
+    #[test]
+    fn max_connection_url_len_matches_tungstenite_uri_limit() {
+        let prefix = "wss://gw.example.com:7171/jet/fwd/tcp/1?token=";
+        let at_limit = SecretString::from(format!("{prefix}{}", "a".repeat(MAX_CONNECTION_URL_LEN - prefix.len())));
+        assert_eq!(at_limit.expose_secret().len(), MAX_CONNECTION_URL_LEN);
+
+        assert!(matches!(
+            parse_connection_url(at_limit.clone()).expect("max-length URL passes validation"),
+            ResolvedConnectionUrl::WebSocket(_)
+        ));
+        at_limit
+            .expose_secret()
+            .into_client_request()
+            .expect("max-length URL passes tungstenite IntoClientRequest");
+
+        let over_limit = SecretString::from(format!("{}a", at_limit.expose_secret()));
+        assert!(parse_connection_url(over_limit.clone()).is_err());
+        assert!(over_limit.expose_secret().into_client_request().is_err());
+    }
+}

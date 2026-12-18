@@ -816,6 +816,7 @@ dependencies = [
 name = "dpapi-transport"
 version = "0.1.0"
 dependencies = [
+ "http",
  "secrecy",
  "thiserror",
  "url",
