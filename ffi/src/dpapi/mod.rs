@@ -64,28 +64,30 @@ fn failure_status(status: u32) -> u32 {
 /// Any other value is a failure.
 type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
 
-/// Parses an optional KDC proxy URL into a [`KerberosConfig`].
-///
 /// # Safety
 ///
-/// `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 C string.
-unsafe fn parse_kerberos_config(
-    kdc_proxy_url: LpCStr,
+/// A non-null pointer must remain readable and unchanged through the terminating NUL during the copy.
+unsafe fn copy_kdc_proxy_url(kdc_proxy_url: LpCStr) -> Result<SecretString, u32> {
+    if kdc_proxy_url.is_null() {
+        return Ok(SecretString::default());
+    }
+
+    // SAFETY: The caller provides a readable C string and we checked for null above.
+    unsafe { CStr::from_ptr(kdc_proxy_url.cast()) }
+        .to_str()
+        .map(SecretString::from)
+        .map_err(|_| NTE_INVALID_PARAMETER)
+}
+
+fn parse_kerberos_config(
+    kdc_proxy_url: &str,
     client_computer_name: Option<&str>,
 ) -> Result<Option<KerberosConfig>, u32> {
-    if kdc_proxy_url.is_null() {
+    if kdc_proxy_url.is_empty() {
         return Ok(None);
     }
 
-    // SAFETY: Caller guarantees non-null `kdc_proxy_url` is a valid, null-terminated UTF-8 C string.
-    let raw = unsafe { CStr::from_ptr(kdc_proxy_url.cast()) }
-        .to_str()
-        .map_err(|_| NTE_INVALID_PARAMETER)?;
-    if raw.is_empty() {
-        return Ok(None);
-    }
-
-    let url = Url::parse(raw).map_err(|_| NTE_INVALID_PARAMETER)?;
+    let url = Url::parse(kdc_proxy_url).map_err(|_| NTE_INVALID_PARAMETER)?;
     if !matches!(url.scheme(), "http" | "https" | "tcp") || url.host().is_none() {
         return Err(NTE_INVALID_PARAMETER);
     }
@@ -267,7 +269,9 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             None
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
-        let kerberos_config = match unsafe { parse_kerberos_config(kdc_proxy_url, client_computer_name.as_deref()) } {
+        let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
+            .and_then(|url| parse_kerberos_config(url.expose_secret(), client_computer_name.as_deref()))
+        {
             Ok(config) => config,
             Err(status) => return status,
         };
@@ -464,7 +468,9 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             None
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
-        let kerberos_config = match unsafe { parse_kerberos_config(kdc_proxy_url, client_computer_name.as_deref()) } {
+        let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
+            .and_then(|url| parse_kerberos_config(url.expose_secret(), client_computer_name.as_deref()))
+        {
             Ok(config) => config,
             Err(status) => return status,
         };
@@ -821,8 +827,22 @@ mod tests {
         protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token), null());
     }
 
+    // oracle: mutant the parser reads the caller's buffer after the copy or accepts a lossy UTF-8 conversion.
+    #[test]
+    fn kdc_proxy_url_is_owned_before_parsing() {
+        let mut input = b"https://gw.example.test/kdc\0".to_vec();
+        let copy = unsafe { copy_kdc_proxy_url(input.as_ptr()) }.unwrap();
+        input.fill(0);
+        assert_eq!(copy.expose_secret(), "https://gw.example.test/kdc");
+        assert_eq!(
+            unsafe { copy_kdc_proxy_url(c"\xff".as_ptr().cast()) }.unwrap_err(),
+            NTE_INVALID_PARAMETER
+        );
+    }
+
     #[test]
     fn kdc_proxy_url_is_forwarded_and_validated() {
+        assert!(parse_kerberos_config("", None).unwrap().is_none());
         let _ = api::take_kdc_urls();
         let kdc_url = c"https://gw.example.com:7171/jet/KdcProxy/test-token";
         protect_unprotect_round_trip(null(), None, kdc_url.as_ptr().cast());
