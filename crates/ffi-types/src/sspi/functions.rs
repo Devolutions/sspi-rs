@@ -182,6 +182,10 @@ pub struct SecurityFunctionTableA {
 
 pub type PSecurityFunctionTableA = *mut SecurityFunctionTableA;
 
+// SAFETY: The table holds function pointers, a version number and the reserved pointers, which are always null and
+// never dereferenced. Any thread may read it, and callers never write to it, as with the Windows table.
+unsafe impl Sync for SecurityFunctionTableA {}
+
 #[repr(C)]
 pub struct SecurityFunctionTableW {
     pub dwVersion: u32,
@@ -220,3 +224,7 @@ pub struct SecurityFunctionTableW {
 }
 
 pub type PSecurityFunctionTableW = *mut SecurityFunctionTableW;
+
+// SAFETY: The table holds function pointers, a version number and the reserved pointers, which are always null and
+// never dereferenced. Any thread may read it, and callers never write to it, as with the Windows table.
+unsafe impl Sync for SecurityFunctionTableW {}
