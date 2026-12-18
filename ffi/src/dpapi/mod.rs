@@ -907,6 +907,19 @@ mod tests {
         );
     }
 
+    // oracle: mutant an HTTP proxy permits local referral discovery or a direct TCP KDC suppresses it.
+    #[test]
+    fn only_http_proxies_restrict_kdc_discovery() {
+        for (url, restricted) in [
+            ("http://gw.example.test/kdc", true),
+            ("https://gw.example.test/kdc", true),
+            ("tcp://dc.example.test:88", false),
+        ] {
+            let config = parse_kerberos_config(url, Some("client")).unwrap().unwrap();
+            assert_eq!(config.is_kdc_restricted(), restricted);
+        }
+    }
+
     #[test]
     fn kdc_proxy_url_is_forwarded_and_validated() {
         assert!(parse_kerberos_config("", None).unwrap().is_none());

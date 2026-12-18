@@ -313,7 +313,7 @@ impl Kerberos {
         data: &[u8],
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
-        if self.config.restrict_to_configured_kdc {
+        if self.config.is_kdc_restricted() {
             let KdcResolution::KdcUrl(Some(url)) = &self.config.kdc_resolution else {
                 return Err(Error::new(ErrorKind::InvalidParameter, "a fixed KDC URL is required"));
             };
