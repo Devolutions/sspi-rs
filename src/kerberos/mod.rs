@@ -1298,7 +1298,7 @@ mod kdc_failover_tests {
         Url::parse(s).unwrap()
     }
 
-    /// Fake KDC network: unreachable KDCs fail with an error naming them, the others reply with their own URL.
+    /// Reachable proxies echo the wrapped message, and direct KDCs reply with their own URL.
     #[derive(Default)]
     struct FakeNetwork {
         unreachable: Vec<Url>,
@@ -1320,6 +1320,8 @@ mod kdc_failover_tests {
                     ErrorKind::NoAuthenticatingAuthority,
                     format!("{} is unreachable", request.url),
                 ))
+            } else if request.protocol == crate::NetworkProtocol::Https {
+                Ok(request.data.clone())
             } else {
                 Ok(request.url.as_str().as_bytes().to_vec())
             }
@@ -1363,6 +1365,23 @@ mod kdc_failover_tests {
 
     fn pinned(kerberos: &Kerberos) -> Option<&str> {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    // oracle: mutant a scoped proxy rejects the home realm or discovers a KDC for a referral.
+    #[test]
+    fn restricted_proxy_accepts_only_the_home_realm() {
+        let proxy = "https://gw.example.test/kdc";
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = crate::KerberosConfig::new_with_kdc_url(proxy, "client".into()).with_restricted_kdc();
+        let mut network = FakeNetwork::default();
+        assert_eq!(
+            send_in_realm(&mut client, &mut network, "example.com", &[DC2]).unwrap(),
+            REQUEST
+        );
+        let error = send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::TargetUnknown);
+        assert_eq!(network.requests(), [proxy]);
     }
 
     #[test]
