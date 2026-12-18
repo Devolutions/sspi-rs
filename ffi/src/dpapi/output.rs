@@ -1,4 +1,4 @@
-// Output buffers that `DpapiProtectSecret` and `DpapiUnprotectSecret` hand over to the caller.
+// Output buffers that `DpapiProtectSecretV2` and `DpapiUnprotectSecretV2` hand over to the caller.
 //
 // `DpapiFree` receives only the buffer pointer, as `LocalFree` does for the Windows functions,
 // but the decrypted secret must be wiped before its memory is freed.

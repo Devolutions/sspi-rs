@@ -1,12 +1,62 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Devolutions.Sspi;
 
 namespace PackageTests;
 
 public class UnitTests
 {
+    private const uint NteInvalidParameter = 0x80090027;
+    private const uint NteInternalError = 0x8009002D;
+
+    private struct ResolverState
+    {
+        public int Calls;
+        public bool ReceivedEndpointMapper;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe uint RejectConnection(void* userData, byte* destination, byte* urlBuf, uint* urlLen)
+    {
+        if (userData != null && destination != null && urlBuf != null && urlLen != null && *urlLen > 0)
+        {
+            ResolverState* state = (ResolverState*)userData;
+            state->Calls++;
+            state->ReceivedEndpointMapper = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(destination)
+                .SequenceEqual("tcp://hostname:135"u8);
+        }
+
+        return NteInvalidParameter;
+    }
+
     [Fact]
-    public void DpapiUnprotectSecret_Calling_ReturnsResultValue()
+    public unsafe void DpapiProtectSecretV2_PassesDestinationAndUserDataToResolver()
+    {
+        ResolverState state = default;
+        byte* blob = (byte*)1;
+        uint blobLen = uint.MaxValue;
+        fixed (byte* secret = "test"u8)
+        fixed (byte* sid = "S-1-5-18\0"u8)
+        fixed (byte* server = "hostname\0"u8)
+        fixed (byte* username = "user@example.test\0"u8)
+        fixed (byte* password = "test\0"u8)
+        fixed (byte* computer = "client\0"u8)
+        fixed (byte* kdc = "https://127.0.0.1:1/kdc\0"u8)
+        {
+            uint status = Sspi.DpapiProtectSecretV2(secret, 4, sid, null, server, username, password, computer,
+                &RejectConnection, &state, kdc, &blob, &blobLen);
+
+            Assert.Equal(1, state.Calls);
+            Assert.True(state.ReceivedEndpointMapper);
+            Assert.Equal(NteInternalError, status);
+            Assert.True(blob == null);
+            Assert.Equal(0u, blobLen);
+        }
+    }
+
+    // oracle: mutant invalid options succeed, return the wrong HRESULT or leave stale outputs in the caller's slots.
+    [Fact]
+    public void DpapiUnprotectSecretV2_NullResolver_ReturnsInvalidParameter()
     {
         unsafe
         {
@@ -19,10 +69,9 @@ public class UnitTests
 
             fixed (byte* pBlob = blob)
             {
-
-                byte* secret;
-                uint secretLen;
-                uint returnCode = Sspi.DpapiUnprotectSecret(
+                byte* secret = (byte*)1;
+                uint secretLen = uint.MaxValue;
+                uint returnCode = Sspi.DpapiUnprotectSecretV2(
                     pBlob,
                     (uint)blob.Length,
                     (byte*)serverUnmanaged,
@@ -34,13 +83,15 @@ public class UnitTests
                     null,
                     &secret,
                     &secretLen);
-                
+
                 Marshal.ZeroFreeCoTaskMemUTF8(serverUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(usernameUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(passwordUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(computerNameUnmanaged);
-                
-                Assert.True(returnCode is 0 or >= 0x8000000 and < 0x90000000);
+
+                Assert.Equal(NteInvalidParameter, returnCode);
+                Assert.True(secret == null);
+                Assert.Equal(0u, secretLen);
             }
         }
     }
@@ -48,13 +99,12 @@ public class UnitTests
     [Fact]
     public void SspiInitSecurityInterface_Calling_HasPlausibleVersion()
     {
-        
         unsafe
         {
             SecurityFunctionTableW* sspiTablePtr = Sspi.InitSecurityInterfaceW();
 
             SecurityFunctionTableW sspiTable = *sspiTablePtr;
-            
+
             Assert.InRange<uint>(sspiTable.dwVersion, 0, 1000);
         }
     }

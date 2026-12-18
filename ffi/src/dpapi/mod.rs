@@ -1,9 +1,9 @@
 #[macro_use]
 mod macros;
 mod api;
+mod connection_url;
 mod network_client;
 mod output;
-mod session_token;
 
 use std::ffi::CStr;
 use std::ptr::null_mut;
@@ -12,8 +12,7 @@ use std::slice::from_raw_parts;
 use dpapi::rpc::auth::AuthError;
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
-use dpapi_transport::ProxyOptions;
-use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
+use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword, LpVoid};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use sspi::{KdcResolution, KerberosConfig};
 use tokio::runtime::Builder;
@@ -46,23 +45,25 @@ fn failure_status(status: u32) -> u32 {
     }
 }
 
-/// Type that represents a function for obtaining the session token.
+/// Callback that resolves a logical target RPC destination (for example `tcp://dc.example.com:135`)
+/// into the actual connection URL (`tcp://`, `ws://`, or `wss://`), including any auth query parameters.
 ///
-/// We need it because we don't know the destination address in advance.
+/// We need a callback because the dynamic RPC port is only learned after querying the Endpoint Mapper on port 135.
 ///
 /// Parameters:
-/// * `LpCUuid` is the session id.
-/// * `LpCStr` is the destination of the proxied connection.
-/// * `LpByte` is the session token buffer, allocated by the caller.
-/// * `LpDword` is the session token length.
+/// * `user_data` is the opaque pointer passed to [DpapiProtectSecretV2] or [DpapiUnprotectSecretV2].
+/// * `destination` is the null-terminated UTF-8 logical destination of the RPC connection.
+/// * `url_buf` is the connection URL buffer, allocated by the caller.
+/// * `url_len` is the connection URL length in bytes.
 ///   On input, it is the buffer size in bytes.
-///   On output, it is the length of the UTF-8 session token written to the buffer, without a null terminator.
+///   On output, it is the length of the UTF-8 connection URL written to the buffer, without a null terminator.
 ///
 /// Returns 0 on success.
-/// When the token does not fit, the callback sets the length to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
-/// It is then called once more with a buffer of that size, up to 65536 bytes.
+/// When the URL does not fit, the callback sets `url_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+/// It is then called once more for the same destination with a buffer of that size, up to 65534 bytes;
+/// on that retry the callback must write the same URL obtained on the first call.
 /// Any other value is a failure.
-type GetSessionTokenFn = unsafe extern "system" fn(LpCUuid, LpCStr, LpByte, LpDword) -> u32;
+type ResolveDpapiConnectionUrlFn = unsafe extern "system" fn(LpVoid, LpCStr, LpByte, LpDword) -> u32;
 
 /// # Safety
 ///
@@ -120,12 +121,16 @@ fn parse_kerberos_config(
 /// * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
 /// * `computer_name` must be a pointer to a valid, null-terminated UTF-8 C string representing the client's computer name.
 ///   This parameter can be NULL. If it's NULL, the current computer name will be used.
-/// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
-///   This parameter can be NULL.
-/// * `get_session_token_fn` must be safe to call provided parameters are valid.
-///   It receives the buffer size in its `token_len` parameter and must not write past it.
-///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
-///   It is then called once more with a buffer of that size, up to 65536 bytes.
+/// * `resolve_dpapi_connection_url_fn` must be non-NULL and safe to call with `resolve_dpapi_connection_url_user_data`
+///   and valid parameters. It receives the logical target destination URL (for example `tcp://dc.example.com:135`)
+///   and writes the actual UTF-8 `tcp://`, `ws://`, or `wss://` connection URL into the caller-allocated buffer
+///   without a null terminator.
+///   It receives the buffer size in its `url_len` parameter and must not write past it.
+///   When the URL does not fit, it sets `url_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more for the same destination with a buffer of that size, up to 65534 bytes;
+///   on that retry the callback must write the same URL obtained on the first call.
+/// * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
+///   `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
 /// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
 /// * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
@@ -137,7 +142,7 @@ fn parse_kerberos_config(
 /// * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DpapiProtectSecret(
+pub unsafe extern "system" fn DpapiProtectSecretV2(
     secret: LpCByte,
     secret_len: Dword,
     sid: LpCStr,
@@ -146,8 +151,8 @@ pub unsafe extern "system" fn DpapiProtectSecret(
     username: LpCStr,
     password: LpCStr,
     computer_name: LpCStr,
-    proxy_url: LpCStr,
-    get_session_token_fn: Option<GetSessionTokenFn>,
+    resolve_dpapi_connection_url_fn: Option<ResolveDpapiConnectionUrlFn>,
+    resolve_dpapi_connection_url_user_data: LpVoid,
     kdc_proxy_url: LpCStr,
     blob: *mut LpByte,
     blob_len: *mut Dword,
@@ -171,6 +176,11 @@ pub unsafe extern "system" fn DpapiProtectSecret(
         check_null!(server);
         check_null!(username);
         check_null!(password);
+
+        let Some(resolve_fn) = resolve_dpapi_connection_url_fn else {
+            error!("resolve_dpapi_connection_url_fn is NULL");
+            return NTE_INVALID_PARAMETER;
+        };
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -244,29 +254,9 @@ pub unsafe extern "system" fn DpapiProtectSecret(
             None
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
-            info!("Proxy parameters are not empty. Proceeding with tunnelled connection.");
-
-            let proxy_url = try_execute!(
-                // SAFETY:
-                // - `proxy_url` is guaranteed to be non-null due to the prior check.
-                // - The memory region `proxy_url` contains a valid null-terminator at the end of string.
-                // - The memory region `proxy_url` points to is valid for reads of bytes up to and including null-terminator.
-                unsafe { CStr::from_ptr(proxy_url.cast()) }.to_str(),
-                NTE_INVALID_PARAMETER
-            );
-
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
-        } else {
-            info!("Proxy parameters are empty. Proceeding with direct connection.");
-
-            None
+        // SAFETY: The C function pointer and `user_data` meet the caller contract for the duration of this call.
+        let resolve_dpapi_connection_url = unsafe {
+            connection_url::resolve_dpapi_connection_url_fn(resolve_fn, resolve_dpapi_connection_url_user_data)
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
         let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
@@ -285,7 +275,7 @@ pub unsafe extern "system" fn DpapiProtectSecret(
                     sid,
                     root_key_id,
                     server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username,
                     password,
                     client_computer_name,
@@ -341,12 +331,16 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
 /// * `computer_name` must be a pointer to a valid, null-terminated UTF-8 C string representing the client's computer name.
 ///   This parameter can be NULL. If it's NULL, the current computer name will be used.
-/// * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
-///   This parameter can be NULL.
-/// * `get_session_token_fn` must be safe to call provided parameters are valid.
-///   It receives the buffer size in its `token_len` parameter and must not write past it.
-///   When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
-///   It is then called once more with a buffer of that size, up to 65536 bytes.
+/// * `resolve_dpapi_connection_url_fn` must be non-NULL and safe to call with `resolve_dpapi_connection_url_user_data`
+///   and valid parameters. It receives the logical target destination URL (for example `tcp://dc.example.com:135`)
+///   and writes the actual UTF-8 `tcp://`, `ws://`, or `wss://` connection URL into the caller-allocated buffer
+///   without a null terminator.
+///   It receives the buffer size in its `url_len` parameter and must not write past it.
+///   When the URL does not fit, it sets `url_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+///   It is then called once more for the same destination with a buffer of that size, up to 65534 bytes;
+///   on that retry the callback must write the same URL obtained on the first call.
+/// * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
+///   `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
 /// * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
 /// * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
 ///   The caller is responsible for freeing the memory using the [DpapiFree] function.
@@ -362,15 +356,15 @@ pub unsafe extern "system" fn DpapiProtectSecret(
 /// * 0x80070005: Access to the decryption key was denied
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn DpapiUnprotectSecret(
+pub unsafe extern "system" fn DpapiUnprotectSecretV2(
     blob: LpCByte,
     blob_len: Dword,
     server: LpCStr,
     username: LpCStr,
     password: LpCStr,
     computer_name: LpCStr,
-    proxy_url: LpCStr,
-    get_session_token_fn: Option<GetSessionTokenFn>,
+    resolve_dpapi_connection_url_fn: Option<ResolveDpapiConnectionUrlFn>,
+    resolve_dpapi_connection_url_user_data: LpVoid,
     kdc_proxy_url: LpCStr,
     secret: *mut LpByte,
     secret_len: *mut Dword,
@@ -393,6 +387,11 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         check_null!(server);
         check_null!(username);
         check_null!(password);
+
+        let Some(resolve_fn) = resolve_dpapi_connection_url_fn else {
+            error!("resolve_dpapi_connection_url_fn is NULL");
+            return NTE_INVALID_PARAMETER;
+        };
 
         try_execute!(sspi::install_default_crypto_provider_if_necessary().map_err(|_| "failed to initialize default crypto provider"), NTE_INTERNAL_ERROR);
 
@@ -443,29 +442,9 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             None
         };
 
-        let proxy = if let (false, Some(get_session_token_fn)) = (proxy_url.is_null(), get_session_token_fn) {
-            info!("Proxy parameters are not empty. Proceeding  with tunnelled connection.");
-
-            let proxy_url = try_execute!(
-                // SAFETY:
-                // - `proxy_url` is guaranteed to be non-null due to the prior check.
-                // - The memory region `proxy_url` contains a valid null-terminator at the end of string.
-                // - The memory region `proxy_url` points to is valid for reads of bytes up to and including null-terminator.
-                unsafe { CStr::from_ptr(proxy_url.cast()) }.to_str(),
-                NTE_INVALID_PARAMETER
-            );
-
-            Some(ProxyOptions {
-                proxy: try_execute!(Url::parse(proxy_url), NTE_INVALID_PARAMETER),
-                // SAFETY: The C function pointer is safe to call.
-                get_session_token: unsafe {
-                    session_token::session_token_fn(get_session_token_fn)
-                },
-            })
-        } else {
-            info!("Proxy parameters are empty. Proceeding  with direct connection.");
-
-            None
+        // SAFETY: The C function pointer and `user_data` meet the caller contract for the duration of this call.
+        let resolve_dpapi_connection_url = unsafe {
+            connection_url::resolve_dpapi_connection_url_fn(resolve_fn, resolve_dpapi_connection_url_user_data)
         };
         // SAFETY: `kdc_proxy_url` meets the precondition per caller contract.
         let kerberos_config = match unsafe { copy_kdc_proxy_url(kdc_proxy_url) }
@@ -481,7 +460,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
                 CryptUnprotectSecretArgs {
                     blob,
                     server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username,
                     password,
                     client_computer_name,
@@ -533,15 +512,15 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
     }
 }
 
-/// Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
+/// Frees the memory allocated by [DpapiProtectSecretV2] and [DpapiUnprotectSecretV2] functions.
 ///
 /// Passing NULL does nothing and returns `ERROR_SUCCESS`, as `LocalFree` does for the outputs of the Windows functions,
 /// so a caller can free the outputs after a failure, which sets them to NULL.
 ///
 /// # Safety
 ///
-/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecret] or
-/// [DpapiUnprotectSecret] functions.
+/// `buf` must be NULL or a valid pointer to the memory allocated by the [DpapiProtectSecretV2] or
+/// [DpapiUnprotectSecretV2] functions.
 #[instrument(skip_all)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
@@ -552,7 +531,7 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
 
         // The buffer is wiped before it is freed, because it can hold a decrypted secret; see the `output` module.
         //
-        // SAFETY: `buf` was returned by the `DpapiProtectSecret` or `DpapiUnprotectSecret` functions and is not freed yet.
+        // SAFETY: `buf` was returned by `DpapiProtectSecretV2` or `DpapiUnprotectSecretV2` and is not freed yet.
         unsafe { output::free(buf.cast_mut()) };
 
         ERROR_SUCCESS
@@ -565,7 +544,7 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
     reason = "undocumented unsafe is acceptable in tests"
 )]
 mod tests {
-    //! These tests simulate `DpapiProtectSecret`, `DpapiUnprotectSecret`, and `DpapiFree` function calls.
+    //! These tests simulate `DpapiProtectSecretV2`, `DpapiUnprotectSecretV2`, and `DpapiFree` function calls.
     //! Run them under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
     //!
     //! They check only the FFI layer, not the correctness of the DPAPI functions.
@@ -574,10 +553,10 @@ mod tests {
 
     use super::*;
 
-    /// Protects and unprotects a secret. A null `proxy_url` with no token callback means no proxy.
+    /// Protects and unprotects a secret using the supplied connection-URL resolver callback.
     fn protect_unprotect_round_trip(
-        proxy_url: *const u8,
-        get_session_token: Option<GetSessionTokenFn>,
+        resolve_fn: ResolveDpapiConnectionUrlFn,
+        user_data: LpVoid,
         kdc_proxy_url: *const u8,
     ) {
         let secret = b"secret-to-encrypt";
@@ -590,7 +569,7 @@ mod tests {
         let mut blob_len = 0;
 
         let result = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 sid.as_ptr(),
@@ -599,8 +578,8 @@ mod tests {
                 username.as_ptr(),
                 password.as_ptr(),
                 null(),
-                proxy_url,
-                get_session_token,
+                Some(resolve_fn),
+                user_data,
                 kdc_proxy_url,
                 &mut blob,
                 &mut blob_len,
@@ -615,15 +594,15 @@ mod tests {
         let mut secret_len = 0;
 
         let result = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 blob,
                 blob_len,
                 server.as_ptr(),
                 username.as_ptr(),
                 password.as_ptr(),
                 null(),
-                proxy_url,
-                get_session_token,
+                Some(resolve_fn),
+                user_data,
                 kdc_proxy_url,
                 &mut decrypted_secret,
                 &mut secret_len,
@@ -638,7 +617,7 @@ mod tests {
         unsafe { DpapiFree(decrypted_secret) };
     }
 
-    /// Calls `DpapiUnprotectSecret` with outputs pre-set to garbage and returns the status and outputs.
+    /// Calls `DpapiUnprotectSecretV2` with outputs pre-set to garbage and returns the status and outputs.
     fn unprotect_failing_with_hresult(hresult: u32) -> (u32, LpByte, Dword) {
         let blob = b"DPAPI_blob";
         let blob_len: u32 = blob.len().try_into().expect("blob length must fit into u32");
@@ -647,15 +626,15 @@ mod tests {
 
         api::fail_next_call_with_hresult(hresult);
         let status = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 blob.as_ptr(),
                 blob_len,
                 c"win-956cqossjtf.tbt.com".as_ptr().cast(),
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                null(),
-                None,
+                Some(api::resolve_direct_tcp),
+                null_mut(),
                 null(),
                 &mut secret,
                 &mut secret_len,
@@ -686,7 +665,7 @@ mod tests {
 
         api::fail_next_call_with_hresult(HRESULT_ERROR_ACCESS_DENIED);
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
@@ -695,8 +674,8 @@ mod tests {
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                null(),
-                None,
+                Some(api::resolve_direct_tcp),
+                null_mut(),
                 null(),
                 &mut blob,
                 &mut blob_len,
@@ -716,7 +695,7 @@ mod tests {
         let mut blob_len = Dword::MAX;
 
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 null(),
@@ -725,8 +704,8 @@ mod tests {
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                null(),
-                None,
+                Some(api::resolve_direct_tcp),
+                null_mut(),
                 null(),
                 &mut blob,
                 &mut blob_len,
@@ -745,15 +724,15 @@ mod tests {
         let mut secret_len = Dword::MAX;
 
         let status = unsafe {
-            DpapiUnprotectSecret(
+            DpapiUnprotectSecretV2(
                 null(),
                 0,
                 c"win-956cqossjtf.tbt.com".as_ptr().cast(),
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                null(),
-                None,
+                Some(api::resolve_direct_tcp),
+                null_mut(),
                 null(),
                 &mut secret,
                 &mut secret_len,
@@ -764,6 +743,57 @@ mod tests {
         assert_eq!(status, NTE_INVALID_PARAMETER);
         assert!(secret.is_null());
         assert_eq!(secret_len, 0);
+    }
+
+    // oracle: mutant either export accepts a null resolver, returns the wrong status or leaves stale outputs.
+    #[test]
+    fn null_resolver_callback_returns_invalid_parameter() {
+        let secret = b"secret-to-encrypt";
+        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
+        let mut blob: LpByte = NonNull::dangling().as_ptr();
+        let mut blob_len = Dword::MAX;
+
+        let protect_status = unsafe {
+            DpapiProtectSecretV2(
+                secret.as_ptr(),
+                secret_len,
+                c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
+                null(),
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                None,
+                null_mut(),
+                null(),
+                &mut blob,
+                &mut blob_len,
+            )
+        };
+        assert_eq!(protect_status, NTE_INVALID_PARAMETER);
+        assert!(blob.is_null());
+        assert_eq!(blob_len, 0);
+
+        let mut decrypted: LpByte = NonNull::dangling().as_ptr();
+        let mut decrypted_len = Dword::MAX;
+        let unprotect_status = unsafe {
+            DpapiUnprotectSecretV2(
+                secret.as_ptr(),
+                secret_len,
+                c"win-956cqossjtf.tbt.com".as_ptr().cast(),
+                c"t2@tbt.com".as_ptr().cast(),
+                c"qqqQQQ111!!!".as_ptr().cast(),
+                null(),
+                None,
+                null_mut(),
+                null(),
+                &mut decrypted,
+                &mut decrypted_len,
+            )
+        };
+        assert_eq!(unprotect_status, NTE_INVALID_PARAMETER);
+        assert!(decrypted.is_null());
+        assert_eq!(decrypted_len, 0);
     }
 
     #[test]
@@ -792,7 +822,7 @@ mod tests {
         let mut blob_len = 0;
 
         let status = unsafe {
-            DpapiProtectSecret(
+            DpapiProtectSecretV2(
                 secret.as_ptr(),
                 secret_len,
                 c"S-1-5-21-1485435871-894665558-560847465-1104".as_ptr().cast(),
@@ -801,8 +831,8 @@ mod tests {
                 c"t2@tbt.com".as_ptr().cast(),
                 c"qqqQQQ111!!!".as_ptr().cast(),
                 null(),
-                null(),
-                None,
+                Some(api::resolve_direct_tcp),
+                null_mut(),
                 null(),
                 &mut blob,
                 &mut blob_len,
@@ -814,17 +844,50 @@ mod tests {
     }
 
     #[test]
-    fn test_dpapi_protect_secret() {
+    fn test_dpapi_protect_secret_direct_tcp() {
         let _ = api::take_kdc_urls();
-        protect_unprotect_round_trip(null(), None, null());
+        let _ = api::take_resolved_endpoints();
+        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), null());
         assert_eq!(api::take_kdc_urls(), vec![None, None]);
+        assert_eq!(
+            api::take_resolved_endpoints(),
+            vec![
+                (
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:135".to_owned(),
+                ),
+                (
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                    "tcp://win-956cqossjtf.tbt.com:50123".to_owned(),
+                ),
+            ]
+        );
     }
 
     #[test]
-    fn test_dpapi_protect_secret_proxied() {
-        let proxy_url = "ws://dg.tbt.com:7171/\0";
-
-        protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token), null());
+    fn test_dpapi_protect_secret_ws_tunnel_with_user_data() {
+        let _ = api::take_resolved_endpoints();
+        let mut call_count: usize = 0;
+        protect_unprotect_round_trip(
+            api::resolve_ws_tunnel,
+            std::ptr::from_mut(&mut call_count).cast(),
+            null(),
+        );
+        assert_eq!(call_count, 4);
+        let endpoints = api::take_resolved_endpoints();
+        assert_eq!(endpoints.len(), 4);
+        assert_eq!(endpoints[0].0, "tcp://win-956cqossjtf.tbt.com:135");
+        assert!(endpoints[0].1.starts_with("wss://dg.tbt.com:7171/jet/fwd/tcp/"));
+        assert_eq!(endpoints[1].0, "tcp://win-956cqossjtf.tbt.com:50123");
+        assert!(endpoints[1].1.starts_with("wss://dg.tbt.com:7171/jet/fwd/tcp/"));
     }
 
     // oracle: mutant the parser reads the caller's buffer after the copy or accepts a lossy UTF-8 conversion.
@@ -845,7 +908,7 @@ mod tests {
         assert!(parse_kerberos_config("", None).unwrap().is_none());
         let _ = api::take_kdc_urls();
         let kdc_url = c"https://gw.example.com:7171/jet/KdcProxy/test-token";
-        protect_unprotect_round_trip(null(), None, kdc_url.as_ptr().cast());
+        protect_unprotect_round_trip(api::resolve_direct_tcp, null_mut(), kdc_url.as_ptr().cast());
         assert_eq!(
             api::take_kdc_urls(),
             vec![
@@ -866,15 +929,15 @@ mod tests {
             let mut secret: LpByte = NonNull::dangling().as_ptr();
             let mut secret_len = Dword::MAX;
             let status = unsafe {
-                DpapiUnprotectSecret(
+                DpapiUnprotectSecretV2(
                     blob.as_ptr(),
                     blob_len,
                     c"win-956cqossjtf.tbt.com".as_ptr().cast(),
                     c"t2@tbt.com".as_ptr().cast(),
                     c"qqqQQQ111!!!".as_ptr().cast(),
                     null(),
-                    null(),
-                    None,
+                    Some(api::resolve_direct_tcp),
+                    null_mut(),
                     bad.as_ptr().cast(),
                     &mut secret,
                     &mut secret_len,
