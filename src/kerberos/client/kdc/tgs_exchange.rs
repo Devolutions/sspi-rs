@@ -17,6 +17,14 @@ use crate::{ClientRequestFlags, Error, ErrorKind, Kerberos, Result};
 
 const MAX_REFERRAL_HOPS: usize = 10;
 
+fn additional_tickets_for_realm(tickets: &[Ticket], realm: &str) -> Option<Vec<Ticket>> {
+    (!tickets.is_empty()
+        && tickets
+            .iter()
+            .all(|ticket| ticket.0.realm.0.to_string().eq_ignore_ascii_case(realm)))
+    .then(|| tickets.to_vec())
+}
+
 pub(crate) enum TgsExchangeOutput<'a> {
     SendRequest((TgsReq, &'a str)),
     Done((TgsRep, SecretSlice<u8>)),
@@ -62,6 +70,11 @@ impl TgsExchange {
             context_requirements,
             request_nonce: None,
         }
+    }
+
+    /// Returns the U2U additional tickets only for the KDC that can decrypt them.
+    fn additional_tickets_for_current_realm(&self) -> Option<Vec<Ticket>> {
+        additional_tickets_for_realm(self.additional_tickets.as_deref()?, &self.realm)
     }
 
     pub(crate) fn step<'a>(
@@ -130,7 +143,7 @@ impl TgsExchange {
                         session_key: &self.tgt_session_key,
                         ticket,
                         authenticator: &mut authenticator,
-                        additional_tickets: self.additional_tickets.take(),
+                        additional_tickets: self.additional_tickets_for_current_realm(),
                         enc_params: &client.encryption_params,
                         context_requirements: self.context_requirements,
                     })?;
@@ -199,9 +212,16 @@ impl TgsExchange {
 
 #[cfg(test)]
 mod tests {
-    use super::{TgsExchange, TgsExchangeOutput};
-    use crate::ClientRequestFlags;
+    use crate::kerberos::flags::KdcOptions;
+    use picky_asn1::restricted_string::IA5String;
+    use picky_asn1::wrapper::{
+        Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
+        IntegerAsn1, OctetStringAsn1, Optional,
+    };
     use picky_krb::crypto::CipherSuite;
+    use picky_krb::data_types::{EncryptedData, KerberosStringAsn1, PrincipalName, TicketInner};
+
+    use super::*;
 
     use crate::kerberos::client::extractors::as_rep_regressions::{encrypted_tgs_rep, encrypted_tgs_rep_with_key};
     use crate::kerberos::test_data::fake_client;
@@ -305,5 +325,83 @@ mod tests {
             client.encryption_params.encryption_type,
             Some(CipherSuite::Aes128CtsHmacSha196)
         );
+    }
+
+    fn tgt_for_realm(realm: &str) -> Ticket {
+        let krb_string = |value: &str| KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap());
+
+        Ticket::from(TicketInner {
+            tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+            realm: ExplicitContextTag1::from(krb_string(realm)),
+            sname: ExplicitContextTag2::from(PrincipalName {
+                name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![2])),
+                name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
+                    krb_string("krbtgt"),
+                    krb_string(realm),
+                ])),
+            }),
+            enc_part: ExplicitContextTag3::from(EncryptedData {
+                etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
+                kvno: Optional::from(None),
+                cipher: ExplicitContextTag2::from(OctetStringAsn1::from(vec![0; 16])),
+            }),
+        })
+    }
+
+    #[test]
+    fn u2u_ticket_is_sent_only_to_the_realm_that_issued_it() {
+        let tickets = [tgt_for_realm("IRONSERVER.COM")];
+
+        assert_eq!(additional_tickets_for_realm(&tickets, "ROZERCHIK.COM"), None);
+        assert_eq!(
+            additional_tickets_for_realm(&tickets, "ironserver.com"),
+            Some(tickets.to_vec())
+        );
+        assert_eq!(additional_tickets_for_realm(&[], "IRONSERVER.COM"), None);
+    }
+
+    /// The first TGS-REQ of an exchange in `HOME.EXAMPLE` that carries a U2U ticket issued by `ticket_realm`.
+    fn u2u_request(ticket_realm: &str) -> TgsReq {
+        let (template, tgt_session_key) = encrypted_tgs_rep(vec![0], &["krbtgt", "HOME.EXAMPLE"], "HOME.EXAMPLE");
+        let mut exchange = TgsExchange::new(
+            "HOME.EXAMPLE".to_owned(),
+            template.0.ticket.0.clone(),
+            tgt_session_key,
+            template.0.clone(),
+            Some(vec![tgt_for_realm(ticket_realm)]),
+            ClientRequestFlags::USE_SESSION_KEY,
+        );
+
+        let TgsExchangeOutput::SendRequest((tgs_req, _realm)) = exchange
+            .step(&mut fake_client(), "TERMSRV/host.example.com", &[])
+            .unwrap()
+        else {
+            panic!("the exchange must start with a request");
+        };
+
+        tgs_req
+    }
+
+    fn has_enc_tkt_in_skey(tgs_req: &TgsReq) -> bool {
+        let bytes = tgs_req.0.req_body.0.kdc_options.0.0.payload_view();
+
+        KdcOptions::from_bits_truncate(u32::from_be_bytes(bytes.try_into().unwrap()))
+            .contains(KdcOptions::ENC_TKT_IN_SKEY)
+    }
+
+    #[test]
+    fn u2u_request_to_the_issuing_realm_carries_the_ticket_and_the_flag() {
+        let tgs_req = u2u_request("HOME.EXAMPLE");
+
+        assert!(tgs_req.0.req_body.0.additional_tickets.0.is_some());
+        assert!(has_enc_tkt_in_skey(&tgs_req));
+    }
+
+    #[test]
+    fn u2u_request_to_another_realm_is_a_plain_request() {
+        let tgs_req = u2u_request("OTHER.EXAMPLE");
+
+        assert!(tgs_req.0.req_body.0.additional_tickets.0.is_none());
+        assert!(!has_enc_tkt_in_skey(&tgs_req));
     }
 }

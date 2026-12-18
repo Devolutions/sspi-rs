@@ -425,7 +425,7 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     if context_requirements.contains(ClientRequestFlags::DELEGATE) {
         tgs_req_options |= KdcOptions::FORWARDABLE;
     }
-    if context_requirements.contains(ClientRequestFlags::USE_SESSION_KEY) {
+    if context_requirements.contains(ClientRequestFlags::USE_SESSION_KEY) && additional_tickets.is_some() {
         tgs_req_options |= KdcOptions::ENC_TKT_IN_SKEY;
     }
 
