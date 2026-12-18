@@ -12,7 +12,8 @@ use uuid::Uuid;
 /// into the actual connection URL (`tcp://`, `ws://`, or `wss://`), including any auth query parameters.
 ///
 /// We need a callback because the dynamic RPC port is only learned after querying the Endpoint Mapper on port 135.
-pub type ResolveDpapiConnectionUrlFn = dyn Fn(Url) -> Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
+pub type ResolveDpapiConnectionUrlFn =
+    dyn Fn(TcpEndpoint) -> Pin<Box<dyn Future<Output = std::io::Result<ResolvedConnectionUrl>>>>;
 
 /// Default port for RPC communication.
 pub const DEFAULT_RPC_PORT: u16 = 135;
@@ -38,26 +39,90 @@ pub enum Error {
 
 pub(crate) type Result<T> = core::result::Result<T, Error>;
 
+/// A TCP destination with an explicit host and port.
+#[derive(Clone)]
+pub struct TcpEndpoint(Url);
+
+impl TcpEndpoint {
+    /// Returns the validated destination without allowing its URL to be changed.
+    pub fn as_url(&self) -> &Url {
+        &self.0
+    }
+}
+
+impl TryFrom<Url> for TcpEndpoint {
+    type Error = Error;
+
+    fn try_from(url: Url) -> Result<Self> {
+        if url.scheme() != TCP_SCHEME || url.host().is_none() || url.port().is_none() {
+            return Err(Error::InvalidUrl("expected a TCP host and port"));
+        }
+        if !url.path().is_empty()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(Error::InvalidUrl(
+                "TCP endpoints cannot contain credentials, a path, query or fragment",
+            ));
+        }
+        if url.as_str().len() > MAX_CONNECTION_URL_LEN {
+            return Err(Error::InvalidUrl("TCP endpoint exceeds the connection URL limit"));
+        }
+        Ok(Self(url))
+    }
+}
+
+/// The dial URL and its log-safe form are always derived together.
+pub struct WebSocketEndpoint {
+    url: SecretString,
+    redacted: String,
+}
+
+impl WebSocketEndpoint {
+    /// Returns the original URL, including authentication parameters.
+    pub fn url(&self) -> &SecretString {
+        &self.url
+    }
+
+    /// Returns the URL without user information or query parameters.
+    pub fn redacted(&self) -> &str {
+        &self.redacted
+    }
+}
+
 /// Validated DPAPI connection URL produced by [`ResolveDpapiConnectionUrlFn`].
 pub enum ResolvedConnectionUrl {
-    /// Direct or locally-forwarded TCP connection (`tcp://host:port`).
-    Tcp(Url),
-
-    /// Tunneled WebSocket connection (`ws://` or `wss://`).
-    WebSocket {
-        /// Full tunnel URL, which may carry an authentication token.
-        url: SecretString,
-        /// Copy stripped of credentials and query parameters for safe logging.
-        redacted: String,
-    },
+    /// Direct or locally forwarded TCP connection.
+    Tcp(TcpEndpoint),
+    /// WebSocket tunnel.
+    WebSocket(WebSocketEndpoint),
 }
 
 impl ResolvedConnectionUrl {
-    /// Converts this validated connection URL back into a [`SecretString`].
-    pub fn into_secret_string(self) -> SecretString {
+    /// Checks a WebSocket URL assembled by a Rust caller.
+    pub fn websocket(url: Url) -> std::io::Result<Self> {
+        validate_websocket_uri(url.as_str())?;
+        Ok(Self::from_websocket(SecretString::from(url.as_str()), url))
+    }
+
+    fn from_websocket(raw: SecretString, mut url: Url) -> Self {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        Self::WebSocket(WebSocketEndpoint {
+            url: raw,
+            redacted: url.into(),
+        })
+    }
+}
+
+impl ExposeSecret<str> for ResolvedConnectionUrl {
+    fn expose_secret(&self) -> &str {
         match self {
-            Self::Tcp(url) => SecretString::from(String::from(url)),
-            Self::WebSocket { url, .. } => url,
+            Self::Tcp(endpoint) => endpoint.as_url().as_str(),
+            Self::WebSocket(endpoint) => endpoint.url().expose_secret(),
         }
     }
 }
@@ -97,7 +162,7 @@ pub struct ProxyOptions {
 
 /// Returns a [`ResolveDpapiConnectionUrlFn`] that connects directly to each RPC destination over TCP.
 pub fn direct_tcp_resolver() -> Box<ResolveDpapiConnectionUrlFn> {
-    Box::new(|destination: Url| Box::pin(async move { Ok(SecretString::from(destination.as_str())) }))
+    Box::new(|destination| Box::pin(std::future::ready(Ok(ResolvedConnectionUrl::Tcp(destination)))))
 }
 
 /// Validates that `raw` is a `tcp://`, `ws://`, or `wss://` DPAPI connection URL suitable for dialing verbatim.
@@ -105,86 +170,50 @@ pub fn direct_tcp_resolver() -> Box<ResolveDpapiConnectionUrlFn> {
 /// Errors never include the raw URL so query tokens cannot leak into logs.
 pub fn parse_connection_url(raw: SecretString) -> std::io::Result<ResolvedConnectionUrl> {
     let raw_str = raw.expose_secret();
+    if raw_str.starts_with("tcp://") {
+        check_url_text(raw_str).map_err(|err| IoError::new(ErrorKind::InvalidData, err))?;
+        let url = Url::parse(raw_str).map_err(|err| IoError::new(ErrorKind::InvalidData, err))?;
+        return TcpEndpoint::try_from(url)
+            .map(ResolvedConnectionUrl::Tcp)
+            .map_err(|err| IoError::new(ErrorKind::InvalidData, err));
+    }
 
+    let url = parse_websocket_url(raw_str)?;
+    Ok(ResolvedConnectionUrl::from_websocket(raw, url))
+}
+
+/// Checks a WebSocket base URL before a caller appends a session path and query.
+pub fn parse_websocket_url(raw: &str) -> std::io::Result<Url> {
+    validate_websocket_uri(raw)?;
+    Url::parse(raw).map_err(|err| IoError::new(ErrorKind::InvalidData, err))
+}
+
+fn check_url_text(raw_str: &str) -> Result<()> {
     if raw_str.len() > MAX_CONNECTION_URL_LEN {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            format!("DPAPI connection URL exceeds maximum length of {MAX_CONNECTION_URL_LEN} bytes"),
-        ));
+        return Err(Error::InvalidUrl("DPAPI connection URL exceeds the length limit"));
     }
 
     // Reject whitespace, control characters, and non-ASCII bytes before `Url::parse` can silently strip or rewrite them,
     // ensuring the validated string matches what `http::Uri` / WebSocket clients accept verbatim.
     if raw_str.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
+        return Err(Error::InvalidUrl(
             "DPAPI connection URL contains whitespace, control, or non-ASCII characters",
         ));
     }
+    Ok(())
+}
 
-    if raw_str.starts_with("tcp://") {
-        let url = Url::parse(raw_str)
-            .map_err(|err| IoError::new(ErrorKind::InvalidData, format!("invalid TCP connection URL: {err}")))?;
-
-        if url.scheme() != TCP_SCHEME || url.host().is_none() || url.port().is_none() {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                "TCP connection URL must include a host and port",
-            ));
-        }
-
-        if !url.path().is_empty()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                "TCP connection URL must not contain credentials, path, query, or fragment",
-            ));
-        }
-
-        return Ok(ResolvedConnectionUrl::Tcp(url));
-    }
-
+fn validate_websocket_uri(raw_str: &str) -> std::io::Result<()> {
+    check_url_text(raw_str).map_err(|err| IoError::new(ErrorKind::InvalidData, err))?;
     if !raw_str.starts_with("ws://") && !raw_str.starts_with("wss://") {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            "DPAPI connection URL must start with tcp://, ws://, or wss://",
-        ));
+        return Err(IoError::new(ErrorKind::InvalidData, "expected a ws:// or wss:// URL"));
     }
 
     // Tungstenite parses the original URI, not the normalized URL used for redaction.
-    if raw_str.contains('\\') || raw_str.parse::<http::Uri>().is_err() {
+    if raw_str.contains(['\\', '#']) || raw_str.parse::<http::Uri>().is_err() {
         return Err(IoError::new(ErrorKind::InvalidData, "invalid WebSocket URI"));
     }
-
-    let mut url = Url::parse(raw_str)
-        .map_err(|err| IoError::new(ErrorKind::InvalidData, format!("invalid WS connection URL: {err}")))?;
-
-    if !matches!(url.scheme(), WS_SCHEME | WSS_SCHEME) || url.host().is_none() {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            format!("unsupported WS connection URL scheme: {}", url.scheme()),
-        ));
-    }
-
-    if url.fragment().is_some() {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            "WS connection URL must not contain a fragment",
-        ));
-    }
-
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-
-    Ok(ResolvedConnectionUrl::WebSocket {
-        url: raw,
-        redacted: url.into(),
-    })
+    Ok(())
 }
 
 impl ConnectOptions {
@@ -271,39 +300,54 @@ mod tests {
 
     #[test]
     fn parse_connection_url_accepts_tcp_ws_and_wss_and_redacts_secrets() {
-        match parse_connection_url(SecretString::from("tcp://dc01.example.com:135")).expect("valid tcp URL") {
-            ResolvedConnectionUrl::Tcp(url) => assert_eq!(url.as_str(), "tcp://dc01.example.com:135"),
-            ResolvedConnectionUrl::WebSocket { .. } => panic!("expected TCP variant"),
-        }
-
-        match parse_connection_url(SecretString::from("tcp://127.0.0.1:50231")).expect("valid forwarded tcp URL") {
-            ResolvedConnectionUrl::Tcp(url) => assert_eq!(url.as_str(), "tcp://127.0.0.1:50231"),
-            ResolvedConnectionUrl::WebSocket { .. } => panic!("expected TCP variant"),
-        }
-
-        match parse_connection_url(SecretString::from("tcp://[::1]:50231")).expect("valid IPv6 tcp URL") {
-            ResolvedConnectionUrl::Tcp(url) => assert_eq!(url.as_str(), "tcp://[::1]:50231"),
-            ResolvedConnectionUrl::WebSocket { .. } => panic!("expected TCP variant"),
+        for raw in [
+            "tcp://dc01.example.com:135",
+            "tcp://127.0.0.1:50231",
+            "tcp://[::1]:50231",
+        ] {
+            let ResolvedConnectionUrl::Tcp(endpoint) = parse_connection_url(SecretString::from(raw)).unwrap() else {
+                panic!("expected TCP");
+            };
+            assert_eq!(endpoint.as_url().as_str(), raw);
         }
 
         let wss = SecretString::from("wss://user:pass@gw.example.com:7171/jet/fwd/tcp/123?token=super-secret");
         match parse_connection_url(wss).expect("valid wss URL") {
-            ResolvedConnectionUrl::WebSocket { url, redacted } => {
+            ResolvedConnectionUrl::WebSocket(endpoint) => {
                 assert_eq!(
-                    url.expose_secret(),
+                    endpoint.url().expose_secret(),
                     "wss://user:pass@gw.example.com:7171/jet/fwd/tcp/123?token=super-secret"
                 );
-                assert_eq!(redacted, "wss://gw.example.com:7171/jet/fwd/tcp/123");
+                assert_eq!(endpoint.redacted(), "wss://gw.example.com:7171/jet/fwd/tcp/123");
             }
             ResolvedConnectionUrl::Tcp(_) => panic!("expected WebSocket variant"),
         }
 
         let ws = SecretString::from("ws://[::1]:7171/jet/fwd/tcp/456?token=another-secret");
         match parse_connection_url(ws).expect("valid ws URL") {
-            ResolvedConnectionUrl::WebSocket { redacted, .. } => {
-                assert_eq!(redacted, "ws://[::1]:7171/jet/fwd/tcp/456");
+            ResolvedConnectionUrl::WebSocket(endpoint) => {
+                assert_eq!(endpoint.redacted(), "ws://[::1]:7171/jet/fwd/tcp/456");
             }
             ResolvedConnectionUrl::Tcp(_) => panic!("expected WebSocket variant"),
+        }
+    }
+
+    // oracle: mutant an already parsed URL skips the checks applied to a resolver's raw output.
+    #[test]
+    fn constructed_endpoints_cannot_skip_validation() {
+        for bad in [
+            "tcp://dc.example.test",
+            "tcp://dc.example.test:135/path",
+            "ws://gw.example.test:80",
+        ] {
+            assert!(super::TcpEndpoint::try_from(url::Url::parse(bad).unwrap()).is_err());
+        }
+        for bad in [
+            "tcp://dc.example.test:135",
+            "wss://gw.example.test/#fragment",
+            "https://gw.example.test/",
+        ] {
+            assert!(ResolvedConnectionUrl::websocket(url::Url::parse(bad).unwrap()).is_err());
         }
     }
 

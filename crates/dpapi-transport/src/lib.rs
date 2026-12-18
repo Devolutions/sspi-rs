@@ -8,7 +8,8 @@ use std::io::Result;
 
 pub use connect_options::{
     ConnectOptions, DEFAULT_RPC_PORT, Error as ConnectOptionsError, GetSessionTokenFn, MAX_CONNECTION_URL_LEN,
-    ProxyOptions, ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl, direct_tcp_resolver, parse_connection_url,
+    ProxyOptions, ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl, TcpEndpoint, WebSocketEndpoint,
+    direct_tcp_resolver, parse_connection_url, parse_websocket_url,
 };
 
 /// Represents a transport for communicating with the target server.

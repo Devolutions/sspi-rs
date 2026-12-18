@@ -177,12 +177,11 @@ mod tests {
 
         let raw = "wss://user%40example:p%40ss@gw.example.test/tunnel?token=test";
         assert!(raw.into_client_request().is_ok());
-        let ResolvedConnectionUrl::WebSocket { url, redacted } = parse_connection_url(SecretString::from(raw)).unwrap()
-        else {
+        let ResolvedConnectionUrl::WebSocket(endpoint) = parse_connection_url(SecretString::from(raw)).unwrap() else {
             panic!("expected WebSocket");
         };
-        assert_eq!(url.expose_secret(), raw);
-        assert_eq!(redacted, "wss://gw.example.test/tunnel");
+        assert_eq!(endpoint.url().expose_secret(), raw);
+        assert_eq!(endpoint.redacted(), "wss://gw.example.test/tunnel");
     }
 
     #[test]
@@ -193,7 +192,7 @@ mod tests {
 
         assert!(matches!(
             parse_connection_url(at_limit.clone()).expect("max-length URL passes validation"),
-            ResolvedConnectionUrl::WebSocket { .. }
+            ResolvedConnectionUrl::WebSocket(_)
         ));
         at_limit
             .expose_secret()
