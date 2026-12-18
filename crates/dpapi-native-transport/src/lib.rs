@@ -163,6 +163,17 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     #[test]
+    fn empty_websocket_authority_is_rejected_before_normalization() {
+        for raw in [
+            "ws:///gw.example.test/tunnel",
+            "wss:///gw.example.test/tunnel?token=secret",
+        ] {
+            assert!(raw.into_client_request().is_err());
+            assert!(parse_connection_url(SecretString::from(raw)).is_err());
+        }
+    }
+
+    #[test]
     fn max_connection_url_len_matches_tungstenite_uri_limit() {
         let prefix = "wss://gw.example.com:7171/jet/fwd/tcp/1?token=";
         let at_limit = SecretString::from(format!("{prefix}{}", "a".repeat(MAX_CONNECTION_URL_LEN - prefix.len())));

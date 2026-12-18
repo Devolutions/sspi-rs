@@ -148,13 +148,16 @@ pub fn parse_connection_url(raw: SecretString) -> std::io::Result<ResolvedConnec
         return Ok(ResolvedConnectionUrl::Tcp(url));
     }
 
-    // Require an exact lowercase `ws://` or `wss://` prefix so `Url::parse` cannot silently accept
-    // authority-less (`wss:host/path`) or uppercase (`WSS://`) inputs that `tungstenite` rejects verbatim.
-    if !raw_str.starts_with("ws://") && !raw_str.starts_with("wss://") {
+    let Some(rest) = raw_str.strip_prefix("ws://").or_else(|| raw_str.strip_prefix("wss://")) else {
         return Err(IoError::new(
             ErrorKind::InvalidData,
             "DPAPI connection URL must start with tcp://, ws://, or wss://",
         ));
+    };
+
+    // URL parsing normalizes extra slashes, but the WebSocket client uses the original authority.
+    if rest.starts_with('/') || rest.contains('\\') {
+        return Err(IoError::new(ErrorKind::InvalidData, "invalid WebSocket authority"));
     }
 
     let mut url = Url::parse(raw_str)
