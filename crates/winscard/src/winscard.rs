@@ -505,7 +505,9 @@ pub struct TransmitOutData {
 /// This structure represents the result of the `SCardConnect` function.
 pub struct ScardConnectData {
     /// Established smart card handle.
-    pub handle: Box<dyn WinScard>,
+    ///
+    /// It is `Send`, because WinSCard callers may use and release a card handle on any thread.
+    pub handle: Box<dyn WinScard + Send>,
     /// Established protocol to this connection.
     pub protocol: Protocol,
 }
