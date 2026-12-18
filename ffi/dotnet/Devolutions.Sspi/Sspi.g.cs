@@ -550,12 +550,16 @@ namespace Devolutions.Sspi
         ///  * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
         ///  * `computer_name` must be a pointer to a valid, null-terminated UTF-8 C string representing the client's computer name.
         ///    This parameter can be NULL. If it's NULL, the current computer name will be used.
-        ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
-        ///    This parameter can be NULL.
-        ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
-        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
-        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
-        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
+        ///  * `resolve_dpapi_connection_url_fn` must be non-NULL and safe to call with `resolve_dpapi_connection_url_user_data`
+        ///    and valid parameters. It receives the logical target destination URL (for example `tcp://dc.example.com:135`)
+        ///    and writes the actual UTF-8 `tcp://`, `ws://`, or `wss://` connection URL into the caller-allocated buffer
+        ///    without a null terminator.
+        ///    It receives the buffer size in its `url_len` parameter and must not write past it.
+        ///    When the URL does not fit, it sets `url_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more for the same destination with a buffer of that size, up to 65534 bytes;
+        ///    on that retry the callback must write the same URL obtained on the first call.
+        ///  * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
+        ///    `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
         ///  * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
         ///  * `blob` must be a non-null, properly-aligned pointer to the output buffer containing DPAPI blob, valid for reads of `blob_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
@@ -567,7 +571,7 @@ namespace Devolutions.Sspi
         ///  * [NCryptProtectSecret function (`ncryptprotect.h`)](https://learn.microsoft.com/en-us/windows/win32/api/ncryptprotect/nf-ncryptprotect-ncryptprotectsecret).
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiProtectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte* kdc_proxy_url, byte** blob, uint* blob_len);
+        public static extern uint DpapiProtectSecret(byte* secret, uint secret_len, byte* sid, Guid* root_key, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** blob, uint* blob_len);
 
         /// <summary>
         ///  Decrypt the DPAPI blob.
@@ -588,12 +592,16 @@ namespace Devolutions.Sspi
         ///  * `password` must be a non-null pointer to a valid, null-terminated UTF-8 C string representing the user's password.
         ///  * `computer_name` must be a pointer to a valid, null-terminated UTF-8 C string representing the client's computer name.
         ///    This parameter can be NULL. If it's NULL, the current computer name will be used.
-        ///  * `proxy_url` must be a valid pointer to a null-terminated UTF-8 C string representing the proxy address.
-        ///    This parameter can be NULL.
-        ///  * `get_session_token_fn` must be safe to call provided parameters are valid.
-        ///    It receives the buffer size in its `token_len` parameter and must not write past it.
-        ///    When the token does not fit, it sets `token_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
-        ///    It is then called once more with a buffer of that size, up to 65536 bytes.
+        ///  * `resolve_dpapi_connection_url_fn` must be non-NULL and safe to call with `resolve_dpapi_connection_url_user_data`
+        ///    and valid parameters. It receives the logical target destination URL (for example `tcp://dc.example.com:135`)
+        ///    and writes the actual UTF-8 `tcp://`, `ws://`, or `wss://` connection URL into the caller-allocated buffer
+        ///    without a null terminator.
+        ///    It receives the buffer size in its `url_len` parameter and must not write past it.
+        ///    When the URL does not fit, it sets `url_len` to the size it needs and returns `NTE_BUFFER_TOO_SMALL` (`0x80090028`).
+        ///    It is then called once more for the same destination with a buffer of that size, up to 65534 bytes;
+        ///    on that retry the callback must write the same URL obtained on the first call.
+        ///  * `resolve_dpapi_connection_url_user_data` is an opaque pointer forwarded verbatim to
+        ///    `resolve_dpapi_connection_url_fn` for the duration of this call. It may be NULL if the callback does not use it.
         ///  * `kdc_proxy_url` must be NULL or a valid, null-terminated UTF-8 KDC proxy URL (`http`, `https`, or `tcp`).
         ///  * `secret` must be a non-null, properly-aligned pointer to the output buffer containing decrypted secret, valid for reads of `secret_len` bytes.
         ///    The caller is responsible for freeing the memory using the [DpapiFree] function.
@@ -609,7 +617,7 @@ namespace Devolutions.Sspi
         ///  * 0x80070005: Access to the decryption key was denied
         /// </summary>
         [DllImport(__DllName, EntryPoint = "DpapiUnprotectSecret", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, byte* proxy_url, delegate* unmanaged[Cdecl]<Guid*, byte*, byte*, uint*, uint> get_session_token_fn, byte* kdc_proxy_url, byte** secret, uint* secret_len);
+        public static extern uint DpapiUnprotectSecret(byte* blob, uint blob_len, byte* server, byte* username, byte* password, byte* computer_name, delegate* unmanaged[Cdecl]<void*, byte*, byte*, uint*, uint> resolve_dpapi_connection_url_fn, void* resolve_dpapi_connection_url_user_data, byte* kdc_proxy_url, byte** secret, uint* secret_len);
 
         /// <summary>
         ///  Frees the memory allocated by [DpapiProtectSecret] and [DpapiUnprotectSecret] functions.
