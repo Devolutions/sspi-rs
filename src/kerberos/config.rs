@@ -21,6 +21,7 @@ pub enum KdcResolution {
     ///
     /// That is, when the scheme is `http` or `https`, the KDC Proxy Protocol ([KKDCP]) will be
     /// used on top of the Kerberos protocol, wrapping the messages.
+    /// A configured proxy is scoped to the home realm, so referrals cannot trigger local KDC discovery.
     /// Otherwise, the scheme must be either `tcp` or `udp`, and the KDC protocol will be used
     /// in order to communicate with the KDC server directly.
     ///
@@ -92,6 +93,13 @@ impl KerberosConfig {
     pub fn with_enforce_kdc_ca_cert(mut self, enforce_kdc_ca_cert: bool) -> Self {
         self.enforce_kdc_ca_cert = enforce_kdc_ca_cert;
         self
+    }
+
+    pub(super) fn enforced_kdc_proxy(&self) -> Option<&Url> {
+        match &self.kdc_resolution {
+            KdcResolution::KdcUrl(Some(url)) if matches!(url.scheme(), "http" | "https") => Some(url),
+            _ => None,
+        }
     }
 
     pub fn get_kdc_url(self, domain: &str) -> Option<Url> {

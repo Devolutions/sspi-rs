@@ -313,6 +313,17 @@ impl Kerberos {
         data: &[u8],
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
+        let home = self.realm.as_deref();
+        if let Some(proxy) = self.config.enforced_kdc_proxy() {
+            if !home.is_some_and(|home| home.eq_ignore_ascii_case(realm)) {
+                return Err(Error::new(
+                    ErrorKind::TargetUnknown,
+                    "the configured KDC does not serve the referral realm",
+                ));
+            }
+            return self.send_to(yield_point, realm, proxy.clone(), data).await;
+        }
+
         let mut last_error = None;
         let mut failed = HashSet::new();
         // Realms are case-insensitive, so normalize the cache key to avoid duplicate entries.
@@ -331,7 +342,6 @@ impl Kerberos {
             }
         }
 
-        let home = self.realm.as_deref();
         let resolution = &self.config.kdc_resolution;
         let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
             matches!(resolution, KdcResolution::KdcUrl(None))
@@ -1087,7 +1097,6 @@ pub mod test_data {
     use picky_krb::crypto::CipherSuite;
     use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
     use picky_krb::gss_api::MechTypeList;
-
     use secrecy::SecretBox;
 
     use super::{EncryptionParams, KerberosConfig, KerberosState};
@@ -1264,12 +1273,13 @@ mod select_kdc_urls_tests {
 
 #[cfg(test)]
 mod kdc_failover_tests {
+    use rstest::rstest;
     use url::Url;
 
     use super::Kerberos;
     use super::test_data::fake_client;
     use crate::generator::{Generator, GeneratorState, NetworkRequest};
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, KerberosConfig, NetworkProtocol};
 
     const REALM: &str = "EXAMPLE.COM";
     const DC1: &str = "tcp://dc1.example.com:88";
@@ -1282,7 +1292,7 @@ mod kdc_failover_tests {
         Url::parse(s).unwrap()
     }
 
-    /// Fake KDC network: unreachable KDCs fail with an error naming them, the others reply with their own URL.
+    /// Reachable proxies echo the wrapped message, and direct KDCs reply with their own URL.
     #[derive(Default)]
     struct FakeNetwork {
         unreachable: Vec<Url>,
@@ -1304,6 +1314,8 @@ mod kdc_failover_tests {
                     ErrorKind::NoAuthenticatingAuthority,
                     format!("{} is unreachable", request.url),
                 ))
+            } else if matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+                Ok(request.data.clone())
             } else {
                 Ok(request.url.as_str().as_bytes().to_vec())
             }
@@ -1325,14 +1337,26 @@ mod kdc_failover_tests {
         realm: &str,
         candidates: &[&str],
     ) -> crate::Result<Vec<u8>> {
-        let candidates: Vec<Url> = candidates.iter().map(|kdc| url(kdc)).collect();
+        send_with(kerberos, network, realm, |lookup_realm| {
+            assert_eq!(lookup_realm, realm);
+            candidates.iter().map(|kdc| url(kdc)).collect()
+        })
+    }
+
+    fn unexpected_discovery(realm: &str) -> Vec<Url> {
+        panic!("unexpected local KDC discovery for {realm}")
+    }
+
+    fn send_with(
+        kerberos: &mut Kerberos,
+        network: &mut FakeNetwork,
+        realm: &str,
+        detect: impl FnOnce(&str) -> Vec<Url> + Send,
+    ) -> crate::Result<Vec<u8>> {
         let mut generator: Generator<'_, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<Vec<u8>>> =
             Generator::new(move |mut yield_point| async move {
                 kerberos
-                    .send_for_realm_with(&mut yield_point, realm, REQUEST, move |lookup_realm| {
-                        assert_eq!(lookup_realm, realm);
-                        candidates
-                    })
+                    .send_for_realm_with(&mut yield_point, realm, REQUEST, detect)
                     .await
             });
 
@@ -1347,6 +1371,47 @@ mod kdc_failover_tests {
 
     fn pinned(kerberos: &Kerberos) -> Option<&str> {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    // oracle: mutant a scoped proxy rejects the home realm or discovers a KDC for a referral.
+    #[rstest]
+    #[case::http("http://gw.example.test/kdc")]
+    #[case::https("https://gw.example.test/kdc")]
+    fn configured_proxy_accepts_only_the_home_realm(#[case] proxy: &str) {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::default();
+        assert_eq!(
+            send_with(&mut client, &mut network, "example.com", unexpected_discovery).unwrap(),
+            REQUEST
+        );
+        let error = send_with(&mut client, &mut network, "OTHER.EXAMPLE.COM", unexpected_discovery).unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::TargetUnknown);
+        assert_eq!(network.requests(), [proxy]);
+    }
+
+    #[test]
+    fn unreachable_proxy_does_not_fall_back_to_a_direct_kdc() {
+        let proxy = "https://gw.example.test/kdc";
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::unreachable(&[proxy]);
+        assert!(send_with(&mut client, &mut network, REALM, unexpected_discovery).is_err());
+        assert_eq!(network.requests(), [proxy]);
+    }
+
+    #[rstest]
+    #[case::tcp(DC1)]
+    #[case::udp("udp://dc1.example.com:88")]
+    fn direct_kdc_allows_referral_discovery(#[case] kdc: &str) {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(kdc, "client".into());
+        let mut network = FakeNetwork::default();
+        send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", &[DC3]).unwrap();
+        assert_eq!(network.requests(), [DC3]);
     }
 
     // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange

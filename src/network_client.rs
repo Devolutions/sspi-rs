@@ -145,7 +145,17 @@ pub mod reqwest_network_client {
             Ok(reply_buf)
         }
 
-        fn send_http(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
+        /// A scoped KDC proxy must not redirect a request to a different endpoint.
+        pub fn send_without_redirects(&self, request: &NetworkRequest) -> Result<Vec<u8>> {
+            match request.protocol {
+                NetworkProtocol::Http | NetworkProtocol::Https => {
+                    self.send_http(&request.url, &request.data, reqwest::redirect::Policy::none())
+                }
+                NetworkProtocol::Tcp | NetworkProtocol::Udp => self.send(request),
+            }
+        }
+
+        fn send_http(&self, url: &Url, data: &[u8], redirects: reqwest::redirect::Policy) -> Result<Vec<u8>> {
             crate::rustls::install_default_crypto_provider_if_necessary().map_err(|()| {
                 Error::new(
                     ErrorKind::SecurityPackageNotFound,
@@ -154,6 +164,7 @@ pub mod reqwest_network_client {
             })?;
 
             let client = crate::rustls::load_native_certs(reqwest::blocking::ClientBuilder::new())?
+                .redirect(redirects)
                 .build()
                 .map_err(|e| {
                     let mut msg = String::from("failed to build reqwest client: ");
@@ -161,27 +172,46 @@ pub mod reqwest_network_client {
                     Error::new(ErrorKind::NoAuthenticatingAuthority, msg)
                 })?;
 
-            let response = client
-                .post(url.clone())
-                .body(data.to_vec())
-                .send()
-                .map_err(|err| match err {
-                    err if err.to_string().to_lowercase().contains("certificate") => Error::new(
-                        ErrorKind::CertificateUnknown,
-                        format!("Invalid certificate data: {err:?}"),
-                    ),
-                    _ => Error::new(
-                        ErrorKind::NoAuthenticatingAuthority,
-                        format!("Unable to send the data to the KDC Proxy: {err:?}"),
-                    ),
-                })?
-                .error_for_status()
-                .map_err(|err| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("KDC Proxy: {err}")))?;
+            // The proxy URL may contain a token in its path, so report the stage and status without the URL.
+            let response = client.post(url.clone()).body(data.to_vec()).send().map_err(|err| {
+                let mut cause = std::error::Error::source(&err);
+                while let Some(source) = cause {
+                    if matches!(
+                        source.downcast_ref::<rustls::Error>(),
+                        Some(rustls::Error::InvalidCertificate(_))
+                    ) {
+                        return Error::new(ErrorKind::CertificateUnknown, "KDC proxy certificate validation failed");
+                    }
+                    cause = match source
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::get_ref)
+                    {
+                        Some(inner) => Some(inner),
+                        None => source.source(),
+                    };
+                }
+                let message = if err.is_timeout() {
+                    "KDC proxy request timed out"
+                } else if err.is_connect() {
+                    "failed to connect to the KDC proxy"
+                } else {
+                    "failed to send the KDC proxy request"
+                };
+                Error::new(ErrorKind::NoAuthenticatingAuthority, message)
+            })?;
 
-            let body = response.bytes().map_err(|err| {
+            let status = response.status();
+            if !status.is_success() {
+                return Err(Error::new(
+                    ErrorKind::NoAuthenticatingAuthority,
+                    format!("KDC proxy returned HTTP {status}"),
+                ));
+            }
+
+            let body = response.bytes().map_err(|_| {
                 Error::new(
                     ErrorKind::NoAuthenticatingAuthority,
-                    format!("Unable to read the response data from the KDC Proxy: {err:?}"),
+                    format!("failed to read the KDC proxy response (HTTP {status})"),
                 )
             })?;
 
@@ -197,7 +227,53 @@ pub mod reqwest_network_client {
             match request.protocol {
                 NetworkProtocol::Tcp => self.send_tcp(&request.url, &request.data),
                 NetworkProtocol::Udp => self.send_udp(&request.url, &request.data),
-                NetworkProtocol::Http | NetworkProtocol::Https => self.send_http(&request.url, &request.data),
+                NetworkProtocol::Http | NetworkProtocol::Https => {
+                    self.send_http(&request.url, &request.data, reqwest::redirect::Policy::default())
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, not(miri)))]
+    mod tests {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use super::{ErrorKind, NetworkProtocol, NetworkRequest, ReqwestNetworkClient, Url};
+
+        // oracle: mutant a redirect is followed or treated as a Kerberos reply, or a failure leaks the proxy URL.
+        #[test]
+        fn scoped_proxy_reports_http_status_without_redirecting_or_echoing_the_url() {
+            for status in [302, 401, 403, 500] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let url = Url::parse(&format!("http://{addr}/kdc/private-path?token=private-query")).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    drop(listener);
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    for line in BufReader::new(&stream).lines() {
+                        if line.unwrap().is_empty() {
+                            break;
+                        }
+                    }
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nLocation: /redirect\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                });
+                let request = NetworkRequest {
+                    protocol: NetworkProtocol::Http,
+                    url,
+                    data: Vec::new(),
+                };
+                let error = ReqwestNetworkClient.send_without_redirects(&request).unwrap_err();
+                assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+                assert!(error.description.contains(&format!("HTTP {status}")));
+                assert!(!error.description.contains("private-"));
+                server.join().unwrap();
             }
         }
     }
