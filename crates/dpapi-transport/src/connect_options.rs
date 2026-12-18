@@ -245,11 +245,49 @@ impl ConnectOptions {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
     use secrecy::{ExposeSecret, SecretString};
 
     use super::{
         ConnectOptions, MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, direct_tcp_resolver, parse_connection_url,
     };
+
+    // oracle: mutant the second RPC connection reuses the first endpoint or updates the forwarded host's port.
+    #[test]
+    fn port_change_resolves_the_new_logical_destination() {
+        let destinations = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::clone(&destinations);
+        let mut options = ConnectOptions::new(
+            "dc.example.test",
+            Box::new(move |destination| {
+                calls.borrow_mut().push(destination.as_url().to_string());
+                let port = 40000 + calls.borrow().len();
+                Box::pin(std::future::ready(parse_connection_url(SecretString::from(format!(
+                    "tcp://127.0.0.1:{port}"
+                )))))
+            }),
+        )
+        .unwrap();
+        let resolve = |options: &ConnectOptions| {
+            let mut future = std::pin::pin!(options.resolve_connection_url());
+            let Poll::Ready(Ok(ResolvedConnectionUrl::Tcp(url))) =
+                future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("expected the synchronous resolver to return a TCP endpoint");
+            };
+            url
+        };
+        assert_eq!(resolve(&options).as_url().as_str(), "tcp://127.0.0.1:40001");
+        options.set_destination_port(50123).unwrap();
+        assert_eq!(resolve(&options).as_url().as_str(), "tcp://127.0.0.1:40002");
+        assert_eq!(
+            *destinations.borrow(),
+            ["tcp://dc.example.test:135", "tcp://dc.example.test:50123"]
+        );
+    }
 
     #[test]
     fn parse_connection_url_accepts_tcp_ws_and_wss_and_redacts_secrets() {
@@ -336,9 +374,17 @@ mod tests {
         }
     }
 
+    // oracle: mutant a malformed logical destination reaches a resolver that would replace it with a valid endpoint.
     #[test]
-    fn connect_options_rejects_non_tcp_or_hostless_urls_without_panicking() {
-        for bad in ["file:///etc/passwd", "http://dc.example.com", "tcp:///no-host"] {
+    fn connect_options_rejects_invalid_destinations_before_resolution() {
+        for bad in [
+            "file:///etc/passwd",
+            "http://dc.example.com",
+            "tcp:///no-host",
+            "tcp://user@dc.example.com:135",
+            "dc.example.com:135/path",
+            "dc.example.com:135?query",
+        ] {
             assert!(
                 ConnectOptions::new(bad, direct_tcp_resolver()).is_err(),
                 "expected error for {bad}"

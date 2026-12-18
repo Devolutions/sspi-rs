@@ -840,9 +840,17 @@ mod tests {
 
     #[test]
     fn test_dpapi_protect_secret_proxied() {
-        let proxy_url = "ws://dg.tbt.com:7171/\0";
+        let proxy_url = "ws://dg.tbt.com:7171/jet/fwd/tcp/\0";
 
+        let _ = api::take_resolved_endpoints();
         protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token), null());
+        let endpoints = api::take_resolved_endpoints();
+        assert_eq!(endpoints.len(), 4);
+        for (_, endpoint) in endpoints {
+            let url = Url::parse(&endpoint).unwrap();
+            let id = url.path().strip_prefix("/jet/fwd/tcp/").unwrap();
+            assert!(Uuid::parse_str(id).is_ok());
+        }
     }
 
     // oracle: mutant the parser reads the caller's buffer after the copy or accepts a lossy UTF-8 conversion.

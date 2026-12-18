@@ -21,6 +21,7 @@ pub(super) fn proxy_resolver(proxy: Url, get_token: Box<GetSessionTokenFn>) -> B
             let token = token.await?;
             url.path_segments_mut()
                 .map_err(|()| Error::other("proxy URL cannot be a base"))?
+                .pop_if_empty()
                 .push(&session_id.to_string());
             url.query_pairs_mut().append_pair("token", token.expose_secret());
             ResolvedConnectionUrl::websocket(url)
