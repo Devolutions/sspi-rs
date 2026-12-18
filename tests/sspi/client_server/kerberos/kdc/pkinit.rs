@@ -42,8 +42,8 @@ use picky_asn1_x509::{
 use picky_krb::constants::error_codes::{
     KDC_ERR_CANT_VERIFY_CERTIFICATE, KDC_ERR_CLIENT_NAME_MISMATCH, KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED,
     KDC_ERR_INCONSISTENT_KEY_PURPOSE, KDC_ERR_INVALID_CERTIFICATE, KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED,
-    KDC_ERR_PREAUTH_FAILED, KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED, KDC_ERROR_CLIENT_NOT_TRUSTED,
-    KDC_ERROR_INVALID_SIG, KRB_AP_ERR_SKEW,
+    KDC_ERR_PREAUTH_FAILED, KDC_ERR_PREAUTH_REQUIRED, KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED,
+    KDC_ERROR_CLIENT_NOT_TRUSTED, KDC_ERROR_INVALID_SIG, KRB_AP_ERR_SKEW,
 };
 use picky_krb::constants::types::{NT_ENTERPRISE, PA_PK_AS_REP, PA_PK_AS_REQ};
 use picky_krb::crypto::CipherSuite;
@@ -83,6 +83,9 @@ const KDC_ERR_DH_KEY_PARAMETERS_NOT_ACCEPTED: u32 = 65;
 /// The length of the `serverDHNonce`: it is at least as long as the longest AS reply key.
 const SERVER_DH_NONCE_LEN: usize = 32;
 
+/// Alters a part of the KDC reply.
+type Alter<T> = Box<dyn Fn(&mut T) + Send + Sync>;
+
 /// The PKINIT configuration of the KDC.
 pub(crate) struct Pkinit {
     /// The certificates of the reply: the KDC certificate, then the intermediate CA certificates.
@@ -91,6 +94,12 @@ pub(crate) struct Pkinit {
     pub key: PrivateKey,
     /// The CA certificate that the client certificates must be issued by.
     pub client_ca: Cert,
+    /// The error code of the reply to the AS-REQ without pre-authentication.
+    pub preauth_required_error: u32,
+    /// Alters the `KDCDHKeyInfo` before the KDC signs it.
+    pub alter_key_info: Alter<KdcDhKeyInfo>,
+    /// Alters the `SignedData` after the KDC signed it, as an attacker on the network would do.
+    pub alter_signed_data: Alter<SignedData>,
 }
 
 /// The AS reply key and the pre-authentication data that lets the client derive it.
@@ -100,18 +109,18 @@ pub(super) struct PkinitReply {
 }
 
 /// The key agreement values of the client.
-enum ClientPublicValue {
+pub(crate) enum ClientPublicValue {
     /// The Diffie-Hellman public key in the 2048-bit MODP group, as a big-endian integer.
     Modp(Vec<u8>),
     /// The ECDH public key on the P-256 curve.
     P256(p256::PublicKey),
 }
 
-/// The validated content of the `AuthPack`.
-struct ClientAuthPack {
-    pk_authenticator: PkAuthenticator,
-    public_value: ClientPublicValue,
-    dh_nonce: Vec<u8>,
+/// The content of the `AuthPack`.
+pub(crate) struct ClientAuthPack {
+    pub pk_authenticator: PkAuthenticator,
+    pub public_value: ClientPublicValue,
+    pub dh_nonce: Vec<u8>,
 }
 
 impl Pkinit {
@@ -121,6 +130,9 @@ impl Pkinit {
             certificates,
             key,
             client_ca,
+            preauth_required_error: KDC_ERR_PREAUTH_REQUIRED,
+            alter_key_info: Box::new(|_| {}),
+            alter_signed_data: Box::new(|_| {}),
         }
     }
 
@@ -242,7 +254,7 @@ impl Pkinit {
         LogCapture::record_secret("PKINIT shared secret", &shared_secret);
         LogCapture::record_secret("AS reply key", &reply_key);
 
-        let key_info = KdcDhKeyInfo {
+        let mut key_info = KdcDhKeyInfo {
             subject_public_key: ExplicitContextTag0::from(BitStringAsn1::from(BitString::with_bytes(
                 subject_public_key,
             ))),
@@ -252,7 +264,10 @@ impl Pkinit {
                 GeneralizedTime::from(now + Duration::hours(1)),
             )))),
         };
-        let signed_data = self.sign(picky_asn1_der::to_vec(&key_info).unwrap());
+        (self.alter_key_info)(&mut key_info);
+
+        let mut signed_data = self.sign(picky_asn1_der::to_vec(&key_info).unwrap());
+        (self.alter_signed_data)(&mut signed_data);
 
         let pa_pk_as_rep = PaPkAsRep::DhInfo(ExplicitContextTag0::from(DhRepInfo {
             dh_signed_data: ImplicitContextTag0::from(OctetStringAsn1::from(
@@ -341,7 +356,7 @@ fn pkinit_kp_client_auth() -> ObjectIdentifier {
 }
 
 /// Decodes the `SignedData` of the `signedAuthPack`.
-fn decode_signed_auth_pack(pa_pk_as_req: &[u8]) -> Result<SignedData, u32> {
+pub(crate) fn decode_signed_auth_pack(pa_pk_as_req: &[u8]) -> Result<SignedData, u32> {
     let pa_pk_as_req: PaPkAsReq = picky_asn1_der::from_bytes(pa_pk_as_req).map_err(|_| KDC_ERR_PREAUTH_FAILED)?;
     let content_info: Pkcs7Certificate =
         picky_asn1_der::from_bytes(&pa_pk_as_req.signed_auth_pack.0.0).map_err(|_| KDC_ERR_PREAUTH_FAILED)?;
@@ -361,7 +376,7 @@ fn signer_info(signed_data: &SignedData) -> Result<&SignerInfo, u32> {
 }
 
 /// Finds the certificate that the `SignerInfo` refers to.
-fn signing_certificate(signed_data: &SignedData) -> Result<Cert, u32> {
+pub(crate) fn signing_certificate(signed_data: &SignedData) -> Result<Cert, u32> {
     let SignerIdentifier::IssuerAndSerialNumber(signer) = &signer_info(signed_data)?.sid else {
         return Err(KDC_ERR_CANT_VERIFY_CERTIFICATE);
     };
@@ -385,7 +400,7 @@ fn signing_certificate(signed_data: &SignedData) -> Result<Cert, u32> {
 /// Verifies the signature of the client and returns the encoded `AuthPack`.
 ///
 /// [Signed-data Content Type](https://www.rfc-editor.org/rfc/rfc5652#section-5)
-fn verify_signed_auth_pack<'a>(signed_data: &'a SignedData, client_cert: &Cert) -> Result<&'a [u8], u32> {
+pub(crate) fn verify_signed_auth_pack<'a>(signed_data: &'a SignedData, client_cert: &Cert) -> Result<&'a [u8], u32> {
     if signed_data.content_info.content_type.0 != oids::pkinit_auth_data() {
         return Err(KDC_ERR_PREAUTH_FAILED);
     }
@@ -459,7 +474,7 @@ fn validate_auth_pack(auth_pack: &[u8], encoded_req_body: &[u8], now: OffsetDate
     Ok(auth_pack)
 }
 
-fn decode_auth_pack(auth_pack: &[u8]) -> Result<ClientAuthPack, u32> {
+pub(crate) fn decode_auth_pack(auth_pack: &[u8]) -> Result<ClientAuthPack, u32> {
     let dh_nonce = |nonce: Option<_>| {
         nonce
             .map(|nonce: ExplicitContextTag3<OctetStringAsn1>| nonce.0.0)

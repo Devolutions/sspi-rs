@@ -567,7 +567,7 @@ impl KdcMock {
             .into_iter()
             .flat_map(|padata| padata.0)
             .find(|pa_data| pa_data.padata_type.0.0 == PA_PK_AS_REQ)
-            .ok_or_else(|| make_err(KDC_ERR_PREAUTH_REQUIRED, Some(vec![pkinit_hint()])))?;
+            .ok_or_else(|| make_err(pkinit.preauth_required_error, Some(vec![pkinit_hint()])))?;
 
         let reply = pkinit
             .exchange(
