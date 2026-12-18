@@ -2,250 +2,243 @@ use std::ffi::CString;
 use std::io::{Error, ErrorKind};
 use std::str;
 
-use dpapi_transport::{ResolveDpapiConnectionUrlFn, ResolvedConnectionUrl};
-use ffi_types::Uuid as CUuid;
+use dpapi_transport::{ResolveDpapiConnectionUrlFn, parse_connection_url};
+use ffi_types::common::LpVoid;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretSlice, SecretString};
-use url::Url;
-use uuid::Uuid;
 
-use super::{GetSessionTokenFn as CGetSessionTokenFn, NTE_BUFFER_TOO_SMALL};
+use super::{NTE_BUFFER_TOO_SMALL, ResolveDpapiConnectionUrlFn as CResolveDpapiConnectionUrlFn};
 
-type GetSessionTokenFn = dyn Fn(Uuid, Url) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<SecretString>>>>;
+/// Size of the URL buffer passed to the first callback call.
+const INITIAL_URL_CAPACITY: u32 = 2048;
 
-pub(super) fn proxy_resolver(proxy: Url, get_token: Box<GetSessionTokenFn>) -> Box<ResolveDpapiConnectionUrlFn> {
-    Box::new(move |destination| {
-        let session_id = Uuid::new_v4();
-        let token = get_token(session_id, destination.as_url().clone());
-        let mut url = proxy.clone();
-        Box::pin(async move {
-            let token = token.await?;
-            url.path_segments_mut()
-                .map_err(|()| Error::other("proxy URL cannot be a base"))?
-                .pop_if_empty()
-                .push(&session_id.to_string());
-            url.query_pairs_mut().append_pair("token", token.expose_secret());
-            ResolvedConnectionUrl::websocket(url)
-        })
-    })
-}
+/// Largest URL buffer the callback can request, matching `dpapi_transport::MAX_CONNECTION_URL_LEN` (65534 bytes).
+const MAX_URL_CAPACITY: u32 = 65_534;
 
-/// Size of the token buffer passed to the first callback call.
-const INITIAL_TOKEN_CAPACITY: u32 = 2048;
-
-/// Largest token buffer the callback can request, which bounds the allocation a misbehaving callback can cause.
-const MAX_TOKEN_CAPACITY: u32 = 65_536;
-
-/// This function wraps a C-function into a Rust closure which we can pass into the Rust API.
+/// Wraps a C DPAPI connection-URL resolver callback and its opaque `user_data` pointer
+/// into a Rust closure for [`dpapi_transport`].
 ///
-/// The callback is called once with a [INITIAL_TOKEN_CAPACITY]-byte buffer.
-/// If it returns [NTE_BUFFER_TOO_SMALL], it is called once more with a buffer of the size it requested in `token_len`,
-/// up to [MAX_TOKEN_CAPACITY] bytes.
+/// The callback is called once with an [`INITIAL_URL_CAPACITY`]-byte buffer.
+/// If it returns [`NTE_BUFFER_TOO_SMALL`], it is called once more with a buffer of the size it requested in `url_len`,
+/// up to [`MAX_URL_CAPACITY`] bytes.
 ///
 /// # Safety
 ///
-/// The C function pointer must be safe to call provided parameters are valid.
-pub(super) unsafe fn session_token_fn(get_session_token: CGetSessionTokenFn) -> Box<GetSessionTokenFn> {
-    Box::new(move |session_id: Uuid, destination: Url| {
+/// `resolve_connection_url` must be safe to call with `user_data` and valid parameters,
+/// and `user_data` must remain valid for the duration of the DPAPI FFI call.
+pub(super) unsafe fn resolve_dpapi_connection_url_fn(
+    resolve_connection_url: CResolveDpapiConnectionUrlFn,
+    user_data: LpVoid,
+) -> Box<ResolveDpapiConnectionUrlFn> {
+    Box::new(move |destination| {
         Box::pin(async move {
-            let (data1, data2, data3, data4) = session_id.as_fields();
-
-            let session_id = CUuid {
-                data1,
-                data2,
-                data3,
-                data4: *data4,
-            };
-
-            let destination = CString::new(destination.as_str())
+            let destination = CString::new(destination.as_url().as_str())
                 .map_err(|err| Error::new(ErrorKind::InvalidData, format!("invalid destination url: {err:?}")))?;
 
-            // SAFETY: As per safety preconditions, the C function pointer is safe to be called with valid parameters.
-            let (mut status, mut token_buf, mut token_len) =
-                unsafe { call_get_session_token(get_session_token, &session_id, &destination, INITIAL_TOKEN_CAPACITY) };
+            // SAFETY: As per safety preconditions, the C function pointer is safe to call with `user_data` and valid parameters.
+            let (mut status, mut url_buf, mut url_len) =
+                unsafe { call_resolver(resolve_connection_url, user_data, &destination, INITIAL_URL_CAPACITY) };
 
             if status == NTE_BUFFER_TOO_SMALL {
-                if !(INITIAL_TOKEN_CAPACITY < token_len && token_len <= MAX_TOKEN_CAPACITY) {
+                if !(INITIAL_URL_CAPACITY < url_len && url_len <= MAX_URL_CAPACITY) {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
-                        format!("requested session token buffer size {token_len} is out of range"),
+                        format!("requested connection URL buffer size {url_len} is out of range"),
                     ));
                 }
 
-                (status, token_buf, token_len) =
-                    // SAFETY: As per safety preconditions, the C function pointer is safe to be called with valid parameters.
-                    unsafe { call_get_session_token(get_session_token, &session_id, &destination, token_len) };
+                (status, url_buf, url_len) =
+                    // SAFETY: As per safety preconditions, the C function pointer is safe to call with `user_data` and valid parameters.
+                    unsafe { call_resolver(resolve_connection_url, user_data, &destination, url_len) };
             }
 
             if status != 0 {
                 return Err(Error::other(format!(
-                    "failed to get the session token. error code {status:#x?}"
+                    "failed to resolve DPAPI connection URL. error code {status:#x?}"
                 )));
             }
 
-            let token_len = usize::try_from(token_len)
-                .map_err(|err| Error::new(ErrorKind::InvalidData, format!("invalid token length: {err:?}")))?;
-            let Some(token_bytes) = token_buf.expose_secret().get(..token_len) else {
+            let url_len = usize::try_from(url_len).map_err(|err| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid connection URL length: {err:?}"),
+                )
+            })?;
+            let Some(url_bytes) = url_buf.expose_secret().get(..url_len) else {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
-                    "token length exceeds the buffer size",
+                    "connection URL length exceeds the buffer size",
                 ));
             };
 
-            str::from_utf8(token_bytes).map(SecretString::from).map_err(|err| {
+            let url = str::from_utf8(url_bytes).map(SecretString::from).map_err(|err| {
                 Error::new(
                     ErrorKind::InvalidData,
-                    format!("session token must be UTF-8 valid data but it is not: {err:?}"),
+                    format!("connection URL must be UTF-8 valid data but it is not: {err:?}"),
                 )
-            })
+            })?;
+            parse_connection_url(url)
         })
     })
 }
 
-/// Calls the session token callback with a zeroed buffer of `capacity` bytes.
+/// Calls the DPAPI connection-URL resolver callback with a zeroed buffer of `capacity` bytes.
 ///
-/// Returns the callback status, the buffer, and the `token_len` value the callback wrote.
+/// Returns the callback status, the buffer, and the `url_len` value the callback wrote.
 ///
 /// # Safety
 ///
-/// The C function pointer must be safe to call provided parameters are valid.
-unsafe fn call_get_session_token(
-    get_session_token: CGetSessionTokenFn,
-    session_id: &CUuid,
+/// `resolve_connection_url` must be safe to call with `user_data` and valid parameters.
+unsafe fn call_resolver(
+    resolve_connection_url: CResolveDpapiConnectionUrlFn,
+    user_data: LpVoid,
     destination: &CString,
     capacity: u32,
 ) -> (u32, SecretSlice<u8>, u32) {
-    // UNTESTED: The buffer is a `SecretSlice` so the session token is zeroed when it is dropped, on every return path.
-    // Keep it wrapped when changing how the buffer is allocated or returned.
-    let mut token_buf = SecretSlice::from(vec![0; usize::try_from(capacity).expect("u32 fits into usize")]);
-    let mut token_len = capacity;
+    // UNTESTED: The buffer is a `SecretSlice` so the connection URL (which may carry an auth token) is zeroed when dropped,
+    // on every return path. Keep it wrapped when changing how the buffer is allocated or returned.
+    let mut url_buf = SecretSlice::from(vec![0; usize::try_from(capacity).expect("u32 fits into usize")]);
+    let mut url_len = capacity;
 
     // SAFETY:
-    // As per safety preconditions, the C function pointer is safe to be called with valid parameters.
+    // As per safety preconditions, the C function pointer is safe to be called with `user_data` and valid parameters.
     //
-    // * session_id is a valid reference.
     // * destination is created (and validated) using `CString`.
-    // * token_buf is a slice of `token_len` bytes.
-    // * token_len is a local variable.
+    // * url_buf is a slice of `url_len` bytes.
+    // * url_len is a local variable.
     let status = unsafe {
-        get_session_token(
-            session_id,
+        resolve_connection_url(
+            user_data,
             destination.as_ptr().cast(),
-            token_buf.expose_secret_mut().as_mut_ptr(),
-            &mut token_len,
+            url_buf.expose_secret_mut().as_mut_ptr(),
+            &mut url_len,
         )
     };
 
-    (status, token_buf, token_len)
+    (status, url_buf, url_len)
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::ptr::null_mut;
     use std::slice::from_raw_parts_mut;
 
-    use ffi_types::{Dword, LpByte, LpCStr, LpCUuid, LpDword};
+    use dpapi_transport::{ConnectOptions, MAX_CONNECTION_URL_LEN};
+    use ffi_types::{Dword, LpByte, LpCStr, LpDword, LpVoid};
     use tokio::runtime::Builder;
 
     use super::*;
 
     thread_local! {
-        static TOKEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static CONNECTION_URL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         static CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Follows the callback contract: writes [TOKEN] if it fits, otherwise requests a buffer of its size.
-    unsafe extern "system" fn token_provider(
-        _session_id: LpCUuid,
+    /// Follows the callback contract: writes [CONNECTION_URL] if it fits, otherwise requests a buffer of its size.
+    unsafe extern "system" fn connection_url_provider(
+        _user_data: LpVoid,
         _destination: LpCStr,
-        token_buf: LpByte,
-        token_len: LpDword,
+        url_buf: LpByte,
+        url_len: LpDword,
     ) -> u32 {
         CALLS.set(CALLS.get() + 1);
 
-        TOKEN.with_borrow(|token| {
-            let required = Dword::try_from(token.len()).expect("token length fits into u32");
+        CONNECTION_URL.with_borrow(|url| {
+            let required = Dword::try_from(url.len()).expect("URL length fits into u32");
 
-            // SAFETY: `token_len` is a valid pointer as per the callback contract.
-            let capacity = unsafe { *token_len };
+            // SAFETY: `url_len` is a valid pointer as per the callback contract.
+            let capacity = unsafe { *url_len };
             if capacity < required {
-                // SAFETY: `token_len` is a valid pointer as per the callback contract.
-                unsafe { *token_len = required };
+                // SAFETY: `url_len` is a valid pointer as per the callback contract.
+                unsafe { *url_len = required };
 
                 return NTE_BUFFER_TOO_SMALL;
             }
 
-            // SAFETY: `token_buf` is valid for writes of `capacity` bytes as per the callback contract.
-            unsafe { from_raw_parts_mut(token_buf, token.len()) }.copy_from_slice(token);
-            // SAFETY: `token_len` is a valid pointer as per the callback contract.
-            unsafe { *token_len = required };
+            // SAFETY: `url_buf` is valid for writes of `capacity` bytes as per the callback contract.
+            unsafe { from_raw_parts_mut(url_buf, url.len()) }.copy_from_slice(url);
+            // SAFETY: `url_len` is a valid pointer as per the callback contract.
+            unsafe { *url_len = required };
 
             0
         })
     }
 
-    /// Returns the token obtained through [token_provider] and the number of callback calls.
-    fn get_token(token: Vec<u8>) -> (std::io::Result<String>, usize) {
-        TOKEN.set(token);
+    /// Returns the URL obtained through `provider` and the number of callback calls.
+    fn run_provider(provider: CResolveDpapiConnectionUrlFn, user_data: LpVoid) -> (std::io::Result<String>, usize) {
         CALLS.set(0);
 
-        // SAFETY: `token_provider` is safe to call with valid parameters.
-        let get_session_token = unsafe { session_token_fn(token_provider) };
+        // SAFETY: `provider` is safe to call with `user_data` and valid parameters.
+        let resolve_url = unsafe { resolve_dpapi_connection_url_fn(provider, user_data) };
+        let options = ConnectOptions::new("dc.example.com", resolve_url).unwrap();
         let result = Builder::new_current_thread()
             .build()
             .expect("runtime builds")
-            .block_on(get_session_token(
-                Uuid::nil(),
-                Url::parse("tcp://dc.example.com:135").expect("valid URL"),
-            ))
-            .map(|token| token.expose_secret().to_owned());
+            .block_on(options.resolve_connection_url())
+            .map(|url| url.expose_secret().to_owned());
 
         (result, CALLS.get())
     }
 
-    /// Largest token the exported `GetSessionTokenFn` documentation lets the callback request: 65536 bytes.
-    const DOCUMENTED_MAX_TOKEN_LEN: usize = 65_536;
+    /// Returns the URL obtained through [connection_url_provider] and the number of callback calls.
+    fn resolve_connection_url(url: Vec<u8>) -> (std::io::Result<String>, usize) {
+        CONNECTION_URL.set(url);
+        run_provider(connection_url_provider, null_mut())
+    }
 
-    // oracle: mutant the first call does not pass a buffer of `INITIAL_TOKEN_CAPACITY` bytes, or calls the callback again
-    // although the token fit.
+    /// Builds a valid `wss://` tunnel URL of exact byte length `total_len`.
+    fn wss_url_of_len(total_len: usize, fill: char) -> String {
+        let prefix = "wss://gw.example.com:7171/jet/fwd/tcp/1?token=";
+        let pad = total_len.checked_sub(prefix.len()).expect("length fits prefix");
+        format!("{prefix}{}", fill.to_string().repeat(pad))
+    }
+
+    /// Largest URL the exported `ResolveDpapiConnectionUrlFn` documentation lets the callback request: 65534 bytes.
+    const DOCUMENTED_MAX_URL_LEN: usize = 65_534;
+
+    // oracle: mutant the first call does not pass a buffer of `INITIAL_URL_CAPACITY` bytes, or calls the callback again
+    // although the URL fit.
     #[test]
-    fn token_within_capacity_is_returned_after_one_call() {
-        let token = "a".repeat(100);
+    fn url_within_capacity_is_returned_after_one_call() {
+        let url = wss_url_of_len(100, 'a');
 
-        let (result, calls) = get_token(token.clone().into_bytes());
+        let (result, calls) = resolve_connection_url(url.clone().into_bytes());
 
-        assert_eq!(result.expect("token is obtained"), token);
+        assert_eq!(result.expect("URL is obtained"), url);
         assert_eq!(calls, 1);
     }
 
     // oracle: mutant the callback is not called a second time with the buffer size it requested.
     #[test]
-    fn token_larger_than_initial_buffer_is_returned_after_retry() {
-        let token = "b".repeat(3000);
+    fn url_larger_than_initial_buffer_is_returned_after_retry() {
+        let url = wss_url_of_len(3000, 'b');
 
-        let (result, calls) = get_token(token.clone().into_bytes());
+        let (result, calls) = resolve_connection_url(url.clone().into_bytes());
 
-        assert_eq!(result.expect("token is obtained"), token);
+        assert_eq!(result.expect("URL is obtained"), url);
         assert_eq!(calls, 2);
     }
 
-    // oracle: mutant `MAX_TOKEN_CAPACITY` is below the limit that the `GetSessionTokenFn` documentation states.
+    // oracle: mutant `MAX_URL_CAPACITY` is below the limit that the `ResolveDpapiConnectionUrlFn` documentation states.
     #[test]
-    fn token_of_documented_maximum_length_is_returned_after_retry() {
-        let token = "c".repeat(DOCUMENTED_MAX_TOKEN_LEN);
+    fn url_of_documented_maximum_length_is_returned_after_retry() {
+        assert_eq!(usize::try_from(MAX_URL_CAPACITY).unwrap(), MAX_CONNECTION_URL_LEN);
+        assert_eq!(DOCUMENTED_MAX_URL_LEN, MAX_CONNECTION_URL_LEN);
+        let url = wss_url_of_len(DOCUMENTED_MAX_URL_LEN, 'c');
 
-        let (result, calls) = get_token(token.clone().into_bytes());
+        let (result, calls) = resolve_connection_url(url.clone().into_bytes());
 
-        assert_eq!(result.expect("token is obtained"), token);
+        assert_eq!(result.expect("URL is obtained"), url);
         assert_eq!(calls, 2);
     }
 
-    // oracle: mutant `MAX_TOKEN_CAPACITY` is above the limit that the `GetSessionTokenFn` documentation states,
+    // oracle: mutant `MAX_URL_CAPACITY` is above the limit that the `ResolveDpapiConnectionUrlFn` documentation states,
     // or an oversized request is retried.
     #[test]
-    fn token_larger_than_documented_maximum_is_rejected_without_retry() {
-        let token = vec![b'd'; DOCUMENTED_MAX_TOKEN_LEN + 1];
+    fn url_larger_than_documented_maximum_is_rejected_without_retry() {
+        let url = wss_url_of_len(DOCUMENTED_MAX_URL_LEN + 1, 'd');
 
-        let (result, calls) = get_token(token);
+        let (result, calls) = resolve_connection_url(url.into_bytes());
 
         assert!(result.is_err());
         assert_eq!(calls, 1);

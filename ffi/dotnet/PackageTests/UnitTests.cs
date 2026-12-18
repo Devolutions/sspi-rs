@@ -1,10 +1,30 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Devolutions.Sspi;
 
 namespace PackageTests;
 
 public class UnitTests
 {
+    private const uint NteBufferTooSmall = 0x80090028;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe uint ResolveDirectTcp(void* userData, byte* destination, byte* urlBuf, uint* urlLen)
+    {
+        ReadOnlySpan<byte> dest = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(destination);
+        uint required = (uint)dest.Length;
+        uint capacity = *urlLen;
+        *urlLen = required;
+
+        if (capacity < required)
+        {
+            return NteBufferTooSmall;
+        }
+
+        dest.CopyTo(new Span<byte>(urlBuf, dest.Length));
+        return 0;
+    }
+
     [Fact]
     public void DpapiUnprotectSecret_Calling_ReturnsResultValue()
     {
@@ -19,7 +39,6 @@ public class UnitTests
 
             fixed (byte* pBlob = blob)
             {
-
                 byte* secret;
                 uint secretLen;
                 uint returnCode = Sspi.DpapiUnprotectSecret(
@@ -29,17 +48,17 @@ public class UnitTests
                     (byte*)usernameUnmanaged,
                     (byte*)passwordUnmanaged,
                     (byte*)computerNameUnmanaged,
-                    null,
+                    &ResolveDirectTcp,
                     null,
                     null,
                     &secret,
                     &secretLen);
-                
+
                 Marshal.ZeroFreeCoTaskMemUTF8(serverUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(usernameUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(passwordUnmanaged);
                 Marshal.ZeroFreeCoTaskMemUTF8(computerNameUnmanaged);
-                
+
                 Assert.True(returnCode is 0 or >= 0x8000000 and < 0x90000000);
             }
         }
@@ -48,13 +67,12 @@ public class UnitTests
     [Fact]
     public void SspiInitSecurityInterface_Calling_HasPlausibleVersion()
     {
-        
         unsafe
         {
             SecurityFunctionTableW* sspiTablePtr = Sspi.InitSecurityInterfaceW();
 
             SecurityFunctionTableW sspiTable = *sspiTablePtr;
-            
+
             Assert.InRange<uint>(sspiTable.dwVersion, 0, 1000);
         }
     }
