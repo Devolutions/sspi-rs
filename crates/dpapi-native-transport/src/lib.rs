@@ -155,3 +155,30 @@ impl Transport for NativeTransport {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use dpapi_transport::{MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, parse_connection_url};
+    use secrecy::{ExposeSecret, SecretString};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    #[test]
+    fn max_connection_url_len_matches_tungstenite_uri_limit() {
+        let prefix = "wss://gw.example.com:7171/jet/fwd/tcp/1?token=";
+        let at_limit = SecretString::from(format!("{prefix}{}", "a".repeat(MAX_CONNECTION_URL_LEN - prefix.len())));
+        assert_eq!(at_limit.expose_secret().len(), MAX_CONNECTION_URL_LEN);
+
+        assert!(matches!(
+            parse_connection_url(at_limit.clone()).expect("max-length URL passes validation"),
+            ResolvedConnectionUrl::WebSocket { .. }
+        ));
+        at_limit
+            .expose_secret()
+            .into_client_request()
+            .expect("max-length URL passes tungstenite IntoClientRequest");
+
+        let over_limit = SecretString::from(format!("{}a", at_limit.expose_secret()));
+        assert!(parse_connection_url(over_limit.clone()).is_err());
+        assert!(over_limit.expose_secret().into_client_request().is_err());
+    }
+}
