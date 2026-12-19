@@ -1,8 +1,9 @@
+use picky_asn1::restricted_string::IA5String;
 #[cfg(feature = "scard")]
 use picky_krb::constants::error_codes::KDC_ERR_ETYPE_NOSUPP;
-use picky_krb::constants::error_codes::KRB_AP_ERR_SKEW;
+use picky_krb::constants::error_codes::{KDC_ERR_WRONG_REALM, KRB_AP_ERR_SKEW};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::KrbResult;
+use picky_krb::data_types::{KerberosStringAsn1, KrbResult, Realm};
 use picky_krb::messages::{AsRep, AsReq, KdcReqBody, KrbError};
 use time::{Duration, OffsetDateTime};
 
@@ -17,8 +18,11 @@ use secrecy::SecretString;
 
 use crate::{CredentialsBuffers, Error, ErrorKind, Kerberos, Result};
 
-pub(crate) enum AsExchangeOutput {
-    SendRequest(AsReq),
+/// Maximum number of client referrals to follow in the AS exchange.
+const MAX_REFERRAL_HOPS: usize = 5;
+
+pub(crate) enum AsExchangeOutput<'a> {
+    SendRequest(AsReq, &'a str),
     Done(AsRep, String, AsRequestNonces),
 }
 
@@ -43,6 +47,8 @@ pub struct AsExchange {
     /// The encryption type of the password key that the KDC asks for in the pre-authentication error.
     preauth_cipher_suite: Option<CipherSuite>,
     retried_skew: bool,
+    realm: String,
+    hops: usize,
     // Instead of storing the `AsReqPaDataOptions` directly, we store its individual components (fields below).
     // This design avoids introducing lifetime requirement that would require huge refactoring.
     // The `AsReqPaDataOptions` is cheaply reconstructed at each step using the `build_pa_data_options` method.
@@ -55,6 +61,7 @@ pub struct AsExchange {
 impl AsExchange {
     pub(crate) fn new(
         kdc_req_body: KdcReqBody,
+        realm: String,
         nonces: AsRequestNonces,
         password: SecretString,
         salt: Vec<u8>,
@@ -66,6 +73,8 @@ impl AsExchange {
             nonces,
             preauth_cipher_suite: None,
             retried_skew: false,
+            realm,
+            hops: 0,
             password,
             salt,
             #[cfg(feature = "scard")]
@@ -78,7 +87,7 @@ impl AsExchange {
         client: &mut Kerberos,
         credentials: &CredentialsBuffers,
         response: &[u8],
-    ) -> Result<AsExchangeOutput> {
+    ) -> Result<AsExchangeOutput<'_>> {
         loop {
             match self.state {
                 AsExchangeState::Initial => {
@@ -89,7 +98,7 @@ impl AsExchange {
                     let as_req = generate_as_req(pa_datas, self.kdc_req_body.clone());
 
                     self.state = AsExchangeState::PreauthRequiredErrorResponse;
-                    return Ok(AsExchangeOutput::SendRequest(as_req));
+                    return Ok(AsExchangeOutput::SendRequest(as_req, &self.realm));
                 }
                 AsExchangeState::PreauthRequiredErrorResponse => {
                     let as_rep: KrbResult<AsRep> = decode_kdc_reply(
@@ -111,6 +120,13 @@ impl AsExchange {
                         }
                         Err(krb_error) => krb_error,
                     };
+
+                    if krb_error.0.error_code.0 == KDC_ERR_WRONG_REALM {
+                        self.follow_client_referral(&krb_error)?;
+                        self.state = AsExchangeState::Initial;
+
+                        continue;
+                    }
 
                     if is_smart_card_preauth_hint(credentials, &krb_error) {
                         debug!(
@@ -145,10 +161,10 @@ impl AsExchange {
                     let pa_datas = pa_data_options.generate(client.current_kdc_time()?)?;
 
                     self.state = AsExchangeState::AsRepResponse;
-                    return Ok(AsExchangeOutput::SendRequest(generate_as_req(
-                        pa_datas,
-                        self.kdc_req_body.clone(),
-                    )));
+                    return Ok(AsExchangeOutput::SendRequest(
+                        generate_as_req(pa_datas, self.kdc_req_body.clone()),
+                        &self.realm,
+                    ));
                 }
                 AsExchangeState::AsRepResponse => {
                     let received_at = OffsetDateTime::now_utc();
@@ -176,6 +192,11 @@ impl AsExchange {
                             self.state = AsExchangeState::AsRequest;
                             continue;
                         }
+                        Err(err) if err.0.error_code.0 == KDC_ERR_WRONG_REALM => {
+                            self.follow_client_referral(&err)?;
+                            self.state = AsExchangeState::Initial;
+                            continue;
+                        }
                         Err(err) => {
                             error!(?err, "AS exchange error");
                             return Err(err.into());
@@ -184,6 +205,67 @@ impl AsExchange {
                 }
             }
         }
+    }
+
+    /// Retargets the AS-REQ at the realm named by a `KDC_ERR_WRONG_REALM` error
+    /// ([RFC 6806, section 7](https://www.rfc-editor.org/rfc/rfc6806#section-7)).
+    fn follow_client_referral(&mut self, error: &KrbError) -> Result<()> {
+        let current_realm = self.kdc_req_body.realm.0.0.as_utf8().to_owned();
+
+        let next_realm = error
+            .0
+            .crealm
+            .0
+            .as_ref()
+            .map(|crealm| crealm.0.0.as_utf8().to_owned())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::NoAuthenticatingAuthority,
+                    format!("KDC_ERR_WRONG_REALM from realm `{current_realm}` does not name a referral realm"),
+                )
+            })?;
+
+        self.hops += 1;
+        if self.hops > MAX_REFERRAL_HOPS {
+            return Err(Error::new(
+                ErrorKind::NoAuthenticatingAuthority,
+                format!("exceeded maximum Kerberos client referral hops ({MAX_REFERRAL_HOPS}) in the AS exchange"),
+            ));
+        }
+        if next_realm.eq_ignore_ascii_case(&current_realm) {
+            return Err(Error::new(
+                ErrorKind::NoAuthenticatingAuthority,
+                format!("Kerberos client referral did not progress past realm `{current_realm}`"),
+            ));
+        }
+
+        debug!(%current_realm, %next_realm, "Received client referral; retargeting AS-REQ at referral realm");
+
+        let next_realm_ia5 = IA5String::from_string(next_realm.clone())?;
+        let sname = self
+            .kdc_req_body
+            .sname
+            .0
+            .as_mut()
+            .and_then(|sname| sname.0.name_string.0.0.get_mut(1))
+            .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "AS-REQ server name has no realm component"))?;
+        *sname = KerberosStringAsn1::from(next_realm_ia5.clone());
+        self.kdc_req_body.realm.0 = Realm::from(next_realm_ia5);
+
+        // The account lives in the referral realm, so the guessed salt must follow it.
+        // An empty salt belongs to credentials that do not derive a key from the password.
+        if !self.salt.is_empty() {
+            let cname = self
+                .kdc_req_body
+                .cname
+                .0
+                .as_ref()
+                .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "missing client name in AS-REQ"))?;
+            self.salt = default_salt(&next_realm, cname).into_bytes();
+        }
+        self.realm = next_realm;
+
+        Ok(())
     }
 
     fn build_pa_data_options<'a>(
@@ -270,9 +352,13 @@ pub(crate) fn clock_offset_from_error(error: &KrbError, received_at: OffsetDateT
 
 #[cfg(test)]
 mod tests {
-    use picky_krb::messages::AsRep;
+    use picky_asn1::restricted_string::IA5String;
+    use picky_krb::constants::error_codes::KDC_ERR_WRONG_REALM;
+    use picky_krb::data_types::{KerberosStringAsn1, Realm};
+    use picky_krb::messages::{AsRep, KrbError};
+    use time::OffsetDateTime;
 
-    use super::{AsExchange, AsExchangeOutput};
+    use super::{AsExchange, AsExchangeOutput, MAX_REFERRAL_HOPS};
     use crate::kerberos::client::generators::{GenerateAsReqOptions, generate_as_req_kdc_body};
     use crate::kerberos::client::kdc::tests::as_rep_raw;
     use crate::kerberos::pa_datas::AsRequestNonces;
@@ -288,11 +374,15 @@ mod tests {
 
     /// The exchange of `myuser@EXAMPLE.COM` with the request nonce 1, and the salt that the caller guessed.
     fn as_exchange_with_salt(salt: &[u8]) -> AsExchange {
+        as_exchange_for_realm("EXAMPLE.COM", salt)
+    }
+
+    fn as_exchange_for_realm(realm: &str, salt: &[u8]) -> AsExchange {
         let kdc_req_body = generate_as_req_kdc_body(&GenerateAsReqOptions {
-            realm: "EXAMPLE.COM",
+            realm,
             username: "myuser",
             cname_type: 1,
-            snames: &["krbtgt", "EXAMPLE.COM"],
+            snames: &["krbtgt", realm],
             nonce: 1,
             hostname: "host",
             context_requirements: ClientRequestFlags::empty(),
@@ -301,6 +391,7 @@ mod tests {
 
         AsExchange::new(
             kdc_req_body,
+            realm.to_owned(),
             AsRequestNonces {
                 kdc_req: 1,
                 #[cfg(feature = "scard")]
@@ -315,6 +406,155 @@ mod tests {
         )
     }
 
+    fn wrong_realm_error(crealm: Option<&str>) -> KrbError {
+        use picky_asn1::date::GeneralizedTime;
+        use picky_asn1::wrapper::{
+            Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag4, ExplicitContextTag5,
+            ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag9, ExplicitContextTag10, IntegerAsn1, Optional,
+        };
+        use picky_krb::data_types::{KerberosTime, Microseconds, PrincipalName};
+        use picky_krb::messages::KrbErrorInner;
+
+        let realm = |name: &str| Realm::from(IA5String::from_string(name.to_owned()).unwrap());
+        let string = |value: &str| KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap());
+
+        KrbError::from(KrbErrorInner {
+            pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+            msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![30])),
+            ctime: Optional::from(None),
+            cusec: Optional::from(None),
+            stime: ExplicitContextTag4::from(KerberosTime::from(GeneralizedTime::from(OffsetDateTime::UNIX_EPOCH))),
+            susec: ExplicitContextTag5::from(Microseconds::from(vec![0])),
+            error_code: ExplicitContextTag6::from(KDC_ERR_WRONG_REALM),
+            crealm: Optional::from(crealm.map(|name| ExplicitContextTag7::from(realm(name)))),
+            cname: Optional::from(None),
+            realm: ExplicitContextTag9::from(realm("EXAMPLE.COM")),
+            sname: ExplicitContextTag10::from(PrincipalName {
+                name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![2])),
+                name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
+                    string("krbtgt"),
+                    string("EXAMPLE.COM"),
+                ])),
+            }),
+            e_text: Optional::from(None),
+            e_data: Optional::from(None),
+        })
+    }
+
+    #[test]
+    fn wrong_realm_retargets_request_at_referral_realm_keeping_client_name() {
+        let mut exchange = as_exchange();
+
+        exchange
+            .follow_client_referral(&wrong_realm_error(Some("CORP.EXAMPLE.COM")))
+            .unwrap();
+
+        let body = &exchange.kdc_req_body;
+        assert_eq!(body.realm.0.0.as_utf8(), "CORP.EXAMPLE.COM");
+        let sname = &body.sname.0.as_ref().unwrap().0.name_string.0.0;
+        assert_eq!(sname[0].0.as_utf8(), "krbtgt");
+        assert_eq!(sname[1].0.as_utf8(), "CORP.EXAMPLE.COM");
+        assert_eq!(
+            body.cname.0.as_ref().unwrap().0.name_string.0.0[0].0.as_utf8(),
+            "myuser"
+        );
+        assert_eq!(exchange.realm, "CORP.EXAMPLE.COM");
+        assert_eq!(exchange.salt, b"CORP.EXAMPLE.COMmyuser");
+    }
+
+    /// The KDC reply that carries `wrong_realm_error`.
+    fn wrong_realm_reply(crealm: &str) -> Vec<u8> {
+        // The first four bytes are the length of the message.
+        let mut message = vec![0, 0, 0, 0];
+        message.extend_from_slice(&picky_asn1_der::to_vec(&wrong_realm_error(Some(crealm))).unwrap());
+
+        message
+    }
+
+    // RFC 6806 §7: the client restarts the AS exchange at the referral realm.
+    #[test]
+    fn wrong_realm_reply_to_the_first_request_restarts_the_exchange_at_the_referral_realm() {
+        let mut client = fake_client();
+        let credentials = client.auth_identity.clone().unwrap();
+        let mut exchange = as_exchange();
+        exchange.step(&mut client, &credentials, &[]).unwrap();
+
+        let AsExchangeOutput::SendRequest(as_req, realm) = exchange
+            .step(&mut client, &credentials, &wrong_realm_reply("CORP.EXAMPLE.COM"))
+            .unwrap()
+        else {
+            panic!("the exchange must send the AS-REQ to the referral realm");
+        };
+
+        assert_eq!(realm, "CORP.EXAMPLE.COM");
+        assert_eq!(as_req.0.req_body.0.realm.0.0.as_utf8(), "CORP.EXAMPLE.COM");
+    }
+
+    #[test]
+    fn wrong_realm_reply_to_the_pre_authenticated_request_restarts_without_pre_authentication() {
+        use picky_krb::constants::types::PA_ENC_TIMESTAMP;
+
+        let mut client = fake_client();
+        let credentials = client.auth_identity.clone().unwrap();
+        let mut exchange = as_exchange();
+        exchange.step(&mut client, &credentials, &[]).unwrap();
+        exchange
+            .step(&mut client, &credentials, &preauth_required_error(18, "hint-salt"))
+            .unwrap();
+
+        let AsExchangeOutput::SendRequest(as_req, realm) = exchange
+            .step(&mut client, &credentials, &wrong_realm_reply("CORP.EXAMPLE.COM"))
+            .unwrap()
+        else {
+            panic!("the exchange must send the AS-REQ to the referral realm");
+        };
+
+        assert_eq!(realm, "CORP.EXAMPLE.COM");
+        let has_timestamp = as_req
+            .0
+            .padata
+            .0
+            .iter()
+            .flat_map(|padata| padata.0.0.iter())
+            .any(|pa_data| pa_data.padata_type.0.0 == PA_ENC_TIMESTAMP);
+        assert!(!has_timestamp);
+    }
+
+    #[test]
+    fn wrong_realm_without_referral_realm_fails() {
+        let mut exchange = as_exchange();
+
+        assert!(exchange.follow_client_referral(&wrong_realm_error(None)).is_err());
+    }
+
+    #[test]
+    fn wrong_realm_pointing_at_same_realm_fails() {
+        let mut exchange = as_exchange();
+
+        assert!(
+            exchange
+                .follow_client_referral(&wrong_realm_error(Some("example.com")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn referrals_are_limited() {
+        let mut exchange = as_exchange_for_realm("R0.EXAMPLE.COM", b"salt");
+
+        for hop in 1..=MAX_REFERRAL_HOPS {
+            exchange
+                .follow_client_referral(&wrong_realm_error(Some(&format!("R{hop}.EXAMPLE.COM"))))
+                .unwrap();
+        }
+
+        assert!(
+            exchange
+                .follow_client_referral(&wrong_realm_error(Some("LAST.EXAMPLE.COM")))
+                .is_err()
+        );
+    }
+
     // RFC 4120 §3.1.3: the KDC replies with the AS-REP right away if it does not require pre-authentication.
     // Without an ETYPE-INFO2 the salt is the default one of the realm of the reply, not the name the caller typed.
     #[test]
@@ -324,7 +564,7 @@ mod tests {
         let mut exchange = as_exchange_with_salt(b"EXAMPLEmyuser");
         assert!(matches!(
             exchange.step(&mut client, &credentials, &[]).unwrap(),
-            AsExchangeOutput::SendRequest(_)
+            AsExchangeOutput::SendRequest(..)
         ));
         let mut reply = vec![0, 0, 0, 0];
         reply.extend_from_slice(&as_rep_raw());
@@ -345,7 +585,7 @@ mod tests {
         let mut exchange = as_exchange();
         assert!(matches!(
             exchange.step(&mut client, &credentials, &[]).unwrap(),
-            AsExchangeOutput::SendRequest(_)
+            AsExchangeOutput::SendRequest(..)
         ));
 
         // The first four bytes are the length of the message.
@@ -434,7 +674,7 @@ mod tests {
         let mut exchange = as_exchange();
         exchange.step(&mut client, &credentials, &[]).unwrap();
 
-        let AsExchangeOutput::SendRequest(as_req) = exchange
+        let AsExchangeOutput::SendRequest(as_req, _) = exchange
             .step(&mut client, &credentials, &preauth_required_error(17, "hint-salt"))
             .unwrap()
         else {
