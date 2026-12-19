@@ -1588,7 +1588,12 @@ impl CredSspContext {
 
     fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
         let mut input = input.to_vec();
-        let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
+        let Some((signature, data)) = input.split_at_mut_checked(SIGNATURE_SIZE) else {
+            return Err(Error::new(
+                ErrorKind::InvalidToken,
+                "the encrypted message is shorter than its signature",
+            ));
+        };
         let mut buffers = vec![
             SecurityBufferRef::data_buf(data),
             SecurityBufferRef::token_buf(signature),
@@ -1633,9 +1638,11 @@ fn construct_error(e: &Error) -> NStatusCode {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use static_assertions::assert_impl_one;
 
-    use super::CredSspClient;
+    use super::{CredSspClient, CredSspContext, SspiContext};
+    use crate::ntlm::Ntlm;
 
     #[test]
     fn cred_sspi_client_is_send() {
@@ -1645,5 +1652,17 @@ mod tests {
     #[test]
     fn cred_sspi_client_is_sync() {
         assert_impl_one!(CredSspClient: Sync);
+    }
+
+    // oracle: spec MS-NLMP §2.2.2.9 (an NTLMSSP_MESSAGE_SIGNATURE is 16 bytes, so a shorter sealed message is malformed)
+    #[rstest]
+    #[case::empty(0)]
+    #[case::one_byte_short_of_a_signature(15)]
+    fn decrypt_message_rejects_a_message_shorter_than_its_signature(#[case] len: usize) {
+        let mut context = CredSspContext::new(SspiContext::Ntlm(Ntlm::new()));
+
+        let result = context.decrypt_message(&vec![0; len]);
+
+        assert!(result.is_err(), "a {len}-byte message must be rejected");
     }
 }
