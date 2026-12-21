@@ -82,6 +82,11 @@ impl AsExchange {
         }
     }
 
+    /// The realm the next (or last) AS-REQ is addressed to, after any client referrals.
+    pub(crate) fn realm(&self) -> &str {
+        &self.realm
+    }
+
     pub(crate) fn step(
         &mut self,
         client: &mut Kerberos,
@@ -264,6 +269,7 @@ impl AsExchange {
             self.salt = default_salt(&next_realm, cname).into_bytes();
         }
         self.realm = next_realm;
+        self.retried_skew = false;
 
         Ok(())
     }
