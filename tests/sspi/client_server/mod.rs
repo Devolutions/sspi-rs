@@ -99,3 +99,38 @@ fn test_rpc_request_encryption(client: &mut SspiContext, server: &mut SspiContex
     assert_eq!(message[1].data(), plaintext);
     assert_eq!(trailer[..], message[2].data()[..]);
 }
+
+/// Protects an RPC request and its response at the packet integrity level ([MS-RPCE] 3.3.1.5.2.2 with header
+/// signing): the segments stay in clear text and the signature goes in the token.
+fn test_rpc_signature(client: &mut SspiContext, server: &mut SspiContext) {
+    fn sign_and_verify(sender: &mut SspiContext, receiver: &mut SspiContext) {
+        let header = [
+            5, 0, 0, 3, 16, 0, 0, 0, 60, 1, 28, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let body = *b"RPC body protected for integrity";
+        let trailer = [10, 5, 0, 0, 0, 0, 0, 0];
+
+        let max_signature = sender.query_context_sizes().unwrap().max_signature;
+        let mut token = vec![0; usize::try_from(max_signature).unwrap()];
+        let (mut header_data, mut body_data, mut trailer_data) = (header, body, trailer);
+        let mut message = vec![
+            SecurityBufferRef::data_buf(&mut header_data)
+                .with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::data_buf(&mut body_data),
+            SecurityBufferRef::data_buf(&mut trailer_data)
+                .with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::token_buf(&mut token),
+        ];
+
+        sender.make_signature(0, &mut message, 0).unwrap();
+
+        assert_eq!(message[0].data(), header);
+        assert_eq!(message[1].data(), body);
+        assert_eq!(message[2].data(), trailer);
+
+        receiver.verify_signature(&mut message, 0).unwrap();
+    }
+
+    sign_and_verify(client, server);
+    sign_and_verify(server, client);
+}

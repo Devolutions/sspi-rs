@@ -67,8 +67,8 @@ pub const DEFAULT_ENCRYPTION_TYPE: CipherSuite = CipherSuite::Aes256CtsHmacSha19
 /// [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550)
 /// The RRC field is 12 if no encryption is requested or 28 if encryption is requested
 pub const RRC: u16 = 28;
-// wrap token header len
-pub const MAX_SIGNATURE: u8 = 16;
+/// Length of an AES MIC token, the output of `make_signature`: the 16-octet header and a 12-octet checksum.
+pub const MAX_SIGNATURE: u8 = 28;
 /// Required `TOKEN` buffer length during data encryption (`encrypt_message` method call).
 ///
 /// **Note**: Actual security trailer len is `SECURITY_TRAILER` + `EC`. The `EC` field is negotiated
@@ -821,23 +821,82 @@ impl Sspi for Kerberos {
         }))
     }
 
+    /// Computes an RFC 4121 MIC token (GSS_GetMICEx, [MS-KILE] 3.4.5.6) over the `Data` buffers and writes it
+    /// into the `Token` buffer.
+    ///
+    /// All `Data` buffers are signed, in order, whatever their flags: the caller passes only the segments it wants
+    /// covered, as [MS-RPCE] 3.3.1.5.2.2 does for packet integrity. DCE style does not change AES MIC tokens.
+    /// The sequence number comes from the context, shared with `encrypt_message`; `sequence_number` is ignored.
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn make_signature(
         &mut self,
         _flags: u32,
-        _message: &mut [SecurityBufferRef<'_>],
+        message: &mut [SecurityBufferRef<'_>],
         _sequence_number: u32,
     ) -> Result<()> {
-        Err(Error::new(
-            ErrorKind::UnsupportedFunction,
-            "make_signature is not supported. use encrypt_message to sign messages instead",
-        ))
+        let aes_size = self.mic_aes_size()?;
+        let data = signed_data(message);
+        // Fail before a sequence number is used up.
+        SecurityBufferRef::find_buffer(message, BufferType::Token)?;
+
+        let seq_number = self.next_seq_number();
+        let key = get_encryption_key(&self.encryption_params)?;
+        let token = utils::generate_mic_token(self.is_client(), u64::from(seq_number), data, key, &aes_size)?;
+
+        SecurityBufferRef::find_buffer_mut(message, BufferType::Token)?.write_data(&token)
     }
 
-    fn verify_signature(&mut self, _message: &mut [SecurityBufferRef<'_>], _sequence_number: u32) -> Result<u32> {
-        Err(Error::new(
-            ErrorKind::UnsupportedFunction,
-            "verify_signature is not supported. use decrypt_message to verify signatures instead",
-        ))
+    /// Verifies an RFC 4121 MIC token (GSS_VerifyMICEx, [MS-KILE] 3.4.5.7) from the `Token` buffer against the
+    /// `Data` buffers, signed as [`Kerberos::make_signature`] signs them.
+    ///
+    /// Like `decrypt_message`, it does not check the sequence number: RFC 4121 leaves that to the caller.
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
+    fn verify_signature(&mut self, message: &mut [SecurityBufferRef<'_>], _sequence_number: u32) -> Result<u32> {
+        self.mic_aes_size()?;
+        let data = signed_data(message);
+        let token = SecurityBufferRef::find_buffer(message, BufferType::Token)?;
+
+        utils::validate_mic_token(self.is_client(), false, 0, token.data(), &self.encryption_params, &data)?;
+
+        Ok(0)
+    }
+}
+
+/// Concatenates the `Data` buffers, in order, as the data a MIC token covers.
+fn signed_data(message: &[SecurityBufferRef<'_>]) -> Vec<u8> {
+    SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(Vec::new(), |mut acc, buffer| {
+        acc.extend_from_slice(buffer.data());
+        acc
+    })
+}
+
+impl Kerberos {
+    /// Checks that the context can sign messages and returns the AES size of its key.
+    fn mic_aes_size(&self) -> Result<AesSize> {
+        if !matches!(self.state, KerberosState::Final) {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                format!("Kerberos context is not established: current state: {:?}", self.state),
+            ));
+        }
+
+        if self.remote_guard.is_some() {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "message signatures are not supported on a remote credential guard context",
+            ));
+        }
+
+        // The MIC token checksum is the AES-SHA1 keyed HMAC, which is only defined for the AES cipher suites.
+        self.encryption_params
+            .active_key_aes_size()
+            .or_else(|| self.encryption_params.aes_size())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::UnsupportedFunction,
+                    "message signatures are only supported for AES cipher suites",
+                )
+            })
     }
 }
 

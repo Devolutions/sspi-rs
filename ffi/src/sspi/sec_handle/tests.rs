@@ -1402,7 +1402,7 @@ fn query_context_attributes_sizes() {
             sizes.cb_block_size,
             sizes.cb_security_trailer
         ),
-        (sspi::kerberos::PACKAGE_INFO.max_token_len, 16, 0, 60)
+        (sspi::kerberos::PACKAGE_INFO.max_token_len, 28, 0, 60)
     );
     assert_eq!(unsafe { DeleteSecurityContext(&mut kerberos_client_context) }, 0);
 

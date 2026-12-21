@@ -494,3 +494,157 @@ mod sealed_wrap_rotation {
         assert_eq!(error.error_type, ErrorKind::MessageAltered);
     }
 }
+
+mod message_signature {
+    use picky_krb::constants::key_usages::{ACCEPTOR_SIGN, INITIATOR_SIGN};
+    use picky_krb::crypto::CipherSuite;
+    use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
+    use secrecy::ExposeSecret as _;
+
+    use crate::kerberos::{Kerberos, test_data};
+    use crate::{EncryptionFlags, ErrorKind, Result, SecurityBufferFlags, SecurityBufferRef, Sspi};
+
+    const HEADER: &[u8] = b"rpc header";
+    const BODY: &[u8] = b"rpc body signed for integrity";
+    const TRAILER: &[u8] = b"trailer";
+
+    fn sign(sender: &mut Kerberos) -> Vec<u8> {
+        let (mut header, mut body, mut trailer) = (HEADER.to_vec(), BODY.to_vec(), TRAILER.to_vec());
+        let mut token = vec![0; 1024];
+        let mut message = [
+            SecurityBufferRef::data_buf(&mut header).with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::data_buf(&mut body),
+            SecurityBufferRef::data_buf(&mut trailer).with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::token_buf(&mut token),
+        ];
+
+        sender.make_signature(0, &mut message, 0).unwrap();
+
+        assert_eq!(message[0].data(), HEADER);
+        assert_eq!(message[1].data(), BODY);
+        assert_eq!(message[2].data(), TRAILER);
+        message[3].data().to_vec()
+    }
+
+    fn verify(receiver: &mut Kerberos, body: &[u8], token: &[u8]) -> Result<u32> {
+        let (mut header, mut body, mut trailer) = (HEADER.to_vec(), body.to_vec(), TRAILER.to_vec());
+        let mut token = token.to_vec();
+        let mut message = [
+            SecurityBufferRef::data_buf(&mut header).with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::data_buf(&mut body),
+            SecurityBufferRef::data_buf(&mut trailer).with_flags(SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM),
+            SecurityBufferRef::token_buf(&mut token),
+        ];
+
+        receiver.verify_signature(&mut message, 0)
+    }
+
+    #[test]
+    fn client_signature_is_an_rfc4121_mic_token_over_all_data_buffers() {
+        let mut client = test_data::fake_client();
+        let seq_number = u64::from(client.seq_number) + 1;
+        let key = client.encryption_params.sub_session_key.clone().unwrap();
+
+        let token = sign(&mut client);
+
+        // oracle: RFC 4121 4.2.6.1 MIC token header (TOK_ID 04 04, flags AcceptorSubkey, filler, big-endian
+        // SND_SEQ) and 4.2.4 checksum over the data followed by the header, with the initiator sign key usage.
+        let mut header = vec![0x04, 0x04, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff];
+        header.extend_from_slice(&seq_number.to_be_bytes());
+        let mut signed = [HEADER, BODY, TRAILER].concat();
+        signed.extend_from_slice(&header);
+        let checksum = checksum_sha_aes(key.expose_secret(), INITIATOR_SIGN, &signed, &AesSize::Aes256).unwrap();
+
+        assert_eq!(token, [header, checksum].concat());
+    }
+
+    #[test]
+    fn signatures_verify_in_both_directions() {
+        let mut client = test_data::fake_client();
+        let mut server = test_data::fake_server();
+
+        let request = sign(&mut client);
+        assert_eq!(verify(&mut server, BODY, &request).unwrap(), 0);
+
+        let response = sign(&mut server);
+        let key = server.encryption_params.sub_session_key.clone().unwrap();
+        let mut signed = [HEADER, BODY, TRAILER].concat();
+        signed.extend_from_slice(&response[..16]);
+        // oracle: RFC 4121 2: the acceptor signs with KG-USAGE-ACCEPTOR-SIGN and sets SentByAcceptor.
+        assert_eq!(response[2], 0x05);
+        assert_eq!(
+            response[16..],
+            checksum_sha_aes(key.expose_secret(), ACCEPTOR_SIGN, &signed, &AesSize::Aes256).unwrap()
+        );
+        assert_eq!(verify(&mut client, BODY, &response).unwrap(), 0);
+    }
+
+    #[test]
+    fn signature_fits_in_max_signature() {
+        let mut client = test_data::fake_client();
+
+        let token = sign(&mut client);
+
+        let max_signature = client.query_context_sizes().unwrap().max_signature;
+        assert_eq!(token.len(), usize::try_from(max_signature).unwrap());
+    }
+
+    #[test]
+    fn altered_body_is_rejected() {
+        let mut client = test_data::fake_client();
+        let mut server = test_data::fake_server();
+        let token = sign(&mut client);
+
+        let mut body = BODY.to_vec();
+        body[0] ^= 0x01;
+
+        assert_eq!(
+            verify(&mut server, &body, &token).unwrap_err().error_type,
+            ErrorKind::MessageAltered
+        );
+    }
+
+    #[test]
+    fn reflected_signature_is_rejected() {
+        let mut client = test_data::fake_client();
+        let token = sign(&mut client);
+
+        assert_eq!(
+            verify(&mut client, BODY, &token).unwrap_err().error_type,
+            ErrorKind::InvalidToken
+        );
+    }
+
+    #[test]
+    fn wrap_token_is_not_accepted_as_a_signature() {
+        let mut client = test_data::fake_client();
+        let mut server = test_data::fake_server();
+        let mut body = BODY.to_vec();
+        let mut token = vec![0; 1024];
+        let mut message = [
+            SecurityBufferRef::token_buf(&mut token),
+            SecurityBufferRef::data_buf(&mut body),
+        ];
+        client.encrypt_message(EncryptionFlags::empty(), &mut message).unwrap();
+        let wrap_token = message[0].data().to_vec();
+
+        assert!(verify(&mut server, BODY, &wrap_token).is_err());
+    }
+
+    #[test]
+    fn signatures_need_an_aes_key() {
+        let mut client = test_data::fake_client();
+        client.encryption_params.encryption_type = Some(CipherSuite::Des3CbcSha1Kd);
+        client.encryption_params.sub_session_key = Some(vec![0x11; 24].into());
+        let mut body = BODY.to_vec();
+        let mut token = vec![0; 1024];
+        let mut message = [
+            SecurityBufferRef::data_buf(&mut body),
+            SecurityBufferRef::token_buf(&mut token),
+        ];
+
+        let error = client.make_signature(0, &mut message, 0).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
+    }
+}

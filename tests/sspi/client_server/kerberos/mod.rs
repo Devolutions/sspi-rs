@@ -40,7 +40,9 @@ use crate::client_server::kerberos::kdc::{
     CLIENT_COMPUTER_NAME, KDC_URL, KdcMock, MAX_TIME_SKEW, PasswordCreds, SERVER_COMPUTER_NAME, UserName, Validators,
 };
 use crate::client_server::kerberos::network_client::{FailedNetworkClientMock, NetworkClientMock};
-use crate::client_server::{test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
+use crate::client_server::{
+    test_encryption, test_rpc_request_encryption, test_rpc_signature, test_stream_buffer_encryption,
+};
 
 /// Represents a Kerberos environment:
 /// * user and services keys;
@@ -252,6 +254,7 @@ fn run_kerberos(
             test_encryption(client, server);
             test_stream_buffer_encryption(client, server);
             test_rpc_request_encryption(client, server);
+            test_rpc_signature(client, server);
             return;
         }
 
@@ -624,6 +627,7 @@ fn kerberos_auth_recovers_from_kdc_clock_skew() {
         test_encryption(&mut client, &mut server);
         test_stream_buffer_encryption(&mut client, &mut server);
         test_rpc_request_encryption(&mut client, &mut server);
+        test_rpc_signature(&mut client, &mut server);
         assert_eq!(as_requests.load(Ordering::SeqCst), 3);
     }
 }
@@ -1878,5 +1882,6 @@ mod salt_regressions {
         test_encryption(&mut client, &mut server);
         test_stream_buffer_encryption(&mut client, &mut server);
         test_rpc_request_encryption(&mut client, &mut server);
+        test_rpc_signature(&mut client, &mut server);
     }
 }
