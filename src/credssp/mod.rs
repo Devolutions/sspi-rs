@@ -20,7 +20,7 @@ use crate::generator::{
     Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
-use crate::kerberos::{self, Kerberos};
+use crate::kerberos::{self, ClientPrincipal, Kerberos};
 use crate::network_client::NetworkClient;
 use crate::ntlm::{self, Ntlm, NtlmConfig, SIGNATURE_SIZE};
 use crate::pku2u::{self, Pku2u, Pku2uConfig};
@@ -595,6 +595,7 @@ pub struct CredSspServer<C: CredentialsProxy<AuthenticationData = AuthIdentity>>
     credentials_handle: Option<CredentialsBuffers>,
     ts_request_version: u32,
     context_config: Option<ServerMode>,
+    authorizes_kerberos_externally: bool,
 }
 
 impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServer<C> {
@@ -607,6 +608,7 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             credentials_handle: None,
             ts_request_version: TS_REQUEST_VERSION,
             context_config: Some(client_mode),
+            authorizes_kerberos_externally: false,
         })
     }
 
@@ -624,7 +626,60 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             credentials_handle: None,
             ts_request_version,
             context_config: Some(client_mode),
+            authorizes_kerberos_externally: false,
         })
+    }
+
+    /// Leaves the authorization of the clients that Kerberos authenticates to the caller.
+    ///
+    /// By default, a Kerberos client must be found among the credentials under its UPN `user@realm`, so the server
+    /// must know the realms of its Kerberos clients in advance.
+    /// With this setting, a Kerberos client is not looked up: any principal that presents a valid ticket for the
+    /// service is accepted, including principals of other realms, and the caller must authorize
+    /// [`CredSspServer::client_principal`] once [`CredSspServer::process`] returns [`ServerState::Finished`].
+    /// NTLM clients are still checked against the credentials.
+    ///
+    /// It applies to [`ServerMode::Negotiate`] only (see [`Negotiate::new_server_authorizing_kerberos_externally`]).
+    #[must_use]
+    pub fn authorizing_kerberos_externally(mut self) -> Self {
+        self.authorizes_kerberos_externally = true;
+
+        self
+    }
+
+    /// Returns the Kerberos principal of the authenticated client, as named by its ticket.
+    ///
+    /// `None` until [`CredSspServer::process`] returns [`ServerState::Finished`], and when the client did not
+    /// authenticate with Kerberos.
+    pub fn client_principal(&self) -> Option<&ClientPrincipal> {
+        if self.state != CredSspState::Final {
+            return None;
+        }
+
+        self.context.as_ref()?.sspi_context.client_principal()
+    }
+
+    /// Returns the name of the authenticated client: the name the client sent for NTLM, and for Kerberos the name
+    /// of [`Sspi::query_context_names`], a UPN with the realm in lower case.
+    ///
+    /// Authorize a Kerberos client on [`CredSspServer::client_principal`], which keeps the case and the name
+    /// components of the ticket.
+    ///
+    /// It fails with [`ErrorKind::OutOfSequence`] until [`CredSspServer::process`] returns
+    /// [`ServerState::Finished`].
+    pub fn client_name(&mut self) -> crate::Result<Username> {
+        let context = self
+            .context
+            .as_mut()
+            .filter(|_| self.state == CredSspState::Final)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::OutOfSequence,
+                    "the client name is known once the CredSSP server has finished",
+                )
+            })?;
+
+        Ok(context.sspi_context.query_context_names()?.username)
     }
 
     fn exchange_pub_key_auth(
@@ -674,12 +729,15 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                 .expect("CredSsp client mode should never be empty")
             {
                 ServerMode::Negotiate(neg_config) => {
+                    let auth_data = try_cred_ssp_server!(self.credentials.auth_data(), ts_request);
+                    let negotiate = if self.authorizes_kerberos_externally {
+                        Negotiate::new_server_authorizing_kerberos_externally(neg_config, auth_data)
+                    } else {
+                        Negotiate::new_server(neg_config, auth_data)
+                    };
+
                     Some(CredSspContext::new(SspiContext::Negotiate(try_cred_ssp_server!(
-                        Negotiate::new_server(
-                            neg_config,
-                            try_cred_ssp_server!(self.credentials.auth_data(), ts_request)
-                        ),
-                        ts_request
+                        negotiate, ts_request
                     ))))
                 }
                 ServerMode::Ntlm(ntlm) => Some(CredSspContext::new(SspiContext::Ntlm(Ntlm::with_config(ntlm)))),
@@ -731,13 +789,15 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                     ts_request
                 );
 
-                self.state = CredSspState::Final;
-
                 let auth_identity = try_cred_ssp_server!(
                     AuthIdentity::try_from(read_credentials.into_auth_identity().unwrap())
                         .map_err(|e| Error::new(ErrorKind::InvalidParameter, e)),
                     ts_request
                 );
+
+                // UNTESTED: the state becomes `Final` only when `process` returns `Finished`, since `client_principal`
+                // and `client_name` tell who authenticated from then on. Keep every fallible step above this line.
+                self.state = CredSspState::Final;
 
                 Ok(ServerState::Finished(auth_identity))
             }
@@ -770,25 +830,31 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                         status: SecurityStatus::CompleteNeeded | SecurityStatus::Ok,
                         ..
                     } => {
-                        let ContextNames { username } = try_cred_ssp_server!(
-                            self.context.as_mut().unwrap().sspi_context.query_context_names(),
-                            ts_request
-                        );
-                        let candidates = try_cred_ssp_server!(
-                            self.credentials
-                                .auth_data_candidates_by_user(&username)
-                                .map_err(|e| Error::new(ErrorKind::LogonDenied, e.to_string())),
-                            ts_request
-                        );
-                        let cred_candidates = candidates.into_iter().map(Credentials::AuthIdentity).collect();
-                        try_cred_ssp_server!(
-                            self.context
-                                .as_mut()
-                                .unwrap()
-                                .sspi_context
-                                .custom_set_auth_identities(cred_candidates),
-                            ts_request
-                        );
+                        // The caller authorizes a Kerberos client from its principal, so it is not looked up.
+                        let kerberos_authorized_externally = self.authorizes_kerberos_externally
+                            && self.context.as_ref().unwrap().sspi_context.client_principal().is_some();
+
+                        if !kerberos_authorized_externally {
+                            let ContextNames { username } = try_cred_ssp_server!(
+                                self.context.as_mut().unwrap().sspi_context.query_context_names(),
+                                ts_request
+                            );
+                            let candidates = try_cred_ssp_server!(
+                                self.credentials
+                                    .auth_data_candidates_by_user(&username)
+                                    .map_err(|e| Error::new(ErrorKind::LogonDenied, e.to_string())),
+                                ts_request
+                            );
+                            let cred_candidates = candidates.into_iter().map(Credentials::AuthIdentity).collect();
+                            try_cred_ssp_server!(
+                                self.context
+                                    .as_mut()
+                                    .unwrap()
+                                    .sspi_context
+                                    .custom_set_auth_identities(cred_candidates),
+                                ts_request
+                            );
+                        }
 
                         try_cred_ssp_server!(
                             self.context.as_mut().unwrap().sspi_context.complete_auth_token(&mut []),
@@ -882,6 +948,17 @@ pub enum SspiContext {
 }
 
 impl SspiContext {
+    /// Returns the Kerberos principal of the client authenticated by a server context.
+    ///
+    /// See [`Negotiate::client_principal`] and [`Kerberos::client_principal`]; `None` for other packages.
+    pub fn client_principal(&self) -> Option<&ClientPrincipal> {
+        match self {
+            SspiContext::Negotiate(negotiate) => negotiate.client_principal(),
+            SspiContext::Kerberos(kerberos) => kerberos.client_principal(),
+            _ => None,
+        }
+    }
+
     pub fn package_name(&self) -> &str {
         match self {
             SspiContext::Ntlm(_) => ntlm::PKG_NAME,

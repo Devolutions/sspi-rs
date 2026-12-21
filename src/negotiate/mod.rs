@@ -225,7 +225,8 @@ pub struct Negotiate {
     mic_needed: bool,
     /// The acceptor selected the initiator's first mechanism, so its `mechListMIC` is optional (RFC 4178 section 5).
     first_mech_selected: bool,
-    /// The caller authorizes the clients that Kerberos authenticates, so there is no identity to look for.
+    /// The caller authorizes the clients that Kerberos authenticates, so a Kerberos client need not be among the
+    /// identities of the acceptor.
     authorizes_externally: bool,
     /// Remote Credential Guard: Kerberos is the only allowed mechanism and the `mechListMIC` is mandatory.
     remote_guard: bool,
@@ -294,7 +295,21 @@ impl Negotiate {
     /// other realms, so the caller must authorize [`Negotiate::client_principal`] itself.
     /// It is meant for an acceptor that holds only a keytab.
     pub fn new_server_authorizing_externally(config: NegotiateConfig) -> Result<Self> {
-        let mut negotiate = Self::new(config, NegotiateMode::Server(Vec::new()))?;
+        Self::new_server_authorizing_kerberos_externally(config, Vec::new())
+    }
+
+    /// Creates a server that checks NTLM clients against `auth_data` and does not authorize the clients it
+    /// authenticates with Kerberos.
+    ///
+    /// A Kerberos client listed in `auth_data` is handled as by [`Negotiate::new_server`].
+    /// Any other principal that presents a valid ticket for the service is accepted, including principals of other
+    /// realms, so the caller must authorize [`Negotiate::client_principal`] itself.
+    /// It is meant for an acceptor that knows its NTLM accounts but not the realms of its Kerberos clients.
+    pub fn new_server_authorizing_kerberos_externally(
+        config: NegotiateConfig,
+        auth_data: Vec<AuthIdentity>,
+    ) -> Result<Self> {
+        let mut negotiate = Self::new(config, NegotiateMode::Server(auth_data))?;
         negotiate.authorizes_externally = true;
 
         Ok(negotiate)
@@ -1203,6 +1218,14 @@ mod u2u_tests {
     #[test]
     fn an_acceptor_that_authorizes_externally_does_not_need_an_identity() {
         let mut negotiate = kerberos_acceptor(Vec::new(), keytab());
+        negotiate.authorizes_externally = true;
+
+        assert!(negotiate.set_auth_identity().is_ok());
+    }
+
+    #[test]
+    fn an_acceptor_that_authorizes_kerberos_externally_accepts_a_user_missing_from_its_identities() {
+        let mut negotiate = kerberos_acceptor(vec![identity("someone-else")], keytab());
         negotiate.authorizes_externally = true;
 
         assert!(negotiate.set_auth_identity().is_ok());

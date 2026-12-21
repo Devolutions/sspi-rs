@@ -1,5 +1,5 @@
-use std::mem;
 use std::sync::{Arc, Mutex};
+use std::{io, mem};
 
 use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, IntegerAsn1};
@@ -11,7 +11,8 @@ use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenT
 use picky_krb::messages::TgsReq;
 use secrecy::{ExposeSecret, SecretString};
 use sspi::credssp::{
-    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, ServerMode, ServerState, TsRequest,
+    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, CredentialsProxy, ServerMode, ServerState,
+    TsRequest,
 };
 use sspi::kerberos::ServerProperties;
 use sspi::log_capture::LogCapture;
@@ -199,6 +200,249 @@ fn credssp_kerberos() {
     run_credssp(&mut client, &mut server, &identity_1, &mut network_client);
 }
 
+/// Credentials of a CredSSP server that knows only the listed identities.
+struct IdentityList(Vec<AuthIdentity>);
+
+impl CredentialsProxy for IdentityList {
+    type AuthenticationData = AuthIdentity;
+
+    fn auth_data_by_user(&mut self, username: &Username) -> io::Result<AuthIdentity> {
+        self.0
+            .iter()
+            .find(|identity| identity.username.eq_ignore_ascii_case(username))
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown user"))
+    }
+
+    fn auth_data(&mut self) -> io::Result<Vec<AuthIdentity>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn ntlm_identity() -> AuthIdentity {
+    AuthIdentity {
+        username: Username::new_down_level_logon_name("ntlm_user", "EXAMPLE").unwrap(),
+        password: SecretString::from("ntlm_password"),
+    }
+}
+
+/// The identities of a server that does not know the realm of the Kerberos client: an NTLM account, and the account
+/// of the Kerberos client in other realms.
+fn identities_without_the_kerberos_realm(kerberos_identity: &AuthIdentity) -> Vec<AuthIdentity> {
+    let account_name = kerberos_identity.username.account_name();
+    let in_domain = |username| AuthIdentity {
+        username,
+        password: kerberos_identity.password.clone(),
+    };
+
+    vec![
+        ntlm_identity(),
+        in_domain(Username::new_upn(account_name, "other.example").unwrap()),
+        in_domain(Username::new_down_level_logon_name(account_name, "OTHER").unwrap()),
+    ]
+}
+
+/// A Negotiate CredSSP server that accepts Kerberos and NTLM.
+fn kerberos_and_ntlm_server(
+    credentials: &Credentials,
+    target_service_name: PrincipalName,
+    identities: Vec<AuthIdentity>,
+) -> CredSspServer<IdentityList> {
+    CredSspServer::new(
+        PUBLIC_KEY.to_vec(),
+        IdentityList(identities),
+        ServerMode::Negotiate(NegotiateConfig::new(
+            Box::new(kerberos_server_config(credentials, target_service_name)),
+            Some(String::from("kerberos,ntlm")),
+            SERVER_COMPUTER_NAME.into(),
+        )),
+    )
+    .unwrap()
+}
+
+fn kerberos_client(credentials: Credentials, target_name: String) -> CredSspClient {
+    CredSspClient::new(
+        PUBLIC_KEY.to_vec(),
+        credentials,
+        CredSspMode::WithCredentials,
+        ClientMode::Negotiate(NegotiateConfig::new(
+            Box::new(KerberosConfig::new(
+                KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+                CLIENT_COMPUTER_NAME.into(),
+            )),
+            Some(String::from("kerberos,!ntlm")),
+            CLIENT_COMPUTER_NAME.into(),
+        )),
+        target_name,
+    )
+    .unwrap()
+}
+
+fn ntlm_client(identity: AuthIdentity) -> CredSspClient {
+    CredSspClient::new(
+        PUBLIC_KEY.to_vec(),
+        Credentials::AuthIdentity(identity),
+        CredSspMode::WithCredentials,
+        ClientMode::Negotiate(NegotiateConfig::new(
+            Box::new(NtlmConfig {
+                client_computer_name: Some(CLIENT_COMPUTER_NAME.to_owned()),
+            }),
+            Some(String::from("ntlm,!kerberos,!pku2u")),
+            CLIENT_COMPUTER_NAME.into(),
+        )),
+        TARGET_NAME.to_owned(),
+    )
+    .unwrap()
+}
+
+/// Runs a CredSSP exchange and returns the credentials the server received, or the error of the server.
+///
+/// Checks that the server tells who authenticated only once it has finished.
+fn run_credssp_until_finished(
+    client: &mut CredSspClient,
+    server: &mut CredSspServer<IdentityList>,
+    network_client: &mut dyn NetworkClient,
+) -> sspi::Result<AuthIdentity> {
+    let mut ts_request = TsRequest::default();
+
+    for _ in 0..5 {
+        ts_request = match client
+            .process(mem::take(&mut ts_request))
+            .resolve_with_client(network_client)
+            .unwrap()
+        {
+            ClientState::ReplyNeeded(ts_request) | ClientState::FinalMessage(ts_request) => ts_request,
+        };
+
+        let state = server.process(ts_request).resolve_with_client(network_client);
+        if !matches!(state, Ok(ServerState::Finished(_))) {
+            assert!(server.client_principal().is_none());
+            assert_eq!(server.client_name().unwrap_err().error_type, ErrorKind::OutOfSequence);
+        }
+
+        match state.map_err(|error| error.error)? {
+            ServerState::ReplyNeeded(server_ts_request) => ts_request = server_ts_request,
+            ServerState::Finished(delegated) => return Ok(delegated),
+        }
+    }
+
+    panic!("CredSSP authentication should not exceed 5 steps")
+}
+
+#[test]
+fn credssp_server_authorizing_kerberos_externally_accepts_a_client_of_an_unlisted_realm() {
+    let KrbEnvironment {
+        realm,
+        credentials,
+        keys,
+        users,
+        target_name,
+        target_service_name,
+    } = init_krb_environment();
+    let identity = credentials.to_auth_identity().unwrap();
+    let account_name = identity.username.account_name().to_owned();
+
+    let mut network_client = NetworkClientMock {
+        kdc: KdcMock::new(realm.clone(), keys, users, Validators::default()),
+    };
+    let mut client = kerberos_client(credentials.clone(), target_name);
+    let mut server = kerberos_and_ntlm_server(
+        &credentials,
+        target_service_name,
+        identities_without_the_kerberos_realm(&identity),
+    )
+    .authorizing_kerberos_externally();
+
+    let delegated = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap();
+
+    assert_eq!(delegated.username, identity.username);
+    let principal = server.client_principal().unwrap();
+    assert_eq!(principal.components(), [account_name.as_str()]);
+    assert_eq!(principal.realm(), realm);
+    assert_eq!(
+        server.client_name().unwrap(),
+        Username::new_upn(&account_name, &realm.to_ascii_lowercase()).unwrap()
+    );
+}
+
+#[test]
+fn credssp_server_refuses_a_kerberos_client_of_an_unlisted_realm_by_default() {
+    let KrbEnvironment {
+        realm,
+        credentials,
+        keys,
+        users,
+        target_name,
+        target_service_name,
+    } = init_krb_environment();
+    let identity = credentials.to_auth_identity().unwrap();
+
+    let mut network_client = NetworkClientMock {
+        kdc: KdcMock::new(realm, keys, users, Validators::default()),
+    };
+    let mut client = kerberos_client(credentials.clone(), target_name);
+    let mut server = kerberos_and_ntlm_server(
+        &credentials,
+        target_service_name,
+        identities_without_the_kerberos_realm(&identity),
+    );
+
+    let error = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::NoCredentials);
+}
+
+#[test]
+fn credssp_server_authorizing_kerberos_externally_authenticates_a_listed_ntlm_client() {
+    let KrbEnvironment {
+        credentials,
+        target_service_name,
+        ..
+    } = init_krb_environment();
+    let identity = credentials.to_auth_identity().unwrap();
+
+    let mut network_client = NetworkClientMock { kdc: KdcMock::empty() };
+    let mut client = ntlm_client(ntlm_identity());
+    let mut server = kerberos_and_ntlm_server(
+        &credentials,
+        target_service_name,
+        identities_without_the_kerberos_realm(&identity),
+    )
+    .authorizing_kerberos_externally();
+
+    let delegated = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap();
+
+    assert_eq!(delegated.username, ntlm_identity().username);
+    assert!(server.client_principal().is_none());
+    assert_eq!(server.client_name().unwrap(), ntlm_identity().username);
+}
+
+#[test]
+fn credssp_server_authorizing_kerberos_externally_refuses_an_ntlm_client_with_a_wrong_password() {
+    let KrbEnvironment {
+        credentials,
+        target_service_name,
+        ..
+    } = init_krb_environment();
+    let identity = credentials.to_auth_identity().unwrap();
+
+    let mut network_client = NetworkClientMock { kdc: KdcMock::empty() };
+    let mut client = ntlm_client(AuthIdentity {
+        password: SecretString::from("wrong_password"),
+        ..ntlm_identity()
+    });
+    let mut server = kerberos_and_ntlm_server(
+        &credentials,
+        target_service_name,
+        identities_without_the_kerberos_realm(&identity),
+    )
+    .authorizing_kerberos_externally();
+
+    let error = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::LogonDenied);
+}
+
 const MS_KRB5_OID: &str = "1.2.840.48018.1.2.2";
 const KRB5_OID: &str = "1.2.840.113554.1.2.2";
 
@@ -241,7 +485,7 @@ fn record_tgs_requests(requests: Arc<Mutex<Vec<RecordedTgsReq>>>) -> Validators 
     }
 }
 
-fn remote_guard_server(credentials: &Credentials, target_service_name: PrincipalName) -> KerberosServerConfig {
+fn kerberos_server_config(credentials: &Credentials, target_service_name: PrincipalName) -> KerberosServerConfig {
     KerberosServerConfig {
         kerberos_config: KerberosConfig::new(
             KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
@@ -333,7 +577,7 @@ fn run_credssp_remote_guard_kerberos(ntlm: Option<Option<NtlmRedirectionNames>>)
         PUBLIC_KEY.to_vec(),
         CredentialsProxyImpl::new(&server_identity),
         ServerMode::Negotiate(NegotiateConfig::new(
-            Box::new(remote_guard_server(&credentials, target_service_name)),
+            Box::new(kerberos_server_config(&credentials, target_service_name)),
             Some(String::from("kerberos,!ntlm")),
             SERVER_COMPUTER_NAME.into(),
         )),
@@ -478,7 +722,7 @@ fn credssp_kerberos_replay_and_sequence_flags_are_remote_guard_only() {
             PUBLIC_KEY.to_vec(),
             CredentialsProxyImpl::new(&server_identity),
             ServerMode::Negotiate(NegotiateConfig::new(
-                Box::new(remote_guard_server(&credentials, target_service_name)),
+                Box::new(kerberos_server_config(&credentials, target_service_name)),
                 Some("kerberos,!ntlm".to_owned()),
                 SERVER_COMPUTER_NAME.into(),
             )),
@@ -943,7 +1187,7 @@ fn inspecting_environment() -> (
     let request_body = Arc::new(Mutex::new(Vec::new()));
     let captured_body = Arc::clone(&request_body);
     let decrypt_tgt = tgt_key.clone();
-    let mut server = remote_guard_server(&credentials, target_service_name);
+    let mut server = kerberos_server_config(&credentials, target_service_name);
     server.server_properties.ticket_decryption_key = Some(service_key.into());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let record = record_tgs_requests(Arc::clone(&requests));
