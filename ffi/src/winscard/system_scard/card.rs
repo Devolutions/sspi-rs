@@ -265,15 +265,14 @@ impl WinScard for SystemScard {
 
         atr.truncate(atr_len.try_into()?);
 
+        let protocol = protocol_from_native(protocol)?;
         let status = Status {
             readers,
             #[cfg(not(target_os = "windows"))]
-            state: crate::winscard::pcsc_lite::State::from_bits(state)
-                .unwrap_or(crate::winscard::pcsc_lite::State::Specific)
-                .into(),
+            state: crate::winscard::pcsc_lite::pcsc_lite_state_to_win_scard(state, protocol),
             #[cfg(target_os = "windows")]
             state: state.try_into()?,
-            protocol: protocol_from_native(protocol)?,
+            protocol,
             atr: atr.into(),
         };
 
@@ -555,10 +554,11 @@ mod tests {
 #[cfg(all(test, not(target_os = "windows")))]
 mod fake_api_tests {
     use ffi_types::{LpByte, LpStr};
-    use winscard::winscard::{Protocol, ReaderAction, ShareMode, WinScard};
+    use rstest::rstest;
+    use winscard::winscard::{Protocol, ReaderAction, ShareMode, State, WinScard};
 
     use super::SystemScard;
-    use crate::winscard::pcsc_lite::functions::{PcscLiteApiFunctionTable, SCardReconnectFn};
+    use crate::winscard::pcsc_lite::functions::{PcscLiteApiFunctionTable, SCardReconnectFn, SCardStatusFn};
     use crate::winscard::pcsc_lite::{Dword, LpDword, ScardHandle, ScardStatus};
     use crate::winscard::system_scard::test_support::fake_api;
 
@@ -605,8 +605,8 @@ mod fake_api_tests {
         0
     }
 
-    /// Reports `SCARD_PROTOCOL_RAW` (0x4) with an empty reader name and an empty ATR.
-    unsafe extern "system" fn status_with_raw(
+    /// Reports `STATE` and `PROTOCOL` with an empty reader name and an empty ATR.
+    unsafe extern "system" fn status_reporting<const STATE: Dword, const PROTOCOL: Dword>(
         _: ScardHandle,
         _: LpStr,
         reader_name_len: LpDword,
@@ -618,11 +618,9 @@ mod fake_api_tests {
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
         unsafe { reader_name_len.write(0) };
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
-        unsafe {
-            state.write(0x40 /* SCARD_SPECIFIC */)
-        };
+        unsafe { state.write(STATE) };
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
-        unsafe { protocol.write(0x4) };
+        unsafe { protocol.write(PROTOCOL) };
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
         unsafe { atr_len.write(0) };
         0
@@ -648,6 +646,15 @@ mod fake_api_tests {
         };
 
         SystemScard::new(1, Protocol::T0, 1, api).unwrap()
+    }
+
+    fn card_with_status(status: SCardStatusFn) -> SystemScard {
+        let api = PcscLiteApiFunctionTable {
+            SCardStatus: status,
+            ..fake_api()
+        };
+
+        SystemScard::new(1, Protocol::T1, 1, api).unwrap()
     }
 
     #[test]
@@ -707,13 +714,17 @@ mod fake_api_tests {
 
     #[test]
     fn status_translates_the_raw_protocol() {
-        let api = PcscLiteApiFunctionTable {
-            SCardStatus: status_with_raw,
-            ..fake_api()
-        };
-        let card = SystemScard::new(1, Protocol::Raw, 1, api).unwrap();
+        let card = card_with_status(status_reporting::<0x40 /* SCARD_SPECIFIC */, 0x4>);
 
         // oracle: regression Devolutions/sspi-rs#812
         assert_eq!(card.status().unwrap().protocol, Protocol::Raw);
+    }
+
+    // oracle: regression Devolutions/sspi-rs#811
+    #[rstest]
+    #[case::absent_after_one_event(status_reporting::<0x0001_0002, 0x0>, State::Absent)]
+    #[case::negotiable_with_t1(status_reporting::<0x34, 0x2>, State::Specific)]
+    fn status_translates_the_card_state(#[case] status: SCardStatusFn, #[case] expected: State) {
+        assert_eq!(card_with_status(status).status().unwrap().state, expected);
     }
 }
