@@ -44,7 +44,8 @@ unsafe fn connect(
     }
 
     let share_mode = dw_share_mode.try_into()?;
-    let protocol = Protocol::from_bits(dw_preferred_protocols);
+    // Bits that `Protocol` does not declare, such as `SCARD_PROTOCOL_DEFAULT`, must not discard the declared ones.
+    let protocol = Some(Protocol::from_bits_truncate(dw_preferred_protocols));
 
     // SAFETY: `context` is not released during this call.
     let scard_context = unsafe { scard_context_to_winscard_context(context)? };
@@ -214,7 +215,8 @@ pub unsafe extern "system" fn SCardReconnect(
     check_null!(pdw_active_protocol);
 
     let share_mode = try_execute!(ShareMode::try_from(dw_share_mode));
-    let protocol = Protocol::from_bits(dw_preferred_protocols);
+    // Bits that `Protocol` does not declare, such as `SCARD_PROTOCOL_DEFAULT`, must not discard the declared ones.
+    let protocol = Some(Protocol::from_bits_truncate(dw_preferred_protocols));
     let initialization = try_execute!(dw_initialization.try_into(), ErrorKind::InvalidParameter);
 
     let scard = try_execute!(

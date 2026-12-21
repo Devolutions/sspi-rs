@@ -42,6 +42,8 @@ fn unsupported<T>() -> WinScardResult<T> {
 }
 
 /// Smart card context with one reader holding a [TestCard].
+///
+/// It reports the preferred protocols as the active one, so a test can observe which ones it received.
 #[derive(Debug)]
 struct TestContext;
 
@@ -50,11 +52,11 @@ impl WinScardContext for TestContext {
         &self,
         _reader_name: &str,
         _share_mode: ShareMode,
-        _protocol: Option<Protocol>,
+        protocol: Option<Protocol>,
     ) -> WinScardResult<ScardConnectData> {
         Ok(ScardConnectData {
             handle: Box::new(TestCard),
-            protocol: Protocol::T1,
+            protocol: protocol.unwrap_or_default(),
         })
     }
 
@@ -119,6 +121,8 @@ impl WinScardContext for TestContext {
 }
 
 /// Smart card that reports [READER_NAME] and [ATR] in its status.
+///
+/// Reconnecting reports the preferred protocols as the active one, so a test can observe which ones it received.
 #[derive(Debug)]
 struct TestCard;
 
@@ -155,10 +159,10 @@ impl WinScard for TestCard {
     fn reconnect(
         &mut self,
         _share_mode: ShareMode,
-        _preferred_protocol: Option<Protocol>,
+        preferred_protocol: Option<Protocol>,
         _initialization: ReaderAction,
     ) -> WinScardResult<Protocol> {
-        unsupported()
+        Ok(preferred_protocol.unwrap_or_default())
     }
 
     fn get_attribute(&self, _attribute_id: AttributeId) -> WinScardResult<Cow<'_, [u8]>> {

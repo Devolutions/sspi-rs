@@ -54,6 +54,64 @@ fn disconnect_frees_card_handle() {
     assert_eq!(0, unsafe { SCardReleaseContext(context) });
 }
 
+/// A preferred protocol bit that `Protocol` does not declare must not discard the declared ones.
+#[test]
+fn known_preferred_protocols_are_kept_beside_unknown_bits() {
+    // `SCARD_PROTOCOL_DEFAULT` | `SCARD_PROTOCOL_T0` | `SCARD_PROTOCOL_T1`.
+    const PREFERRED_PROTOCOLS: u32 = 0x8000_0003;
+
+    let context = establish_test_context();
+    let reader_a = CString::new(READER_NAME).unwrap();
+    let reader_w = U16CString::from_str(READER_NAME).unwrap();
+    let mut handle = 0;
+    let mut protocol_a = 0;
+    let mut protocol_w = 0;
+    let mut reconnected_protocol = 0;
+
+    // SAFETY: `context` is a valid context handle, and all pointers point to valid local variables.
+    let status = unsafe {
+        SCardConnectA(
+            context,
+            reader_a.as_ptr().cast(),
+            SHARE_SHARED,
+            PREFERRED_PROTOCOLS,
+            &mut handle,
+            &mut protocol_a,
+        )
+    };
+    assert_eq!(0, status);
+    // SAFETY: `context` is a valid context handle, and all pointers point to valid local variables.
+    let status = unsafe {
+        SCardConnectW(
+            context,
+            reader_w.as_ptr(),
+            SHARE_SHARED,
+            PREFERRED_PROTOCOLS,
+            &mut handle,
+            &mut protocol_w,
+        )
+    };
+    assert_eq!(0, status);
+    // SAFETY: `handle` is a valid card handle, and the pointer points to a valid local variable.
+    let status = unsafe {
+        SCardReconnect(
+            handle,
+            SHARE_SHARED,
+            PREFERRED_PROTOCOLS,
+            LEAVE_CARD,
+            &mut reconnected_protocol,
+        )
+    };
+    assert_eq!(0, status);
+
+    // The test smart card reports the preferred protocols that it received.
+    // oracle: regression Devolutions/sspi-rs#812
+    assert_eq!([0x3; 3], [protocol_a, protocol_w, reconnected_protocol]);
+
+    // SAFETY: `context` is a valid context handle.
+    assert_eq!(0, unsafe { SCardReleaseContext(context) });
+}
+
 /// A disconnected card handle stays invalid after another card is connected, so it never reaches another card.
 #[test]
 fn disconnected_card_handle_is_rejected() {

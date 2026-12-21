@@ -10,7 +10,7 @@ use std::{env, ptr};
 
 use ffi_types::{LpCStr, LpVoid};
 use libc::{RTLD_LAZY, RTLD_LOCAL, c_void, dlclose, dlopen, dlsym};
-use winscard::winscard::{CurrentState, ReaderState};
+use winscard::winscard::{CurrentState, Protocol, ReaderState, ShareMode};
 use winscard::{Error, ErrorKind, WinScardResult};
 
 use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
@@ -216,6 +216,59 @@ impl From<State> for winscard::winscard::State {
     }
 }
 
+// `PCSC/pcsclite.h` declares these identifiers.
+// T=0 and T=1 have the same values on Windows, but RAW is `0x10000` there.
+// pcsc-lite also declares `SCARD_PROTOCOL_T15` (`0x8`), which has no Windows counterpart.
+const SCARD_PROTOCOL_UNDEFINED: Dword = 0x0;
+const SCARD_PROTOCOL_T0: Dword = 0x1;
+const SCARD_PROTOCOL_T1: Dword = 0x2;
+const SCARD_PROTOCOL_RAW: Dword = 0x4;
+
+/// Translates the active protocol reported by `pcsc-lite` into its Windows counterpart.
+///
+/// Fails if the value has a bit without a Windows counterpart.
+pub fn pcsc_lite_protocol_to_win_scard(protocol: Dword) -> WinScardResult<Protocol> {
+    const KNOWN_PROTOCOLS: Dword = SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1 | SCARD_PROTOCOL_RAW;
+
+    match protocol {
+        SCARD_PROTOCOL_T0 => Ok(Protocol::T0),
+        SCARD_PROTOCOL_T1 => Ok(Protocol::T1),
+        SCARD_PROTOCOL_RAW => Ok(Protocol::Raw),
+        // An active protocol is a single one, so a combination means that none was negotiated.
+        // The macOS PC/SC framework returns the requested combination for a direct connection.
+        _ if protocol & !KNOWN_PROTOCOLS == 0 => Ok(Protocol::UNDEFINED),
+        _ => Err(Error::new(
+            ErrorKind::InternalError,
+            format!("unknown pcsc-lite protocol: {protocol:#x}"),
+        )),
+    }
+}
+
+/// Translates the preferred protocols into their `pcsc-lite` counterparts.
+///
+/// RAW is requested only without T=0 and T=1, because pcsc-lite prefers it over them.
+///
+/// A direct connection may prefer no protocol, but the macOS PC/SC framework rejects 0 for it.
+/// It accepts T=0 and T=1 instead, and still negotiates neither.
+pub fn win_scard_protocols_to_pcsc_lite(share_mode: ShareMode, protocols: Protocol) -> Dword {
+    let mut native = SCARD_PROTOCOL_UNDEFINED;
+
+    if protocols.contains(Protocol::T0) {
+        native |= SCARD_PROTOCOL_T0;
+    }
+    if protocols.contains(Protocol::T1) {
+        native |= SCARD_PROTOCOL_T1;
+    }
+    if native == SCARD_PROTOCOL_UNDEFINED && protocols.contains(Protocol::Raw) {
+        native = SCARD_PROTOCOL_RAW;
+    }
+    if cfg!(target_os = "macos") && share_mode == ShareMode::Direct && native == SCARD_PROTOCOL_UNDEFINED {
+        native = SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1;
+    }
+
+    native
+}
+
 /// Path to the `pcsc-lite` library.
 ///
 /// The user can use this environment variable to customize the `pcsc-lite` library loading.
@@ -379,9 +432,13 @@ mod tests {
     use std::mem::offset_of;
     use std::ptr;
 
-    use winscard::winscard::{CurrentState, ReaderState};
+    use rstest::rstest;
+    use winscard::winscard::{CurrentState, Protocol, ReaderState, ShareMode};
 
-    use super::{MAX_ATR_SIZE, ScardReaderState, win_scard_ctl_code_to_pcsc_lite};
+    use super::{
+        Dword, MAX_ATR_SIZE, ScardReaderState, pcsc_lite_protocol_to_win_scard, win_scard_ctl_code_to_pcsc_lite,
+        win_scard_protocols_to_pcsc_lite,
+    };
 
     fn reader_state(atr_len: usize) -> ReaderState<'static> {
         ReaderState {
@@ -492,6 +549,45 @@ mod tests {
         // oracle: spec pcsc-lite API documentation §SCardGetStatusChange: the upper 16 bits of `dwEventState` hold
         // the event count.
         assert_eq!(updated.event_state.bits(), 0x0003_0022);
+    }
+
+    // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_PROTOCOL_T0: the native protocol identifiers.
+    // oracle: spec Microsoft Learn winscard.h §SCardConnectW function: `pdwActiveProtocol` is one established protocol,
+    // or `SCARD_PROTOCOL_UNDEFINED` when a direct connection negotiated none.
+    #[rstest]
+    #[case::undefined(0x0, Protocol::UNDEFINED)]
+    #[case::t0(0x1, Protocol::T0)]
+    #[case::t1(0x2, Protocol::T1)]
+    #[case::raw(0x4, Protocol::Raw)]
+    // oracle: reference macOS 27.0.1 PCSC.framework: a direct connection returns the requested T=0 and T=1 bits.
+    #[case::not_negotiated(0x3, Protocol::UNDEFINED)]
+    fn active_protocol_is_translated(#[case] native: Dword, #[case] expected: Protocol) {
+        assert_eq!(pcsc_lite_protocol_to_win_scard(native).unwrap(), expected);
+    }
+
+    // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_PROTOCOL_T0: the native protocol identifiers.
+    #[rstest]
+    #[case::raw(ShareMode::Shared, Protocol::Raw, 0x4)]
+    #[case::iso(ShareMode::Shared, Protocol::T0 | Protocol::T1, 0x3)]
+    // oracle: reference pcsc-lite src/winscard.c §SCardConnect: a requested RAW wins over T=0 and T=1.
+    #[case::iso_with_raw(ShareMode::Shared, Protocol::T0 | Protocol::T1 | Protocol::Raw, 0x3)]
+    // oracle: reference macOS 27.0.1 PCSC.framework: a direct connection with 0 fails with `SCARD_E_INVALID_VALUE`, and
+    // one with T=0 and T=1 succeeds.
+    #[cfg_attr(target_os = "macos", case::none_direct(ShareMode::Direct, Protocol::UNDEFINED, 0x3))]
+    // oracle: reference pcsc-lite src/winscard.c §SCardConnect: a direct connection accepts 0.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        case::none_direct(ShareMode::Direct, Protocol::UNDEFINED, 0x0)
+    )]
+    // oracle: spec Microsoft Learn winscard.h §SCardConnectW function: `dwPreferredProtocols` may be 0 only with
+    // `SCARD_SHARE_DIRECT`, so the native library has to see and reject the 0.
+    #[case::none_shared(ShareMode::Shared, Protocol::UNDEFINED, 0x0)]
+    fn requested_protocols_are_translated(
+        #[case] share_mode: ShareMode,
+        #[case] requested: Protocol,
+        #[case] expected: Dword,
+    ) {
+        assert_eq!(win_scard_protocols_to_pcsc_lite(share_mode, requested), expected);
     }
 
     #[test]
