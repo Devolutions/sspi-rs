@@ -1,7 +1,7 @@
 use std::mem;
 
 use picky_krb::constants::gss_api::{ACCEPT_COMPLETE, ACCEPT_INCOMPLETE};
-use picky_krb::gss_api::{NegTokenTarg, NegTokenTarg1};
+use picky_krb::gss_api::{MechTypeList, NegTokenTarg, NegTokenTarg1};
 
 use crate::generator::YieldPointLocal;
 use crate::kerberos::client::principal::get_client_principal_name;
@@ -210,6 +210,9 @@ pub(crate) async fn initialize_security_context<'a>(
                 let mech_type: String = (&selected_mech.0).into();
                 debug!("The remote server has selected {mech_type} mechanism id.");
 
+                let offered_mechs: MechTypeList = picky_asn1_der::from_bytes(&negotiate.mech_types)?;
+                negotiate.first_mech_selected = offered_mechs.0.first() == Some(selected_mech);
+
                 negotiate.negotiate_protocol_by_mech_type(
                     selected_mech,
                     builder
@@ -305,15 +308,19 @@ pub(crate) async fn initialize_security_context<'a>(
             negotiate.verify_mic_token(mech_list_mic.as_deref())?;
             negotiate.check_remote_guard_mic()?;
 
-            let status = if negotiate.mic_verified {
-                negotiate.state = NegotiateState::Ok;
-                SecurityStatus::Ok
-            } else {
-                SecurityStatus::ContinueNeeded
-            };
+            // RFC 4178 section 5: the acceptor may omit its mechListMIC only when it selected the initiator's
+            // first mechanism. Windows does so to end an NTLM exchange that protects no messages.
+            if !negotiate.mic_verified && !negotiate.first_mech_selected {
+                return Err(Error::new(
+                    ErrorKind::DowngradeDetected,
+                    "the server completed the negotiation without the mechListMIC that the selected mechanism requires",
+                ));
+            }
+
+            negotiate.state = NegotiateState::Ok;
 
             Ok(InitializeSecurityContextResult {
-                status,
+                status: SecurityStatus::Ok,
                 flags: ClientResponseFlags::empty(),
                 expiry: None,
             })

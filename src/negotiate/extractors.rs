@@ -150,6 +150,7 @@ mod tests {
             mech_types: Vec::new(),
             mic_verified: false,
             mic_needed: true,
+            first_mech_selected: false,
             authorizes_externally: false,
             remote_guard: false,
         }

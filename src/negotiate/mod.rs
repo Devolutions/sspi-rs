@@ -223,6 +223,8 @@ pub struct Negotiate {
     /// > if the accepted mechanism is the most preferred mechanism of both the initiator and the acceptor,
     /// > then the MIC token exchange is OPTIONAL.
     mic_needed: bool,
+    /// The acceptor selected the initiator's first mechanism, so its `mechListMIC` is optional (RFC 4178 section 5).
+    first_mech_selected: bool,
     /// The caller authorizes the clients that Kerberos authenticates, so there is no identity to look for.
     authorizes_externally: bool,
     /// Remote Credential Guard: Kerberos is the only allowed mechanism and the `mechListMIC` is mandatory.
@@ -327,6 +329,7 @@ impl Negotiate {
             mech_types: Default::default(),
             mic_verified: false,
             mic_needed: true,
+            first_mech_selected: false,
             remote_guard: false,
             authorizes_externally: false,
         })
@@ -1132,6 +1135,7 @@ mod u2u_tests {
             mech_types: Vec::new(),
             mic_verified: false,
             mic_needed: true,
+            first_mech_selected: false,
             authorizes_externally: false,
             remote_guard: false,
         }
