@@ -160,11 +160,8 @@ impl DpapiConfig {
             proxy: proxy_url,
             get_session_token,
         } = proxy;
-        let proxy_url = Url::parse(&proxy_url)?;
-        let proxy = Some(dpapi_transport::ProxyOptions {
-            proxy: proxy_url,
-            get_session_token: session_token_fn(get_session_token),
-        });
+        let proxy_url = dpapi_transport::parse_websocket_url(&proxy_url).context("invalid proxy URL")?;
+        let resolve_dpapi_connection_url = session_token_fn(proxy_url, get_session_token);
         // if kdc_proxy_url does not exit, give url parser a empty string, it will fail anyway and map to a None
         let kerberos_config = Url::parse(kdc_proxy_url.unwrap_or_default().as_str())
             .ok()
@@ -177,7 +174,7 @@ impl DpapiConfig {
                     sid,
                     root_key_id: None,
                     server: &server,
-                    proxy,
+                    resolve_dpapi_connection_url,
                     username: &username,
                     password: password.into(),
                     client_computer_name: Some(computer_name),
@@ -191,7 +188,7 @@ impl DpapiConfig {
                     CryptUnprotectSecretArgs {
                         blob: &blob,
                         server: &server,
-                        proxy,
+                        resolve_dpapi_connection_url,
                         username: &username,
                         password: password.into(),
                         client_computer_name: Some(computer_name),
