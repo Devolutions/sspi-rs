@@ -313,6 +313,17 @@ impl Kerberos {
         data: &[u8],
         detect: impl FnOnce(&str) -> Vec<Url>,
     ) -> Result<Vec<u8>> {
+        let home = self.realm.as_deref();
+        if let Some(proxy) = self.config.enforced_kdc_proxy() {
+            if !home.is_some_and(|home| home.eq_ignore_ascii_case(realm)) {
+                return Err(Error::new(
+                    ErrorKind::TargetUnknown,
+                    "the configured KDC does not serve the referral realm",
+                ));
+            }
+            return self.send_to(yield_point, realm, proxy.clone(), data).await;
+        }
+
         let mut last_error = None;
         let mut failed = HashSet::new();
         // Realms are case-insensitive, so normalize the cache key to avoid duplicate entries.
@@ -331,7 +342,6 @@ impl Kerberos {
             }
         }
 
-        let home = self.realm.as_deref();
         let resolution = &self.config.kdc_resolution;
         let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
             matches!(resolution, KdcResolution::KdcUrl(None))
@@ -1056,8 +1066,7 @@ impl SspiEx for Kerberos {
 /// For the client's home realm, the resolution strategy decides: a configured KDC URL (e.g. a KDC proxy) is the
 /// sole candidate, an unset one falls back to `detect`, and IAKerb yields no candidate because the KDC is reached
 /// through the application server instead.
-/// Any other realm is a cross-realm referral hop and is always resolved via `detect`, which honors
-/// `SSPI_KDC_URL_<REALM>`, krb5.conf and DNS SRV records.
+/// Configured proxies reject referrals before this lookup. Other routes use `detect` for the referral realm.
 /// `detect` is injected so the routing decision can be unit-tested without a live resolver.
 fn select_kdc_urls(
     target_realm: &str,
@@ -1264,17 +1273,19 @@ mod select_kdc_urls_tests {
 
 #[cfg(test)]
 mod kdc_failover_tests {
+    use rstest::rstest;
     use url::Url;
 
     use super::Kerberos;
     use super::test_data::fake_client;
     use crate::generator::{Generator, GeneratorState, NetworkRequest};
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, KerberosConfig, NetworkProtocol};
 
     const REALM: &str = "EXAMPLE.COM";
     const DC1: &str = "tcp://dc1.example.com:88";
     const DC2: &str = "tcp://dc2.example.com:88";
     const DC3: &str = "tcp://dc3.example.com:88";
+    const NO_DISCOVERY: Option<&[&str]> = None;
     // Any length-prefixed message will do: the fake network never parses it.
     const REQUEST: &[u8] = &[0, 0, 0, 2, 0x30, 0x00];
 
@@ -1282,7 +1293,7 @@ mod kdc_failover_tests {
         Url::parse(s).unwrap()
     }
 
-    /// Fake KDC network: unreachable KDCs fail with an error naming them, the others reply with their own URL.
+    /// Reachable proxies echo the wrapped message, and direct KDCs reply with their own URL.
     #[derive(Default)]
     struct FakeNetwork {
         unreachable: Vec<Url>,
@@ -1304,6 +1315,8 @@ mod kdc_failover_tests {
                     ErrorKind::NoAuthenticatingAuthority,
                     format!("{} is unreachable", request.url),
                 ))
+            } else if matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+                Ok(request.data.clone())
             } else {
                 Ok(request.url.as_str().as_bytes().to_vec())
             }
@@ -1316,22 +1329,22 @@ mod kdc_failover_tests {
 
     /// Drives one `send_for_realm_with` call to completion against `network`, resolving to `candidates`.
     fn send(kerberos: &mut Kerberos, network: &mut FakeNetwork, candidates: &[&str]) -> crate::Result<Vec<u8>> {
-        send_in_realm(kerberos, network, REALM, candidates)
+        send_in_realm(kerberos, network, REALM, Some(candidates))
     }
 
     fn send_in_realm(
         kerberos: &mut Kerberos,
         network: &mut FakeNetwork,
         realm: &str,
-        candidates: &[&str],
+        candidates: Option<&[&str]>,
     ) -> crate::Result<Vec<u8>> {
-        let candidates: Vec<Url> = candidates.iter().map(|kdc| url(kdc)).collect();
         let mut generator: Generator<'_, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<Vec<u8>>> =
             Generator::new(move |mut yield_point| async move {
                 kerberos
-                    .send_for_realm_with(&mut yield_point, realm, REQUEST, move |lookup_realm| {
+                    .send_for_realm_with(&mut yield_point, realm, REQUEST, |lookup_realm| {
                         assert_eq!(lookup_realm, realm);
-                        candidates
+                        let candidates = candidates.expect("unexpected local KDC discovery");
+                        candidates.iter().map(|kdc| url(kdc)).collect()
                     })
                     .await
             });
@@ -1347,6 +1360,45 @@ mod kdc_failover_tests {
 
     fn pinned(kerberos: &Kerberos) -> Option<&str> {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    // oracle: mutant a scoped proxy rejects the home realm or discovers a KDC for a referral.
+    #[rstest]
+    #[case::http("http://gw.example.test/kdc")]
+    #[case::https("https://gw.example.test/kdc")]
+    fn configured_proxy_accepts_only_the_home_realm(#[case] proxy: &str) {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::default();
+        let reply = send_in_realm(&mut client, &mut network, "example.com", NO_DISCOVERY).unwrap();
+        assert_eq!(reply, REQUEST);
+        let error = send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", NO_DISCOVERY).unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::TargetUnknown);
+        assert_eq!(network.requests(), [proxy]);
+    }
+
+    #[test]
+    fn unreachable_proxy_does_not_fall_back_to_a_direct_kdc() {
+        let proxy = "https://gw.example.test/kdc";
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::unreachable(&[proxy]);
+        assert!(send_in_realm(&mut client, &mut network, REALM, NO_DISCOVERY).is_err());
+        assert_eq!(network.requests(), [proxy]);
+    }
+
+    #[rstest]
+    #[case::tcp(DC1)]
+    #[case::udp("udp://dc1.example.com:88")]
+    fn direct_kdc_allows_referral_discovery(#[case] kdc: &str) {
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(kdc, "client".into());
+        let mut network = FakeNetwork::default();
+        send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", Some(&[DC3])).unwrap();
+        assert_eq!(network.requests(), [DC3]);
     }
 
     // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange
@@ -1436,7 +1488,7 @@ mod kdc_failover_tests {
     fn repeated_as_exchange_keeps_the_authenticated_home_binding() {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
-        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", Some(&[])).unwrap();
         assert_eq!(kerberos.finish_home_as_exchange(REALM, REALM), REALM);
 
         send(&mut kerberos, &mut FakeNetwork::default(), &[]).unwrap();
@@ -1464,7 +1516,7 @@ mod kdc_failover_tests {
     fn failed_home_pin_tries_remaining_candidates_after_canonicalization() {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1), url(DC2)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
-        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", Some(&[])).unwrap();
         kerberos.finish_home_as_exchange(REALM, REALM);
         let mut network = FakeNetwork::unreachable(&[DC1]);
 
@@ -1493,7 +1545,7 @@ mod kdc_failover_tests {
         let mut kerberos = fake_client().with_discovered_kdcs(ALIAS.to_owned(), vec![url(DC1)]);
         kerberos.realm = Some(ALIAS.to_owned());
         let mut as_network = FakeNetwork::unreachable(&[DC1]);
-        send_in_realm(&mut kerberos, &mut as_network, ALIAS, &[DC2, DC3]).unwrap();
+        send_in_realm(&mut kerberos, &mut as_network, ALIAS, Some(&[DC2, DC3])).unwrap();
         assert_eq!(as_network.requests(), [DC1, DC2]);
         kerberos.finish_home_as_exchange(REALM, REALM);
         let mut tgs_network = FakeNetwork::unreachable(&[DC2]);
