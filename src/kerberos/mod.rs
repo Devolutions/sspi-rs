@@ -212,19 +212,37 @@ impl Kerberos {
         self
     }
 
-    fn finish_home_as_exchange(&mut self, client_realm: &str, service_realm: &str) -> String {
+    /// Records the realm that authenticated the client.
+    ///
+    /// `as_realm` is the realm the successful AS-REQ was sent to, which differs from the realm of the request
+    /// when the exchange followed a client referral.
+    fn finish_home_as_exchange(&mut self, as_realm: &str, client_realm: &str, service_realm: &str) -> String {
         let mut home_realm = client_realm;
+        let followed_referral = self
+            .realm
+            .as_deref()
+            .is_some_and(|request_realm| !as_realm.eq_ignore_ascii_case(request_realm));
+
+        // A configured KDC URL serves the realm the request named, not the realm that the referral moved the client to.
+        if followed_referral && matches!(self.config.kdc_resolution, KdcResolution::KdcUrl(Some(_))) {
+            self.config.kdc_resolution = KdcResolution::KdcUrl(None);
+        }
+
         // The cleartext client realm must not select a new KDC for a Negotiate-discovered route.
         if let Some(discovery) = &mut self.discovered_kdcs
             && let Some(request_realm) = &self.realm
             && discovery.realm.eq_ignore_ascii_case(request_realm)
         {
-            let previous_key = request_realm.to_ascii_uppercase();
+            let answered_key = as_realm.to_ascii_uppercase();
             let canonical_key = service_realm.to_ascii_uppercase();
-            if previous_key != canonical_key
-                && let Some(kdc) = self.kdc_cache.remove(&previous_key)
+            if answered_key != canonical_key
+                && let Some(kdc) = self.kdc_cache.remove(&answered_key)
             {
                 self.kdc_cache.insert(canonical_key, kdc);
+            }
+            // The remaining candidates belong to the realm that referred the client elsewhere.
+            if followed_referral {
+                discovery.remaining_urls.clear();
             }
             discovery.realm = service_realm.to_owned();
             home_realm = service_realm;
@@ -1269,7 +1287,7 @@ mod kdc_failover_tests {
     use super::Kerberos;
     use super::test_data::fake_client;
     use crate::generator::{Generator, GeneratorState, NetworkRequest};
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, KdcResolution};
 
     const REALM: &str = "EXAMPLE.COM";
     const DC1: &str = "tcp://dc1.example.com:88";
@@ -1388,6 +1406,23 @@ mod kdc_failover_tests {
         assert_eq!(pinned(&kerberos), Some(DC2));
     }
 
+    // oracle: regression a configured KDC URL of the referring realm replaces the referral realm's KDCs.
+    #[test]
+    fn referral_realm_does_not_fail_over_to_the_configured_url_of_the_referring_realm() {
+        let mut kerberos = fake_client();
+        kerberos.config.kdc_resolution = KdcResolution::KdcUrl(Some(url(DC1)));
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), REALM, &[DC3]).unwrap();
+        kerberos.finish_home_as_exchange(REALM, REALM, REALM);
+
+        assert_eq!(kerberos.get_kdc().unwrap(), (REALM.to_owned(), url(DC3)));
+
+        let mut network = FakeNetwork::unreachable(&[DC3]);
+        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+        assert_eq!(network.requests(), [DC3, DC2]);
+    }
+
     // oracle: regression RDMW-24975
     #[test]
     fn first_home_request_reuses_negotiate_candidates_even_if_rediscovery_is_empty() {
@@ -1422,7 +1457,7 @@ mod kdc_failover_tests {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
         kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
-        let realm = kerberos.finish_home_as_exchange("OTHER.EXAMPLE", REALM);
+        let realm = kerberos.finish_home_as_exchange("EXAMPLE", "OTHER.EXAMPLE", REALM);
         let mut network = FakeNetwork::default();
 
         assert_eq!(realm, REALM);
@@ -1437,10 +1472,10 @@ mod kdc_failover_tests {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
         send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
-        assert_eq!(kerberos.finish_home_as_exchange(REALM, REALM), REALM);
+        assert_eq!(kerberos.finish_home_as_exchange("EXAMPLE", REALM, REALM), REALM);
 
         send(&mut kerberos, &mut FakeNetwork::default(), &[]).unwrap();
-        assert_eq!(kerberos.finish_home_as_exchange("OTHER.EXAMPLE", REALM), REALM);
+        assert_eq!(kerberos.finish_home_as_exchange(REALM, "OTHER.EXAMPLE", REALM), REALM);
         assert_eq!(kerberos.get_kdc().unwrap(), (REALM.to_owned(), url(DC1)));
     }
 
@@ -1450,7 +1485,7 @@ mod kdc_failover_tests {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
         kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
-        let realm = kerberos.finish_home_as_exchange(&REALM.to_ascii_lowercase(), REALM);
+        let realm = kerberos.finish_home_as_exchange("EXAMPLE", &REALM.to_ascii_lowercase(), REALM);
         let mut network = FakeNetwork::default();
 
         assert_eq!(realm, REALM);
@@ -1465,7 +1500,7 @@ mod kdc_failover_tests {
         let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1), url(DC2)]);
         kerberos.realm = Some("EXAMPLE".to_owned());
         send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
-        kerberos.finish_home_as_exchange(REALM, REALM);
+        kerberos.finish_home_as_exchange("EXAMPLE", REALM, REALM);
         let mut network = FakeNetwork::unreachable(&[DC1]);
 
         send(&mut kerberos, &mut network, &[DC3]).unwrap();
@@ -1495,12 +1530,30 @@ mod kdc_failover_tests {
         let mut as_network = FakeNetwork::unreachable(&[DC1]);
         send_in_realm(&mut kerberos, &mut as_network, ALIAS, &[DC2, DC3]).unwrap();
         assert_eq!(as_network.requests(), [DC1, DC2]);
-        kerberos.finish_home_as_exchange(REALM, REALM);
+        kerberos.finish_home_as_exchange(ALIAS, REALM, REALM);
         let mut tgs_network = FakeNetwork::unreachable(&[DC2]);
 
         send(&mut kerberos, &mut tgs_network, &[]).unwrap();
 
         assert_eq!(tgs_network.requests(), [DC2, DC3]);
+    }
+
+    // oracle: regression the referral realm's answering KDC is replaced by the Negotiate realm's KDC before the first TGS-REQ.
+    #[test]
+    fn referral_realm_keeps_its_answering_kdc_and_drops_the_referring_candidates() {
+        let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1), url(DC2)]);
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), REALM, &[DC3]).unwrap();
+        kerberos.finish_home_as_exchange(REALM, REALM, REALM);
+
+        let mut tgs_network = FakeNetwork::default();
+        send(&mut kerberos, &mut tgs_network, &[]).unwrap();
+        assert_eq!(tgs_network.requests(), [DC3]);
+
+        let mut failing_network = FakeNetwork::unreachable(&[DC3]);
+        send(&mut kerberos, &mut failing_network, &[]).unwrap_err();
+        assert_eq!(failing_network.requests(), [DC3]);
     }
 
     // oracle: mutant a pinned KDC is reused ahead of the candidate list

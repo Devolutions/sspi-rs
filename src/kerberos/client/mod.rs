@@ -69,6 +69,8 @@ pub enum KerberosClientState {
         as_rep: AsRep,
         preauth_salt: String,
         nonces: AsRequestNonces,
+        /// The realm of the AS-REQ that succeeded.
+        as_realm: String,
         mech_id: ObjectIdentifier,
         tgt_ticket: Option<Ticket>,
     },
@@ -292,6 +294,7 @@ pub async fn initialize_security_context<'a>(
 
                         let as_exchange = AsExchange::new(
                             kdc_req_body,
+                            realm,
                             AsRequestNonces {
                                 kdc_req: kdc_req_nonce,
                                 #[cfg(feature = "scard")]
@@ -336,7 +339,7 @@ pub async fn initialize_security_context<'a>(
                                     .unwrap_or_default();
 
                                 match as_exchange.step(client, credentials, input_token)? {
-                                    AsExchangeOutput::SendRequest(as_req) => {
+                                    AsExchangeOutput::SendRequest(as_req, _realm) => {
                                         let output_token =
                                             SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
                                         output_token.buffer =
@@ -353,11 +356,13 @@ pub async fn initialize_security_context<'a>(
                                         Some(SecurityStatus::ContinueNeeded)
                                     }
                                     AsExchangeOutput::Done(as_rep, preauth_salt, nonces) => {
+                                        let as_realm = as_exchange.realm().to_owned();
                                         client.state =
                                             KerberosState::Client(Box::new(KerberosClientState::BeforeTgsExchange {
                                                 as_rep,
                                                 preauth_salt,
                                                 nonces,
+                                                as_realm,
                                                 mech_id,
                                                 tgt_ticket,
                                             }));
@@ -372,9 +377,10 @@ pub async fn initialize_security_context<'a>(
                                 let (as_rep, preauth_salt, nonces) = loop {
                                     let output = as_exchange.step(client, credentials, &as_response)?;
                                     match output {
-                                        AsExchangeOutput::SendRequest(as_req) => {
-                                            as_response =
-                                                client.send(yield_point, &serialize_message(&as_req)?).await?;
+                                        AsExchangeOutput::SendRequest(as_req, realm) => {
+                                            as_response = client
+                                                .send_for_realm(yield_point, realm, &serialize_message(&as_req)?)
+                                                .await?;
                                         }
                                         AsExchangeOutput::Done(as_rep, preauth_salt, nonces) => {
                                             break (as_rep, preauth_salt, nonces);
@@ -382,11 +388,13 @@ pub async fn initialize_security_context<'a>(
                                     }
                                 };
 
+                                let as_realm = as_exchange.realm().to_owned();
                                 client.state =
                                     KerberosState::Client(Box::new(KerberosClientState::BeforeTgsExchange {
                                         as_rep,
                                         preauth_salt,
                                         nonces,
+                                        as_realm,
                                         mech_id,
                                         tgt_ticket,
                                     }));
@@ -399,6 +407,7 @@ pub async fn initialize_security_context<'a>(
                         as_rep,
                         preauth_salt,
                         nonces,
+                        as_realm,
                         mech_id,
                         tgt_ticket,
                     } => {
@@ -446,8 +455,11 @@ pub async fn initialize_security_context<'a>(
                             },
                             service_realm,
                         ) = session_key_extractor.session_key(&as_rep)?;
-                        let home_realm =
-                            client.finish_home_as_exchange(as_rep.0.crealm.0.0.as_utf8(), service_realm.0.as_utf8());
+                        let home_realm = client.finish_home_as_exchange(
+                            &as_realm,
+                            as_rep.0.crealm.0.0.as_utf8(),
+                            service_realm.0.as_utf8(),
+                        );
                         // The long-term key encrypted the reply, the TGT session key has its own type.
                         // The TGS-REQ authenticator is protected with that key.
                         client.encryption_params.encryption_type = Some(session_key_type.clone());
