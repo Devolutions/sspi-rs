@@ -4,14 +4,13 @@ extern crate tracing;
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 
-use dpapi_transport::{ConnectOptions, DEFAULT_RPC_PORT, Stream, Transport};
-use secrecy::{ExposeSecret, SecretString};
+use dpapi_transport::{ConnectOptions, ResolvedConnectionUrl, Stream, Transport, WebSocketEndpoint};
+use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::Bytes;
 use url::Url;
-use uuid::Uuid;
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin {}
 
@@ -71,22 +70,24 @@ where
 pub struct NativeTransport;
 
 impl NativeTransport {
-    /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
-    #[instrument(err)]
-    async fn ws_connect(
-        mut proxy: Url,
-        session_id: Uuid,
-        session_token: &SecretString,
-    ) -> Result<TokioStream<ErasedReadWrite>, Error> {
-        proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
-        proxy
-            .query_pairs_mut()
-            .append_pair("token", session_token.expose_secret());
+    /// Connects to the RPC server via a validated WebSocket tunnel.
+    #[instrument(skip(endpoint), err)]
+    async fn ws_connect(endpoint: WebSocketEndpoint) -> Result<TokioStream<ErasedReadWrite>, Error> {
+        let redacted_url = endpoint.redacted();
+        debug!(proxy = %redacted_url, "Establishing WS connection");
 
-        let (ws, _) = tokio_tungstenite::connect_async(proxy.as_str()).await.map_err(|err| {
-            error!(?err, "Failed to establish WS connection.");
-            Error::other(err)
-        })?;
+        let (ws, _) = tokio_tungstenite::connect_async(endpoint.url().expose_secret())
+            .await
+            .map_err(|err| {
+                let err_msg = match &err {
+                    tungstenite::Error::Url(tungstenite::error::UrlError::UnableToConnect(_)) => {
+                        format!("unable to connect to {redacted_url}")
+                    }
+                    _ => err.to_string(),
+                };
+                error!(proxy = %redacted_url, error = %err_msg, "Failed to establish WS connection.");
+                Error::other(err_msg)
+            })?;
 
         {
             use futures_util::{SinkExt as _, StreamExt as _, future};
@@ -120,7 +121,7 @@ impl NativeTransport {
 }
 
 fn url_to_socket_addr(url: &Url) -> Result<SocketAddr, Error> {
-    url.socket_addrs(|| Some(DEFAULT_RPC_PORT))?
+    url.socket_addrs(|| None)?
         .first()
         .ok_or_else(|| {
             Error::new(
@@ -136,22 +137,64 @@ impl Transport for NativeTransport {
 
     #[instrument(skip(connection_options), err)]
     async fn connect(connection_options: &ConnectOptions) -> Result<Self::Stream, Error> {
-        match connection_options {
-            ConnectOptions::Tcp(addr) => {
+        match connection_options.resolve_connection_url().await? {
+            ResolvedConnectionUrl::Tcp(endpoint) => {
+                let addr = endpoint.as_url();
+                debug!(endpoint = %addr, "Establishing TCP connection");
                 let stream: TokioStream<ErasedReadWrite> =
                     TokioStream::new(Box::new(TcpStream::connect(url_to_socket_addr(addr)?).await?));
                 Ok(stream)
             }
-            ConnectOptions::WsTunnel {
-                proxy,
-                destination,
-                get_session_token,
-            } => {
-                let session_id = Uuid::new_v4();
-                let session_token = get_session_token(session_id, destination.clone()).await?;
-
-                Self::ws_connect(proxy.clone(), session_id, &session_token).await
-            }
+            ResolvedConnectionUrl::WebSocket(endpoint) => Self::ws_connect(endpoint).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dpapi_transport::{MAX_CONNECTION_URL_LEN, ResolvedConnectionUrl, parse_connection_url};
+    use secrecy::{ExposeSecret, SecretString};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // oracle: reference tungstenite's IntoClientRequest checks the unmodified WebSocket URI.
+    #[test]
+    fn websocket_validation_matches_the_dialer_before_normalization() {
+        for raw in [
+            "ws:///gw.example.test/tunnel",
+            "wss:///gw.example.test/tunnel?token=secret",
+            "wss://gw.example.test/<tunnel>",
+            "wss://%67w.example.test/tunnel",
+        ] {
+            assert!(raw.into_client_request().is_err());
+            assert!(parse_connection_url(SecretString::from(raw)).is_err());
+        }
+
+        let raw = "wss://user%40example:p%40ss@gw.example.test/tunnel?token=test";
+        assert!(raw.into_client_request().is_ok());
+        let ResolvedConnectionUrl::WebSocket(endpoint) = parse_connection_url(SecretString::from(raw)).unwrap() else {
+            panic!("expected WebSocket");
+        };
+        assert_eq!(endpoint.url().expose_secret(), raw);
+        assert_eq!(endpoint.redacted(), "wss://gw.example.test/tunnel");
+    }
+
+    #[test]
+    fn max_connection_url_len_matches_tungstenite_uri_limit() {
+        let prefix = "wss://gw.example.com:7171/jet/fwd/tcp/1?token=";
+        let at_limit = SecretString::from(format!("{prefix}{}", "a".repeat(MAX_CONNECTION_URL_LEN - prefix.len())));
+        assert_eq!(at_limit.expose_secret().len(), MAX_CONNECTION_URL_LEN);
+
+        assert!(matches!(
+            parse_connection_url(at_limit.clone()).expect("max-length URL passes validation"),
+            ResolvedConnectionUrl::WebSocket(_)
+        ));
+        at_limit
+            .expose_secret()
+            .into_client_request()
+            .expect("max-length URL passes tungstenite IntoClientRequest");
+
+        let over_limit = SecretString::from(format!("{}a", at_limit.expose_secret()));
+        assert!(parse_connection_url(over_limit.clone()).is_err());
+        assert!(over_limit.expose_secret().into_client_request().is_err());
     }
 }

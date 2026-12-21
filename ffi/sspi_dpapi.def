@@ -1,5 +1,5 @@
 LIBRARY			"sspi"
 EXPORTS
-    DpapiProtectSecret
-    DpapiUnprotectSecret
+    DpapiProtectSecretV2
+    DpapiUnprotectSecretV2
     DpapiFree

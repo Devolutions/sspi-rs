@@ -5,7 +5,7 @@ use dpapi_pdu::rpc::{
     ContextResultCode, EPM, EntryHandle, EptMap, EptMapResult, Floor, Response, SecurityTrailer, VerificationTrailer,
     build_tcpip_tower,
 };
-use dpapi_transport::{ConnectOptions, ProxyOptions, Transport};
+use dpapi_transport::{ConnectOptions, ResolveDpapiConnectionUrlFn, Transport};
 use picky_asn1_x509::enveloped_data::{ContentEncryptionAlgorithmIdentifier, KeyEncryptionAlgorithmIdentifier};
 use picky_asn1_x509::{AesMode, AesParameters};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
@@ -191,7 +191,7 @@ fn encrypt_blob(
 
 struct GetKeyArgs<'server, 'a> {
     server: &'server str,
-    proxy: Option<ProxyOptions>,
+    resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>,
     target_sd: Vec<u8>,
     root_key_id: Option<Uuid>,
     l0: i32,
@@ -206,7 +206,7 @@ struct GetKeyArgs<'server, 'a> {
 async fn get_key<T: Transport>(
     GetKeyArgs {
         server,
-        proxy,
+        resolve_dpapi_connection_url,
         target_sd,
         root_key_id,
         l0,
@@ -218,7 +218,7 @@ async fn get_key<T: Transport>(
         network_client,
     }: GetKeyArgs<'_, '_>,
 ) -> Result<GroupKeyEnvelope> {
-    let mut connection_options = ConnectOptions::new(server, proxy)?;
+    let mut connection_options = ConnectOptions::new(server, resolve_dpapi_connection_url)?;
 
     let mut rpc = RpcClient::<T>::connect(
         &connection_options,
@@ -251,7 +251,7 @@ async fn get_key<T: Transport>(
 
     debug!(isd_key_port);
 
-    connection_options.set_destination_port(isd_key_port);
+    connection_options.set_destination_port(isd_key_port)?;
 
     let mut rpc = RpcClient::<T>::connect(
         &connection_options,
@@ -329,8 +329,8 @@ pub struct CryptUnprotectSecretArgs<'server, 'blob, 'username, 'a> {
     pub blob: &'blob [u8],
     /// Target server hostname.
     pub server: &'server str,
-    /// Websocket proxy address.
-    pub proxy: Option<ProxyOptions>,
+    /// Callback resolving each logical RPC destination to the actual `tcp://`, `ws://`, or `wss://` endpoint.
+    pub resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>,
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
@@ -355,7 +355,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
     CryptUnprotectSecretArgs {
         blob,
         server,
-        proxy,
+        resolve_dpapi_connection_url,
         username,
         password,
         client_computer_name,
@@ -371,7 +371,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
 
     let root_key = Box::pin(get_key::<T>(GetKeyArgs {
         server,
-        proxy,
+        resolve_dpapi_connection_url,
         target_sd,
         root_key_id: Some(dpapi_blob.key_identifier.root_key_identifier),
         l0: dpapi_blob.key_identifier.l0,
@@ -399,8 +399,8 @@ pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
     pub root_key_id: Option<Uuid>,
     /// Target server hostname.
     pub server: &'server str,
-    /// Websocket proxy address.
-    pub proxy: Option<ProxyOptions>,
+    /// Callback resolving each logical RPC destination to the actual `tcp://`, `ws://`, or `wss://` endpoint.
+    pub resolve_dpapi_connection_url: Box<ResolveDpapiConnectionUrlFn>,
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
@@ -427,7 +427,7 @@ pub async fn n_crypt_protect_secret<T: Transport>(
         sid,
         root_key_id,
         server,
-        proxy,
+        resolve_dpapi_connection_url,
         username,
         password,
         client_computer_name,
@@ -447,7 +447,7 @@ pub async fn n_crypt_protect_secret<T: Transport>(
 
     let root_key = Box::pin(get_key::<T>(GetKeyArgs {
         server,
-        proxy,
+        resolve_dpapi_connection_url,
         target_sd,
         root_key_id,
         l0,
