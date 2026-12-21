@@ -13,49 +13,43 @@ impl AsyncNetworkClient for WasmNetworkClient {
         network_request: &'a NetworkRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + 'a>> {
         Box::pin(async move {
-            debug!(?network_request.protocol, ?network_request.url);
-
             match &network_request.protocol {
                 NetworkProtocol::Http | NetworkProtocol::Https => {
                     let body = js_sys::Uint8Array::from(&network_request.data[..]);
 
                     let response = gloo_net::http::Request::post(network_request.url.as_str())
+                        .redirect(web_sys::RequestRedirect::Error)
                         .header("keep-alive", "true")
                         .body(body)
-                        .map_err(|e| {
+                        .map_err(|_| {
                             Error::new(
                                 ErrorKind::NoAuthenticatingAuthority,
-                                format!("failed to send KDC request: {e}"),
+                                "failed to build the KDC proxy request",
                             )
                         })?
                         .send()
                         .await
                         .map_err(|err| match err {
-                            err if err.to_string().to_lowercase().contains("certificate") => Error::new(
-                                ErrorKind::CertificateUnknown,
-                                format!("Invalid certificate data: {:?}", err),
-                            ),
+                            err if err.to_string().to_lowercase().contains("certificate") => {
+                                Error::new(ErrorKind::CertificateUnknown, "KDC proxy certificate validation failed")
+                            }
                             _ => Error::new(
                                 ErrorKind::NoAuthenticatingAuthority,
-                                format!("Unable to send the data to the KDC Proxy: {:?}", err),
+                                "failed to send the KDC proxy request",
                             ),
                         })?;
 
                     if !response.ok() {
                         return Err(Error::new(
                             ErrorKind::NoAuthenticatingAuthority,
-                            format!(
-                                "KdcProxy: HTTP status error ({} {})",
-                                response.status(),
-                                response.status_text(),
-                            ),
+                            format!("KDC proxy returned HTTP {}", response.status()),
                         ));
                     }
 
-                    let body = response.binary().await.map_err(|err| {
+                    let body = response.binary().await.map_err(|_| {
                         Error::new(
                             ErrorKind::NoAuthenticatingAuthority,
-                            format!("Unable to read the response data from the KDC Proxy: {:?}", err),
+                            "failed to read the KDC proxy response",
                         )
                     })?;
 
