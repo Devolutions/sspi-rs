@@ -164,6 +164,7 @@ pub type SCardCancelFn = unsafe extern "system" fn(h_context: ScardContext) -> S
 pub type SCardIsValidContextFn = unsafe extern "system" fn(h_context: ScardContext) -> ScardStatus;
 
 /// The PC/SC symbols used by the Unix system smart card backend.
+#[derive(Clone)]
 #[repr(C)]
 #[allow(non_snake_case)]
 pub struct PcscLiteApiFunctionTable {

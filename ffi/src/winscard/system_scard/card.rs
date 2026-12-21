@@ -16,7 +16,7 @@ use super::parse_multi_string_owned;
 #[cfg(not(target_os = "windows"))]
 use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
 #[cfg(not(target_os = "windows"))]
-use crate::winscard::pcsc_lite::{ScardContext, ScardHandle, initialize_pcsc_lite_api};
+use crate::winscard::pcsc_lite::{ScardContext, ScardHandle};
 
 /// Represents a state of the current `SystemScard`.
 #[derive(Copy, Clone, Debug)]
@@ -75,8 +75,14 @@ impl SystemScard {
     /// Creates a new instance of the [SystemScard].
     ///
     /// _Note._ `h_card` and `h_card_context` parameters (handles) must be initialized using
-    /// the corresponding methods.
-    pub fn new(h_card: ScardHandle, active_protocol: Protocol, h_card_context: ScardContext) -> WinScardResult<Self> {
+    /// the corresponding methods. `api` is the function table of the library that issued them.
+    pub fn new(
+        h_card: ScardHandle,
+        active_protocol: Protocol,
+        h_card_context: ScardContext,
+        #[cfg(target_os = "windows")] api: SCardApiFunctionTable,
+        #[cfg(not(target_os = "windows"))] api: PcscLiteApiFunctionTable,
+    ) -> WinScardResult<Self> {
         if h_card == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
@@ -95,11 +101,7 @@ impl SystemScard {
             h_card: HandleState::Connected(h_card),
             h_card_context,
             active_protocol,
-
-            #[cfg(target_os = "windows")]
-            api: super::init_scard_api_table()?,
-            #[cfg(not(target_os = "windows"))]
-            api: initialize_pcsc_lite_api()?,
+            api,
         })
     }
 
@@ -416,11 +418,14 @@ impl WinScard for SystemScard {
             "SCardReconnect failed"
         )?;
 
-        Ok(Protocol::from_bits(
+        // `transmit` selects the send PCI by this protocol.
+        self.active_protocol = Protocol::from_bits(
             #[allow(clippy::useless_conversion)]
             active_protocol.try_into()?,
         )
-        .unwrap_or_default())
+        .unwrap_or_default();
+
+        Ok(self.active_protocol)
     }
 
     fn get_attribute(&self, attribute_id: AttributeId) -> WinScardResult<Cow<'_, [u8]>> {
@@ -507,5 +512,79 @@ mod tests {
     fn non_empty_control_input_points_to_the_data() {
         let input = [1_u8, 2, 3];
         assert_eq!(input.as_ptr().cast(), control_input_ptr(&input));
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod fake_api_tests {
+    use winscard::winscard::{Protocol, ReaderAction, ShareMode, WinScard};
+
+    use super::SystemScard;
+    use crate::winscard::pcsc_lite::functions::{PcscLiteApiFunctionTable, SCardReconnectFn};
+    use crate::winscard::pcsc_lite::{Dword, LpDword, ScardHandle, ScardStatus};
+    use crate::winscard::system_scard::test_support::fake_api;
+
+    /// Reports `SCARD_PROTOCOL_T1` (0x2) as the established protocol.
+    unsafe extern "system" fn reconnect_with_t1(
+        _: ScardHandle,
+        _: Dword,
+        _: Dword,
+        _: Dword,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        // SAFETY: `SystemScard::reconnect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(0x2) };
+        0
+    }
+
+    /// Writes `SCARD_PROTOCOL_T1` (0x2) before failing, so a caller that ignores the status picks it up.
+    unsafe extern "system" fn failing_reconnect(
+        _: ScardHandle,
+        _: Dword,
+        _: Dword,
+        _: Dword,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        // SAFETY: `SystemScard::reconnect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(0x2) };
+        0x8010_000F // SCARD_E_PROTO_MISMATCH
+    }
+
+    fn card_connected_with_t0(reconnect: SCardReconnectFn) -> SystemScard {
+        let api = PcscLiteApiFunctionTable {
+            SCardReconnect: reconnect,
+            ..fake_api()
+        };
+
+        SystemScard::new(1, Protocol::T0, 1, api).unwrap()
+    }
+
+    #[test]
+    fn reconnect_updates_the_active_protocol() {
+        let mut card = card_connected_with_t0(reconnect_with_t1);
+
+        let protocol = card
+            .reconnect(
+                ShareMode::Shared,
+                Some(Protocol::T0 | Protocol::T1),
+                ReaderAction::LeaveCard,
+            )
+            .unwrap();
+
+        // oracle: spec pcsc-lite API §SCardReconnect: `pdwActiveProtocol` is the established protocol.
+        assert_eq!(protocol, Protocol::T1);
+        // oracle: regression Devolutions/sspi-rs#810
+        assert_eq!(card.active_protocol, Protocol::T1);
+    }
+
+    #[test]
+    fn failed_reconnect_keeps_the_active_protocol() {
+        let mut card = card_connected_with_t0(failing_reconnect);
+
+        card.reconnect(ShareMode::Shared, Some(Protocol::T1), ReaderAction::LeaveCard)
+            .unwrap_err();
+
+        // oracle: regression Devolutions/sspi-rs#810: only a successful reconnect updates the active protocol.
+        assert_eq!(card.active_protocol, Protocol::T0);
     }
 }
