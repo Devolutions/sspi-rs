@@ -23,7 +23,7 @@ use picky_krb::messages::{ApRep, ApReq, TgtReq};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
 use serde::Deserialize;
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 use self::extractors::{decrypt_ap_req_authenticator, decrypt_ap_req_ticket};
 use self::generators::generate_ap_rep;
@@ -525,7 +525,12 @@ pub async fn accept_security_context(
                     format!("ticket end time is not valid: {err:?}"),
                 )
             })?;
-            if ticket_start_time > now + max_time_skew {
+            let max_skew = TimeDuration::try_from(max_time_skew)
+                .map_err(|_| Error::new(ErrorKind::TimeSkew, "max time skew is out of range"))?;
+            let latest_ticket_start_time = now
+                .checked_add(max_skew)
+                .ok_or_else(|| Error::new(ErrorKind::TimeSkew, "current time + max time skew is out of range"))?;
+            if ticket_start_time > latest_ticket_start_time {
                 return Err(Error::new(
                     ErrorKind::InvalidToken,
                     "ticket not yet valid: ticket start time is greater than current time + max time skew",
@@ -538,7 +543,13 @@ pub async fn accept_security_context(
                     format!("ticket end time is not valid: {err:?}"),
                 )
             })?;
-            if now > ticket_end_time + max_time_skew {
+            let latest_valid_time = ticket_end_time.checked_add(max_skew).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidToken,
+                    "ticket end time + max time skew is out of range",
+                )
+            })?;
+            if now > latest_valid_time {
                 return Err(Error::new(
                     ErrorKind::InvalidToken,
                     "ticket is expired: current time is greater than ticket end time + max time skew",
@@ -974,7 +985,7 @@ mod tests {
         };
         use rstest::rstest;
         use std::sync::{Arc, Mutex};
-        use time::Duration as TimeDuration;
+        use time::{Date, Duration as TimeDuration, Month};
 
         use super::*;
         use crate::kerberos::client::generators::generate_ap_req;
@@ -1002,6 +1013,8 @@ mod tests {
             /// The client name in the authenticator.
             /// The ticket names `alice` as an `NT-PRINCIPAL`.
             authenticator_cname: PrincipalName,
+            /// The end time of the ticket, one hour from now if `None`.
+            ticket_end_time: Option<OffsetDateTime>,
         }
 
         impl Default for Spec {
@@ -1017,6 +1030,7 @@ mod tests {
                     authenticator_subkey: None,
                     unsupported_authenticator_subkey: false,
                     authenticator_cname: alice(),
+                    ticket_end_time: None,
                 }
             }
         }
@@ -1078,7 +1092,7 @@ mod tests {
                 }),
                 auth_time: ExplicitContextTag5::from(time(now - TimeDuration::minutes(1))),
                 starttime: Optional::from(None),
-                endtime: ExplicitContextTag7::from(time(now + TimeDuration::hours(1))),
+                endtime: ExplicitContextTag7::from(time(spec.ticket_end_time.unwrap_or(now + TimeDuration::hours(1)))),
                 renew_till: Optional::from(None),
                 caddr: Optional::from(None),
                 authorization_data: Optional::from(None),
@@ -1220,6 +1234,39 @@ mod tests {
             let error = accept(&spec).unwrap_err();
 
             assert_eq!(error.error_type, ErrorKind::InvalidToken, "{error}");
+        }
+
+        // RFC 4120 §5.2.3: a KerberosTime has the form YYYYMMDDHHMMSSZ, so a ticket can end as late as
+        // 9999-12-31T23:59:59Z, where adding the clock skew leaves the range of `OffsetDateTime`.
+        #[test]
+        fn a_ticket_end_time_too_late_to_add_the_clock_skew_is_rejected() {
+            let last_second = Date::from_calendar_date(9999, Month::December, 31)
+                .unwrap()
+                .with_hms(23, 59, 59)
+                .unwrap()
+                .assume_utc();
+
+            let error = accept(&Spec {
+                ticket_end_time: Some(last_second),
+                ..Spec::default()
+            })
+            .unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::InvalidToken, "{error}");
+        }
+
+        #[test]
+        fn a_max_time_skew_too_large_to_add_to_the_current_time_is_rejected() {
+            let mut kerberos = acceptor();
+            kerberos.server.as_mut().unwrap().max_time_skew = Duration::MAX;
+
+            let error = accept_token(
+                &mut kerberos,
+                &picky_asn1_der::to_vec(&ap_req(&Spec::default())).unwrap(),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::TimeSkew, "{error}");
         }
 
         fn aes128_spec() -> Spec {
