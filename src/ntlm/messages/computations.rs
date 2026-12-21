@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 use crate::ntlm::{
     AuthIdentityBuffers, CHALLENGE_SIZE, LM_CHALLENGE_RESPONSE_BUFFER_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE,
 };
-use crate::{NtlmHash, NtlmHashError, Utf16StringExt};
+use crate::{NtlmHash, NtlmHashError, Utf16String, Utf16StringExt};
 
 pub(super) const SINGLE_HOST_DATA_SIZE: usize = 48;
 
@@ -87,11 +87,13 @@ pub(super) fn get_challenge_target_info(timestamp: u64) -> crate::Result<Vec<u8>
 pub(super) fn get_authenticate_target_info(
     target_info: &[u8],
     channel_bindings: Option<&ChannelBindings>,
+    target_name: Option<&str>,
     send_single_host_data: bool,
 ) -> crate::Result<Vec<u8>> {
     let mut av_pairs = AvPair::buffer_to_av_pairs(target_info)?;
 
-    av_pairs.retain(|av_pair| av_pair.as_u16() != AV_PAIR_EOL);
+    // The client supplies its own target name, so one from the server must not stay in the list.
+    av_pairs.retain(|av_pair| !matches!(av_pair.as_u16(), AV_PAIR_EOL | AV_PAIR_TARGET_NAME));
 
     // use_mic always true, when ntlm_v2 is true
     let flags_av_pair = AvPair::Flags(MsvAvFlags::MESSAGE_INTEGRITY_CHECK.bits());
@@ -102,14 +104,18 @@ pub(super) fn get_authenticate_target_info(
         av_pairs.push(single_host_av_pair);
     }
 
-    // will not check suppress_extended_protection and
-    // will not add channel bindings and service principal name
-    // because it is not used anywhere
+    // will not check suppress_extended_protection
 
     if let Some(channel_bindings) = channel_bindings {
         av_pairs.push(AvPair::ChannelBindings(compute_md5_channel_bindings_hash(
             channel_bindings,
         )?));
+    }
+
+    // MS-NLMP 3.1.5.1.2: the SPN goes in MsvAvTargetName, UTF-16LE without a terminating NULL.
+    // Servers that enforce Extended Protection (SQL Server over TDS 8.0, for example) reject NTLM without it.
+    if let Some(target_name) = target_name.filter(|target_name| !target_name.is_empty()) {
+        av_pairs.push(AvPair::TargetName(Utf16String::from(target_name).to_bytes_le()));
     }
 
     let mut authenticate_target_info = AvPair::list_to_buffer(&av_pairs)?;

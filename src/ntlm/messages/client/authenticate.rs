@@ -108,6 +108,7 @@ pub(crate) fn write_authenticate(
     let target_info = get_authenticate_target_info(
         challenge_message.target_info.as_ref(),
         context.channel_bindings.as_ref(),
+        context.target_name.as_deref(),
         context.send_single_host_data,
     )?;
 

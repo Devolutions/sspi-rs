@@ -80,6 +80,8 @@ pub struct Ntlm {
     authenticate_message: Option<AuthenticateMessage>,
 
     channel_bindings: Option<ChannelBindings>,
+    /// SPN the client authenticates to, sent as `MsvAvTargetName` in the AUTHENTICATE message.
+    target_name: Option<String>,
 
     state: NtlmState,
     flags: NegotiateFlags,
@@ -149,6 +151,7 @@ impl Ntlm {
             authenticate_message: None,
 
             channel_bindings: None,
+            target_name: None,
 
             state: NtlmState::Initial,
             flags: NegotiateFlags::empty(),
@@ -180,6 +183,7 @@ impl Ntlm {
             authenticate_message: None,
 
             channel_bindings: None,
+            target_name: None,
 
             state: NtlmState::Initial,
             flags: NegotiateFlags::empty(),
@@ -211,6 +215,7 @@ impl Ntlm {
             authenticate_message: None,
 
             channel_bindings: None,
+            target_name: None,
 
             state: NtlmState::Initial,
             flags: NegotiateFlags::empty(),
@@ -378,6 +383,11 @@ impl Ntlm {
         builder: &mut FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<InitializeSecurityContextResult> {
         trace!(?builder);
+
+        // Callers may pass the target name on every call or only on the first one.
+        if let Some(target_name) = builder.target_name {
+            self.target_name = Some(target_name.to_owned());
+        }
 
         let status = match self.state {
             NtlmState::Initial => {

@@ -1,5 +1,7 @@
 use time::{Date, Month, OffsetDateTime};
 
+use crate::channel_bindings::ChannelBindings;
+use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::ntlm::messages::av_pair::*;
 use crate::ntlm::messages::computations::*;
 use crate::ntlm::messages::test::*;
@@ -91,7 +93,7 @@ fn get_authenticate_target_info_correct_returns_with_use_mic() {
     let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
 
     let mut authenticate_target_info =
-        get_authenticate_target_info(target_info.as_ref(), None, send_single_host_data).unwrap();
+        get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
 
     assert_eq!(
         authenticate_target_info[authenticate_target_info.len() - AUTHENTICATE_TARGET_INFO_PADDING_SIZE..],
@@ -132,7 +134,7 @@ fn get_authenticate_target_info_correct_returns_with_send_single_host_data() {
     let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
 
     let mut authenticate_target_info =
-        get_authenticate_target_info(target_info.as_ref(), None, send_single_host_data).unwrap();
+        get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
 
     assert_eq!(
         authenticate_target_info[authenticate_target_info.len() - AUTHENTICATE_TARGET_INFO_PADDING_SIZE..],
@@ -174,7 +176,7 @@ fn get_authenticate_target_info_returns_without_principal_name() {
     let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
 
     let mut authenticate_target_info =
-        get_authenticate_target_info(target_info.as_ref(), None, send_single_host_data).unwrap();
+        get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
 
     assert_eq!(
         authenticate_target_info[authenticate_target_info.len() - AUTHENTICATE_TARGET_INFO_PADDING_SIZE..],
@@ -207,6 +209,54 @@ fn get_authenticate_target_info_returns_without_principal_name() {
             _ => unreachable!(),
         };
     }
+}
+
+fn channel_bindings_for_test() -> ChannelBindings {
+    ChannelBindings {
+        initiator_addr_type: 0,
+        initiator: Vec::new(),
+        acceptor_addr_type: 0,
+        acceptor: Vec::new(),
+        application_data: b"tls-server-end-point:test".to_vec(),
+    }
+}
+
+#[test]
+fn get_authenticate_target_info_appends_spn_after_channel_bindings() {
+    let challenge_target_info = [
+        0x07, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // MsvAvTimestamp
+        0x09, 0x00, 0x02, 0x00, b'x', 0x00, // MsvAvTargetName from the server, replaced by the client's
+        0x00, 0x00, 0x00, 0x00, // MsvAvEOL
+    ];
+    let channel_bindings = channel_bindings_for_test();
+
+    let authenticate_target_info =
+        get_authenticate_target_info(&challenge_target_info, Some(&channel_bindings), Some("HTTP/a"), false).unwrap();
+
+    // oracle: MS-NLMP 3.1.5.1.2 lists MsvAvFlags (MIC bit 0x2), MsvAvChannelBindings, then MsvAvTargetName
+    // with the SPN in UTF-16LE and no NULL; Windows clients send them in that order.
+    let mut expected = vec![
+        0x07, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // MsvAvTimestamp
+        0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, // MsvAvFlags
+        0x0a, 0x00, 0x10, 0x00, // MsvAvChannelBindings header
+    ];
+    expected.extend_from_slice(&compute_md5_channel_bindings_hash(&channel_bindings).unwrap());
+    expected.extend_from_slice(&[
+        0x09, 0x00, 0x0c, 0x00, b'H', 0x00, b'T', 0x00, b'T', 0x00, b'P', 0x00, b'/', 0x00, b'a', 0x00, // SPN
+        0x00, 0x00, 0x00, 0x00, // MsvAvEOL
+        0x00, 0x00, 0x00, 0x00, // padding
+    ]);
+    assert_eq!(authenticate_target_info, expected);
+}
+
+#[test]
+fn get_authenticate_target_info_omits_empty_spn() {
+    let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
+
+    let with_empty_spn = get_authenticate_target_info(&target_info, None, Some(""), false).unwrap();
+    let without_spn = get_authenticate_target_info(&target_info, None, None, false).unwrap();
+
+    assert_eq!(with_empty_spn, without_spn);
 }
 
 #[test]

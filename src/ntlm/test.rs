@@ -986,3 +986,74 @@ fn debug_output_does_not_contain_keys() {
 
     capture.assert_no_secrets();
 }
+
+/// Runs a full exchange where the client gets the SPN only on its first call, as some callers do.
+///
+/// Returns the AUTHENTICATE message the client sent and the result of the server's verification of it.
+fn exchange_with_target_name(target_name: &str) -> (Vec<u8>, Result<SecurityStatus>) {
+    let mut client = Ntlm::new();
+    let mut server = Ntlm::new();
+    let mut client_credentials = Some(TEST_CREDENTIALS.clone());
+    let mut server_credentials = Some(TEST_CREDENTIALS.clone());
+
+    let mut negotiate = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let mut builder = client
+        .initialize_security_context()
+        .with_credentials_handle(&mut client_credentials)
+        .with_context_requirements(ClientRequestFlags::INTEGRITY)
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_target_name(target_name)
+        .with_output(&mut negotiate);
+    client.initialize_security_context_impl(&mut builder).unwrap();
+
+    let mut challenge = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let builder = server
+        .accept_security_context()
+        .with_credentials_handle(&mut server_credentials)
+        .with_context_requirements(ServerRequestFlags::empty())
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_input(&mut negotiate)
+        .with_output(&mut challenge);
+    server.accept_security_context_impl(builder).unwrap();
+
+    let mut authenticate = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let mut builder = client
+        .initialize_security_context()
+        .with_credentials_handle(&mut client_credentials)
+        .with_context_requirements(ClientRequestFlags::INTEGRITY)
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_input(&mut challenge)
+        .with_output(&mut authenticate);
+    client.initialize_security_context_impl(&mut builder).unwrap();
+    let authenticate_message = authenticate[0].buffer.clone();
+
+    let mut output = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let builder = server
+        .accept_security_context()
+        .with_credentials_handle(&mut server_credentials)
+        .with_context_requirements(ServerRequestFlags::empty())
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_input(&mut authenticate)
+        .with_output(&mut output);
+    let verification = server
+        .accept_security_context_impl(builder)
+        .and_then(|_| server.complete_auth_token(&mut []));
+
+    (authenticate_message, verification)
+}
+
+#[test]
+fn authenticate_message_carries_spn_covered_by_mic() {
+    let (authenticate_message, verification) = exchange_with_target_name("HTTP/a");
+
+    // oracle: MS-NLMP 2.2.2.1, MsvAvTargetName (0x0009), length 12, "HTTP/a" in UTF-16LE without a NULL.
+    let spn_av_pair = [
+        0x09, 0x00, 0x0c, 0x00, b'H', 0x00, b'T', 0x00, b'T', 0x00, b'P', 0x00, b'/', 0x00, b'a', 0x00,
+    ];
+    assert!(
+        authenticate_message
+            .windows(spn_av_pair.len())
+            .any(|window| window == spn_av_pair)
+    );
+    assert_eq!(verification.unwrap(), SecurityStatus::Ok);
+}
