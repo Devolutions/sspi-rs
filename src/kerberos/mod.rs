@@ -218,6 +218,16 @@ impl Kerberos {
     /// when the exchange followed a client referral.
     fn finish_home_as_exchange(&mut self, as_realm: &str, client_realm: &str, service_realm: &str) -> String {
         let mut home_realm = client_realm;
+        let followed_referral = self
+            .realm
+            .as_deref()
+            .is_some_and(|request_realm| !as_realm.eq_ignore_ascii_case(request_realm));
+
+        // A configured KDC URL serves the realm the request named, not the realm that the referral moved the client to.
+        if followed_referral && matches!(self.config.kdc_resolution, KdcResolution::KdcUrl(Some(_))) {
+            self.config.kdc_resolution = KdcResolution::KdcUrl(None);
+        }
+
         // The cleartext client realm must not select a new KDC for a Negotiate-discovered route.
         if let Some(discovery) = &mut self.discovered_kdcs
             && let Some(request_realm) = &self.realm
@@ -231,7 +241,7 @@ impl Kerberos {
                 self.kdc_cache.insert(canonical_key, kdc);
             }
             // The remaining candidates belong to the realm that referred the client elsewhere.
-            if !as_realm.eq_ignore_ascii_case(request_realm) {
+            if followed_referral {
                 discovery.remaining_urls.clear();
             }
             discovery.realm = service_realm.to_owned();
@@ -1277,7 +1287,7 @@ mod kdc_failover_tests {
     use super::Kerberos;
     use super::test_data::fake_client;
     use crate::generator::{Generator, GeneratorState, NetworkRequest};
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, KdcResolution};
 
     const REALM: &str = "EXAMPLE.COM";
     const DC1: &str = "tcp://dc1.example.com:88";
@@ -1394,6 +1404,23 @@ mod kdc_failover_tests {
         assert_eq!(response, DC2.as_bytes());
         assert_eq!(network.requests(), [DC1, DC2]);
         assert_eq!(pinned(&kerberos), Some(DC2));
+    }
+
+    // oracle: regression a configured KDC URL of the referring realm replaces the referral realm's KDCs.
+    #[test]
+    fn referral_realm_does_not_fail_over_to_the_configured_url_of_the_referring_realm() {
+        let mut kerberos = fake_client();
+        kerberos.config.kdc_resolution = KdcResolution::KdcUrl(Some(url(DC1)));
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), REALM, &[DC3]).unwrap();
+        kerberos.finish_home_as_exchange(REALM, REALM, REALM);
+
+        assert_eq!(kerberos.get_kdc().unwrap(), (REALM.to_owned(), url(DC3)));
+
+        let mut network = FakeNetwork::unreachable(&[DC3]);
+        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+        assert_eq!(network.requests(), [DC3, DC2]);
     }
 
     // oracle: regression RDMW-24975

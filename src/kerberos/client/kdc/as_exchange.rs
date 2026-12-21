@@ -257,17 +257,15 @@ impl AsExchange {
         *sname = KerberosStringAsn1::from(next_realm_ia5.clone());
         self.kdc_req_body.realm.0 = Realm::from(next_realm_ia5);
 
-        // The account lives in the referral realm, so the guessed salt must follow it.
-        // An empty salt belongs to credentials that do not derive a key from the password.
-        if !self.salt.is_empty() {
-            let cname = self
-                .kdc_req_body
-                .cname
-                .0
-                .as_ref()
-                .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "missing client name in AS-REQ"))?;
-            self.salt = default_salt(&next_realm, cname).into_bytes();
-        }
+        // The account lives in the referral realm, so the previous realm's pre-authentication hints are stale.
+        let cname = self
+            .kdc_req_body
+            .cname
+            .0
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "missing client name in AS-REQ"))?;
+        self.salt = default_salt(&next_realm, cname).into_bytes();
+        self.preauth_cipher_suite = None;
         self.realm = next_realm;
         self.retried_skew = false;
 
