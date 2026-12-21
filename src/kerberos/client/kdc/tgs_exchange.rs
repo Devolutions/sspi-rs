@@ -398,6 +398,47 @@ mod tests {
     }
 
     #[test]
+    fn u2u_ticket_is_kept_across_a_foreign_realm_hop_and_attached_at_its_issuing_realm() {
+        let (template, tgt_session_key) = encrypted_tgs_rep(vec![0], &["krbtgt", "HOME.EXAMPLE"], "HOME.EXAMPLE");
+        let mut exchange = TgsExchange::new(
+            "HOME.EXAMPLE".to_owned(),
+            template.0.ticket.0.clone(),
+            tgt_session_key,
+            template.0.clone(),
+            Some(vec![tgt_for_realm("NEXT.EXAMPLE")]),
+            ClientRequestFlags::USE_SESSION_KEY,
+        );
+        let mut client = fake_client();
+
+        let TgsExchangeOutput::SendRequest((first_req, _realm)) =
+            exchange.step(&mut client, "TERMSRV/host.example.com", &[]).unwrap()
+        else {
+            panic!("the exchange must start with a request");
+        };
+        assert!(first_req.0.req_body.0.additional_tickets.0.is_none());
+        assert!(!has_enc_tkt_in_skey(&first_req));
+
+        let (reply, _) = encrypted_tgs_rep(
+            first_req.0.req_body.0.nonce.0.0.clone(),
+            &["krbtgt", "NEXT.EXAMPLE"],
+            "NEXT.EXAMPLE",
+        );
+        let mut response = vec![0, 0, 0, 0];
+        response.extend_from_slice(&picky_asn1_der::to_vec(&reply).unwrap());
+
+        let TgsExchangeOutput::SendRequest((second_req, realm)) = exchange
+            .step(&mut client, "TERMSRV/host.example.com", &response)
+            .unwrap()
+        else {
+            panic!("the referral must be followed by a request");
+        };
+
+        assert_eq!(realm, "NEXT.EXAMPLE");
+        assert!(second_req.0.req_body.0.additional_tickets.0.is_some());
+        assert!(has_enc_tkt_in_skey(&second_req));
+    }
+
+    #[test]
     fn u2u_request_to_another_realm_is_a_plain_request() {
         let tgs_req = u2u_request("OTHER.EXAMPLE");
 
