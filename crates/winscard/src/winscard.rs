@@ -184,8 +184,11 @@ pub enum AttributeId {
 ///
 /// [SCardStatusW](https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardstatusw)
 /// `pbAtr` parameter:
-/// A 32-byte buffer that holds the ATR string from the currently inserted card.
-/// Note: 32 is a maximum ATR string len. In reality, the original Windows TPM smart card always returns 17-bytes len ATR string.
+/// A buffer that receives the ATR string from the currently inserted card.
+///
+/// The ATR is at most 33 bytes long, because ISO/IEC 7816-3:2006 section 8.2 "Answer-to-Reset" allows
+/// at most 32 characters after the initial character TS.
+/// The original Windows TPM smart card always returns a 17-byte ATR.
 #[derive(Debug, Clone)]
 pub struct Atr(Vec<u8>);
 
