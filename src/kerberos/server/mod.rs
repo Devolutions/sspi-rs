@@ -36,6 +36,8 @@ use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
 use secrecy::SecretSlice;
 
+use crate::channel_bindings::ChannelBindings;
+use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::kerberos::server::extractors::client_upn;
 use crate::kerberos::server::generators::generate_tgt_rep;
 use crate::utils::trim_leading_zeros;
@@ -456,15 +458,25 @@ pub async fn accept_security_context(
                 authenticator_vno,
                 crealm,
                 cname,
-                cksum: _,
+                cksum,
                 cusec,
                 ctime,
                 subkey,
                 seq_number,
-                authorization_data: _,
+                authorization_data,
             } = decrypt_ap_req_authenticator(&session_key, &ap_req)?.0;
 
             expect_integer(&authenticator_vno.0, KERBEROS_VERSION, "authenticator version")?;
+
+            let channel_bindings = SecurityBuffer::find_buffer(input, BufferType::ChannelBindings)
+                .ok()
+                .map(|buffer| ChannelBindings::from_bytes(&buffer.buffer))
+                .transpose()?;
+            check_channel_bindings(
+                channel_bindings.as_ref(),
+                cksum.0.as_ref().map(|cksum| &cksum.0),
+                authorization_data.0.as_ref().map(|data| &data.0),
+            )?;
 
             // RFC 4121 §4.2: if the initiator places a subkey in its
             // Authenticator and the acceptor returns no subkey of its own
@@ -761,6 +773,74 @@ pub async fn accept_security_context(
     })
 }
 
+/// `AD-IF-RELEVANT` ([RFC 4120] 5.2.6.1): authorization data wrapped in another.
+const AD_IF_RELEVANT: u8 = 1;
+
+/// Checks the channel binding of the client against `expected`, the bindings of the connection the acceptor was
+/// given ([RFC 4121] 4.1.1.2, [MS-KILE] 3.2.5.8): the `Bnd` field of the GSS authenticator checksum must be the MD5
+/// of the `SEC_CHANNEL_BINDINGS`. As the NTLM acceptor does with a missing `MsvAvChannelBindings`, an absent or
+/// all-zero `Bnd` passes, unless the client announced channel binding with `KERB_AP_OPTIONS_CBT`. Nothing is
+/// checked when the acceptor has no bindings.
+///
+/// [RFC 4120]: https://www.rfc-editor.org/rfc/rfc4120
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.1.1.2
+/// [MS-KILE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/
+fn check_channel_bindings(
+    expected: Option<&ChannelBindings>,
+    cksum: Option<&picky_krb::data_types::Checksum>,
+    authorization_data: Option<&picky_krb::data_types::AuthorizationData>,
+) -> Result<()> {
+    use picky_krb::constants::gss_api::AUTHENTICATOR_CHECKSUM_TYPE;
+
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let bnd = cksum
+        .filter(|cksum| trim_leading_zeros(&cksum.cksumtype.0.0) == trim_leading_zeros(&AUTHENTICATOR_CHECKSUM_TYPE))
+        .and_then(|cksum| cksum.checksum.0.0.get(4..20))
+        .filter(|bnd| bnd.iter().any(|byte| *byte != 0));
+    match bnd {
+        Some(bnd) if bnd == compute_md5_channel_bindings_hash(expected)? => Ok(()),
+        Some(_) => Err(Error::new(
+            ErrorKind::BadBindings,
+            "the channel binding of the client is not that of the connection",
+        )),
+        None if authorization_data.is_some_and(announces_channel_binding) => Err(Error::new(
+            ErrorKind::BadBindings,
+            "the client announced channel binding (KERB_AP_OPTIONS_CBT) but sent none",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether `authorization_data` holds `AD-AUTH-DATA-AP-OPTIONS` with `KERB_AP_OPTIONS_CBT` ([MS-KILE] 2.2.11),
+/// directly or in `AD-IF-RELEVANT`, as Windows sends it. The value is a 32-bit little-endian integer; sspi-rs
+/// initiators send the two octets `40 00`.
+///
+/// [MS-KILE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/
+fn announces_channel_binding(authorization_data: &picky_krb::data_types::AuthorizationData) -> bool {
+    authorization_data.0.iter().any(|entry| {
+        cbt_option(entry)
+            || (trim_leading_zeros(&entry.ad_type.0.0) == [AD_IF_RELEVANT]
+                // One level only: Windows does not nest it further.
+                && picky_asn1_der::from_bytes::<picky_krb::data_types::AuthorizationData>(&entry.ad_data.0.0)
+                    .is_ok_and(|inner| inner.0.iter().any(cbt_option)))
+    })
+}
+
+/// Whether `entry` is `AD-AUTH-DATA-AP-OPTIONS` with `KERB_AP_OPTIONS_CBT`.
+fn cbt_option(entry: &picky_krb::data_types::AuthorizationDataInner) -> bool {
+    use picky_krb::constants::types::{AD_AUTH_DATA_AP_OPTION_TYPE, KERB_AP_OPTIONS_CBT};
+
+    let data = entry.ad_data.0.0.as_slice();
+    trim_leading_zeros(&entry.ad_type.0.0) == trim_leading_zeros(&AD_AUTH_DATA_AP_OPTION_TYPE)
+        && (data == KERB_AP_OPTIONS_CBT
+            || data
+                .get(..4)
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                .is_some_and(|bytes| u32::from_le_bytes(bytes) & 0x4000 != 0))
+}
+
 #[cfg(test)]
 mod tests {
     use picky_krb::constants::gss_api::TGT_REQ_TOKEN_ID;
@@ -1023,6 +1103,10 @@ mod tests {
             /// The client name in the authenticator.
             /// The ticket names `alice` as an `NT-PRINCIPAL`.
             authenticator_cname: PrincipalName,
+            /// The `Bnd` field of a GSS authenticator checksum, if the authenticator has one.
+            bnd: Option<[u8; 16]>,
+            /// The `AD-AUTH-DATA-AP-OPTIONS` value in `AD-IF-RELEVANT`, if the authenticator has one.
+            ap_options: Option<Vec<u8>>,
         }
 
         impl Default for Spec {
@@ -1038,6 +1122,8 @@ mod tests {
                     authenticator_subkey: None,
                     unsupported_authenticator_subkey: false,
                     authenticator_cname: alice(),
+                    bnd: None,
+                    ap_options: None,
                 }
             }
         }
@@ -1118,7 +1204,18 @@ mod tests {
                 authenticator_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![spec.authenticator_vno])),
                 crealm: ExplicitContextTag1::from(string("EXAMPLE.COM")),
                 cname: ExplicitContextTag2::from(spec.authenticator_cname.clone()),
-                cksum: Optional::from(None),
+                cksum: Optional::from(spec.bnd.map(|bnd| {
+                    // Lgth (16), Bnd, Flags ([RFC 4121] 4.1.1).
+                    let mut value = 16u32.to_le_bytes().to_vec();
+                    value.extend_from_slice(&bnd);
+                    value.extend_from_slice(&0u32.to_le_bytes());
+                    ExplicitContextTag3::from(picky_krb::data_types::Checksum {
+                        cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(
+                            picky_krb::constants::gss_api::AUTHENTICATOR_CHECKSUM_TYPE.to_vec(),
+                        )),
+                        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(value)),
+                    })
+                })),
                 cusec: ExplicitContextTag4::from(IntegerAsn1::from(vec![0])),
                 ctime: ExplicitContextTag5::from(time(now)),
                 subkey: Optional::from(if spec.unsupported_authenticator_subkey {
@@ -1137,7 +1234,19 @@ mod tests {
                     })
                 }),
                 seq_number: Optional::from(None),
-                authorization_data: Optional::from(None),
+                authorization_data: Optional::from(spec.ap_options.as_ref().map(|options| {
+                    let entry = |ad_type: Vec<u8>, ad_data: Vec<u8>| picky_krb::data_types::AuthorizationDataInner {
+                        ad_type: ExplicitContextTag0::from(IntegerAsn1::from(ad_type)),
+                        ad_data: ExplicitContextTag1::from(OctetStringAsn1::from(ad_data)),
+                    };
+                    let options = picky_krb::data_types::AuthorizationData::from(vec![entry(
+                        picky_krb::constants::types::AD_AUTH_DATA_AP_OPTION_TYPE.to_vec(),
+                        options.clone(),
+                    )]);
+                    picky_asn1::wrapper::ExplicitContextTag8::from(picky_krb::data_types::AuthorizationData::from(
+                        vec![entry(vec![AD_IF_RELEVANT], picky_asn1_der::to_vec(&options).unwrap())],
+                    ))
+                })),
             });
 
             let mut ap_req = generate_ap_req(
@@ -1187,6 +1296,117 @@ mod tests {
 
         fn accept_token(kerberos: &mut Kerberos, token: &[u8]) -> Result<AcceptSecurityContextResult> {
             accept_token_with_output(kerberos, token).map(|(result, _output)| result)
+        }
+
+        /// The `SEC_CHANNEL_BINDINGS` of `application_data` alone, as TLS channel bindings are.
+        fn sec_channel_bindings(application_data: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![0u8; 24];
+            bytes.extend_from_slice(&u32::try_from(application_data.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&32u32.to_le_bytes());
+            bytes.extend_from_slice(application_data);
+            bytes
+        }
+
+        /// Accepts the AP-REQ of `spec` on a connection whose channel bindings are `bindings`, if any.
+        fn accept_with_bindings(spec: &Spec, bindings: Option<&[u8]>) -> Result<AcceptSecurityContextResult> {
+            let mut kerberos = acceptor_for(&spec.cipher_suite);
+            kerberos.state = KerberosState::Server(KerberosServerState::Preauthentication);
+            let mut credentials_handle: Option<CredentialsBuffers> = None;
+            let mut input = vec![SecurityBuffer::new(
+                picky_asn1_der::to_vec(&ap_req(spec)).unwrap(),
+                BufferType::Token,
+            )];
+            if let Some(bindings) = bindings {
+                input.push(SecurityBuffer::new(bindings.to_vec(), BufferType::ChannelBindings));
+            }
+            let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+            let builder = kerberos
+                .accept_security_context()
+                .with_credentials_handle(&mut credentials_handle)
+                .with_context_requirements(ServerRequestFlags::USE_DCE_STYLE)
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_input(&mut input)
+                .with_output(&mut output);
+            let mut generator = SspiImpl::accept_security_context_impl(&mut kerberos, builder)?;
+            match generator.start() {
+                GeneratorState::Completed(result) => result,
+                GeneratorState::Suspended(_) => Err(Error::new(ErrorKind::InternalError, "unexpected KDC request")),
+            }
+        }
+
+        const TLS_BINDINGS: &[u8] = b"tls-server-end-point:0123456789abcdef0123456789abcdef";
+
+        fn bnd_of(application_data: &[u8]) -> [u8; 16] {
+            compute_md5_channel_bindings_hash(
+                &ChannelBindings::from_bytes(sec_channel_bindings(application_data)).unwrap(),
+            )
+            .unwrap()
+        }
+
+        /// Windows' `AD-AUTH-DATA-AP-OPTIONS`: `KERB_AP_OPTIONS_CBT` as a 32-bit little-endian integer.
+        fn cbt_option() -> Option<Vec<u8>> {
+            Some(0x4000u32.to_le_bytes().to_vec())
+        }
+
+        // RFC 4121 §4.1.1.2: the Bnd of the client is that of the connection.
+        #[rstest]
+        #[case::without_the_cbt_option(None)]
+        #[case::with_the_cbt_option(cbt_option())]
+        #[case::with_the_cbt_option_as_sspi_rs_sends_it(Some(vec![0x40, 0x00]))]
+        fn a_matching_channel_binding_is_accepted(#[case] ap_options: Option<Vec<u8>>) {
+            let spec = Spec {
+                bnd: Some(bnd_of(TLS_BINDINGS)),
+                ap_options,
+                ..Spec::default()
+            };
+            accept_with_bindings(&spec, Some(&sec_channel_bindings(TLS_BINDINGS))).unwrap();
+        }
+
+        // A binding to another connection is a relayed authentication: SEC_E_BAD_BINDINGS.
+        #[test]
+        fn a_channel_binding_to_another_connection_is_rejected() {
+            let spec = Spec {
+                bnd: Some(bnd_of(b"tls-server-end-point:another certificate")),
+                ..Spec::default()
+            };
+            let error = accept_with_bindings(&spec, Some(&sec_channel_bindings(TLS_BINDINGS))).unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::BadBindings, "{error}");
+        }
+
+        // As with a missing MsvAvChannelBindings in NTLM, an absent or zero Bnd passes: older clients send none.
+        #[rstest]
+        #[case::no_checksum(None)]
+        #[case::a_zero_bnd(Some([0; 16]))]
+        fn an_absent_channel_binding_is_accepted(#[case] bnd: Option<[u8; 16]>) {
+            let spec = Spec { bnd, ..Spec::default() };
+            accept_with_bindings(&spec, Some(&sec_channel_bindings(TLS_BINDINGS))).unwrap();
+        }
+
+        // MS-KILE 3.2.5.8: a client that announces channel binding (KERB_AP_OPTIONS_CBT) must send it.
+        #[rstest]
+        #[case::no_checksum(None)]
+        #[case::a_zero_bnd(Some([0; 16]))]
+        fn an_announced_channel_binding_must_be_sent(#[case] bnd: Option<[u8; 16]>) {
+            let spec = Spec {
+                bnd,
+                ap_options: cbt_option(),
+                ..Spec::default()
+            };
+            let error = accept_with_bindings(&spec, Some(&sec_channel_bindings(TLS_BINDINGS))).unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::BadBindings, "{error}");
+        }
+
+        // Without channel bindings of its own, the acceptor has nothing to compare.
+        #[test]
+        fn an_acceptor_without_channel_bindings_checks_nothing() {
+            let spec = Spec {
+                bnd: Some(bnd_of(b"tls-server-end-point:another certificate")),
+                ap_options: cbt_option(),
+                ..Spec::default()
+            };
+            accept_with_bindings(&spec, None).unwrap();
         }
 
         /// Feeds the encoded AP-REQ to the acceptor as the first token of a new context.
