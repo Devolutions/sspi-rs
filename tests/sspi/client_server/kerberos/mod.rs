@@ -5,6 +5,7 @@ mod context_validator;
 mod iakerb;
 pub(super) mod kdc;
 pub(super) mod network_client;
+pub(super) mod service_names;
 
 use std::collections::HashMap;
 use std::panic;

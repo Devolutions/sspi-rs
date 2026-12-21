@@ -73,6 +73,9 @@ pub struct ServerProperties {
     /// AP-REQ against whichever SPN the client's ticket actually names — not
     /// just one pinned name — matching the behavior of MIT/Heimdal GSSAPI
     /// acceptors that key off the whole keytab.
+    ///
+    /// Kerberos user-to-user authentication accepts these names too.
+    /// Its tickets are encrypted with the session key of the acceptor's own TGT, so their keys are not used then.
     pub additional_service_keys: Vec<(PrincipalName, SecretSlice<u8>)>,
     /// User credentials on whose behalf the TGT ticket will be requested.
     ///
@@ -149,6 +152,16 @@ impl ServerProperties {
         };
         self.additional_service_keys.push((principal, key));
         Ok(())
+    }
+
+    /// Whether `sname` is the primary [`service_name`](Self::service_name) or one of the
+    /// [`additional_service_keys`](Self::additional_service_keys), comparing name components only.
+    pub(crate) fn is_configured_service(&self, sname: &PrincipalName) -> bool {
+        self.service_name.name_string.0 == sname.name_string.0
+            || self
+                .additional_service_keys
+                .iter()
+                .any(|(spn, _)| spn.name_string.0 == sname.name_string.0)
     }
 
     /// Resolve the ticket-decryption key for an incoming AP-REQ whose ticket
@@ -397,18 +410,26 @@ pub async fn accept_security_context(
             //
             // A keytab may carry keys for several host SPNs; accept whichever
             // one the ticket actually names and decrypt with its key.
-            let ticket_decryption_key =
+            //
+            // A user-to-user ticket is encrypted with the session key of the acceptor's own TGT,
+            // whichever configured service it names.
+            let ticket_decryption_key = if server.krb5_user_to_user {
                 server_data
-                    .ticket_decryption_key_for(ticket_service_name)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidToken,
-                            format!(
-                                "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
-                                ticket_service_name, server_data.service_name
-                            ),
-                        )
-                    })?;
+                    .ticket_decryption_key
+                    .as_ref()
+                    .filter(|_| server_data.is_configured_service(ticket_service_name))
+            } else {
+                server_data.ticket_decryption_key_for(ticket_service_name)
+            };
+            let ticket_decryption_key = ticket_decryption_key.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidToken,
+                    format!(
+                        "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
+                        ticket_service_name, server_data.service_name
+                    ),
+                )
+            })?;
 
             let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
             let session_key = SecretSlice::from(ticket_enc_part.0.key.0.key_value.0.0.clone());

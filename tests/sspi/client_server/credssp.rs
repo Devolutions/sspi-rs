@@ -9,6 +9,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncTicketPart, KerberosStringAsn1, PrincipalName};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenTarg1};
 use picky_krb::messages::TgsReq;
+use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use sspi::credssp::{
     ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, CredentialsProxy, ServerMode, ServerState,
@@ -27,7 +28,7 @@ use url::Url;
 
 use super::kerberos::kdc::{CLIENT_COMPUTER_NAME, KDC_URL, KdcMock, MAX_TIME_SKEW, UserName, Validators};
 use super::kerberos::network_client::NetworkClientMock;
-use super::kerberos::{KrbEnvironment, ap_req_authenticator, init_krb_environment};
+use super::kerberos::{KrbEnvironment, ap_req_authenticator, init_krb_environment, service_names};
 use crate::client_server::TARGET_NAME;
 use crate::client_server::kerberos::kdc::SERVER_COMPUTER_NAME;
 use crate::common::CredentialsProxyImpl;
@@ -441,6 +442,47 @@ fn credssp_server_authorizing_kerberos_externally_refuses_an_ntlm_client_with_a_
     let error = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap_err();
 
     assert_eq!(error.error_type, ErrorKind::LogonDenied);
+}
+
+/// Runs CredSSP, which authenticates with user-to-user Kerberos, against an acceptor configured for two service names.
+fn credssp_with_two_service_names(target_service: &str) -> sspi::Result<AuthIdentity> {
+    let (credentials, mut network_client) = service_names::environment();
+    let mut client = kerberos_client(credentials.clone(), service_names::target_name(target_service));
+    let mut server = CredSspServer::new(
+        PUBLIC_KEY.to_vec(),
+        IdentityList(Vec::new()),
+        ServerMode::Negotiate(NegotiateConfig::new(
+            Box::new(service_names::kerberos_server_config(&credentials)),
+            Some(String::from("kerberos,!ntlm")),
+            SERVER_COMPUTER_NAME.into(),
+        )),
+    )
+    .unwrap()
+    .authorizing_kerberos_externally();
+
+    run_credssp_until_finished(&mut client, &mut server, &mut network_client)
+}
+
+// oracle: a WinRM listener is reached as `WSMAN/host` by Windows and as `HTTP/host` by other clients; an acceptor
+// configured for both has to authenticate either.
+#[rstest]
+#[case::first_service_name(service_names::FIRST_SERVICE)]
+#[case::second_service_name(service_names::SECOND_SERVICE)]
+fn credssp_kerberos_authenticates_a_client_of_any_configured_service_name(#[case] target_service: &str) {
+    let delegated = credssp_with_two_service_names(target_service).unwrap();
+
+    assert_eq!(
+        delegated.username,
+        init_krb_environment().credentials.to_auth_identity().unwrap().username
+    );
+}
+
+#[test]
+fn credssp_kerberos_refuses_a_client_of_an_unconfigured_service_name() {
+    let error = credssp_with_two_service_names(service_names::UNCONFIGURED_SERVICE).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::InvalidToken);
+    assert!(error.description.contains("invalid ticket service name"), "{error}");
 }
 
 const MS_KRB5_OID: &str = "1.2.840.48018.1.2.2";

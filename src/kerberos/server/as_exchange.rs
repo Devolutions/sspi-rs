@@ -34,25 +34,22 @@ pub(crate) async fn request_tgt(
     tgt_req: &TgtReq,
     yield_point: &mut YieldPointLocal,
 ) -> Result<Ticket> {
-    let service_name = &server
-        .server
-        .as_ref()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidHandle,
-                "Kerberos server properties are not initialized",
-            )
-        })?
-        .service_name;
+    let server_props = server.server.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidHandle,
+            "Kerberos server properties are not initialized",
+        )
+    })?;
     // [6.2.  Principal Names](https://www.rfc-editor.org/rfc/rfc4120#section-6.2)
     // Only the components identify the service, `name-type` is a hint.
     // MIT-based clients such as FreeRDP send `NT-SRV-HST` while the acceptor is configured with `NT-SRV-INST`.
-    if tgt_req.server_name.0.name_string.0 != service_name.name_string.0 {
+    // The client may target any of the configured services: the TGT serves all of them.
+    if !server_props.is_configured_service(&tgt_req.server_name.0) {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             format!(
-                "invalid ticket service name ({:?}): Kerberos server is configured for {:?}",
-                tgt_req.server_name.0, service_name
+                "invalid ticket service name ({:?}): no matching service name configured (primary {:?})",
+                tgt_req.server_name.0, server_props.service_name
             ),
         ));
     }
