@@ -33,6 +33,8 @@ const KERBEROS_VERSION: u8 = 0x05;
 /// > the realm of the KDC issuing the TGS ticket, and a two-part name of type NT-SRV-INST,
 /// > with the first part "krbtgt" and the second part the name of the realm that will accept the TGT.
 const TGT_SERVICE_NAME: &str = "krbtgt";
+/// Service class of the Terminal Server, the only service [`handle_kdc_proxy_message`] issues tickets for.
+const TERMSRV_SERVICE_NAME: &str = "TERMSRV";
 
 /// Returns the username of the client principal in the `user@domain` form used by [`DomainUser`].
 fn client_username(cname: &PrincipalName, realm: &str) -> Result<String, KdcError> {
@@ -191,36 +193,84 @@ fn validate_kdc_options(options: &KerberosFlags, allow_enc_tkt_in_skey: bool) ->
     Ok(())
 }
 
-/// Validates the service name of the incoming [KdcReqBody].
-fn validate_request_sname(sname: &PrincipalName, expected_snames: &[&str]) -> Result<(), KdcError> {
-    // RFC 4120 §6.2: the name-type is a hint, so only the name components are compared.
-    let mut sname = sname.name_string.0.0.iter().map(|name| name.to_string());
+/// Returns whether `sname` has exactly the `expected` components.
+///
+/// RFC 4120 §6.2: the name-type is a hint, so only the name components are compared.
+/// The components are compared case-insensitively, the way Active Directory does.
+/// An empty `expected` matches no name.
+fn sname_matches(sname: &PrincipalName, expected: &[&str]) -> bool {
+    let components = &sname.name_string.0.0;
 
-    for expected_sname in expected_snames {
-        let service_name = sname
-            .next()
-            .ok_or_else(|| KdcError::InvalidSname(format!("'{expected_sname}' is not present in KDC request sname")))?;
-
-        if !service_name.eq_ignore_ascii_case(expected_sname) {
-            return Err(KdcError::InvalidSname(format!(
-                "KDC request sname ({service_name}) is not equal to '{expected_sname}'",
-            )));
-        }
-    }
-
-    if let Some(service_name) = sname.next() {
-        return Err(KdcError::InvalidSname(format!(
-            "unexpected {service_name} service name: KDC request sname has too many names inside",
-        )));
-    }
-
-    Ok(())
+    !expected.is_empty()
+        && components.len() == expected.len()
+        && components
+            .iter()
+            .zip(expected)
+            .all(|(component, expected)| component.to_string().eq_ignore_ascii_case(expected))
 }
 
-/// Handles [KdcProxyMessage] by mimicking the KDC.
+/// Validates the service name of the incoming [KdcReqBody] against the allowed service names.
+///
+/// Each allowed service name is the list of its components, for example `["MSSQLSvc", "sql.example.com:1433"]`.
+fn validate_request_sname(sname: &PrincipalName, allowed_snames: &[&[&str]]) -> Result<(), KdcError> {
+    if allowed_snames.iter().any(|allowed| sname_matches(sname, allowed)) {
+        return Ok(());
+    }
+
+    let requested = sname
+        .name_string
+        .0
+        .0
+        .iter()
+        .map(|component| component.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    Err(KdcError::InvalidSname(format!(
+        "KDC request sname ({requested}) is not a service name of this KDC",
+    )))
+}
+
+/// Handles [KdcProxyMessage] by mimicking the KDC, issuing service tickets only for `TERMSRV/<hostname>`.
+///
+/// It is [`handle_kdc_proxy_message_for_services`] with the single service name `TERMSRV/<hostname>`,
+/// the service principal name of an RDP server.
+///
+/// # Errors
+///
+/// See [`handle_kdc_proxy_message_for_services`].
+pub fn handle_kdc_proxy_message(
+    msg: KdcProxyMessage,
+    kdc_config: &KerberosServer,
+    hostname: &str,
+) -> Result<KdcProxyMessage, Asn1DerError> {
+    handle_kdc_proxy_message_for_services(msg, kdc_config, &[&[TERMSRV_SERVICE_NAME, hostname]])
+}
+
+/// Handles [KdcProxyMessage] by mimicking the KDC, issuing service tickets only for the given service names.
 ///
 /// The incoming [KdcProxyMessage] must contain either [AsReq] or [TgsReq] Kerberos message inside,
 /// preceded by its 4-byte big-endian length.
+///
+/// Each entry of `services` is a service principal name split into its components, without the realm:
+///
+/// | Service principal name | `services` entry |
+/// | --- | --- |
+/// | `TERMSRV/rdp.example.com` | `&["TERMSRV", "rdp.example.com"]` |
+/// | `MSSQLSvc/sql.example.com:1433` | `&["MSSQLSvc", "sql.example.com:1433"]` |
+/// | `ldap/dc.example.com/example.com` | `&["ldap", "dc.example.com", "example.com"]` |
+///
+/// A TGS-REQ gets a ticket only when its `sname` has exactly the components of one entry.
+/// The components are compared case-insensitively, as Active Directory does; a port or an instance name
+/// is part of its component, so `MSSQLSvc/sql.example.com:1434` does not match the entry above.
+/// The name-type of the `sname` is not compared, because [RFC 4120 §6.2] makes it only a hint.
+/// Any other `sname` is refused with `KDC_ERR_S_PRINCIPAL_UNKNOWN`, and an empty entry matches nothing.
+///
+/// Every issued service ticket is encrypted with [`KerberosServer::ticket_decryption_key`], or, for
+/// user-to-user authentication, with the session key of the TGT of [`KerberosServer::service_user`],
+/// whichever service it names.
+///
+/// [RFC 4120 §6.2]: https://www.rfc-editor.org/rfc/rfc4120#section-6.2
 ///
 /// # Errors
 ///
@@ -228,10 +278,10 @@ fn validate_request_sname(sname: &PrincipalName, expected_snames: &[&str]) -> Re
 /// or when encoding the reply fails.
 /// Kerberos-level errors, including a message that is neither an AS-REQ nor a TGS-REQ,
 /// are returned to the client as an encoded KRB-ERROR inside the resulting [KdcProxyMessage].
-pub fn handle_kdc_proxy_message(
+pub fn handle_kdc_proxy_message_for_services(
     msg: KdcProxyMessage,
     kdc_config: &KerberosServer,
-    hostname: &str,
+    services: &[&[&str]],
 ) -> Result<KdcProxyMessage, Asn1DerError> {
     let KdcProxyMessage {
         kerb_message,
@@ -259,7 +309,7 @@ pub fn handle_kdc_proxy_message(
             Err(kdc_err) => picky_asn1_der::to_vec(&kdc_err.into_krb_error(&as_req.0.req_body, kdc_config))?,
         }
     } else if let Ok(tgs_req) = picky_asn1_der::from_bytes::<TgsReq>(raw_krb_message) {
-        match handle_tgs_req(&tgs_req, kdc_config, hostname) {
+        match handle_tgs_req(&tgs_req, kdc_config, services) {
             Ok(tgs_rep) => picky_asn1_der::to_vec(&tgs_rep)?,
             Err(kdc_err) => picky_asn1_der::to_vec(&kdc_err.into_krb_error(&tgs_req.0.req_body, kdc_config))?,
         }

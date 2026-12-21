@@ -47,9 +47,48 @@ fn at(offset_secs: i64) -> GeneralizedTimeAsn1 {
 // oracle: mutant a name with an extra component is accepted
 #[case::extra_component(NT_SRV_INST, &["krbtgt", "EXAMPLE.COM", "extra"], false)]
 fn sname_validation(#[case] name_type: u8, #[case] names: &[&str], #[case] valid: bool) {
-    let result = validate_request_sname(&name(name_type, names), &["krbtgt", "EXAMPLE.COM"]);
+    let result = validate_request_sname(&name(name_type, names), &[&["krbtgt", "EXAMPLE.COM"]]);
 
     assert_eq!(result.is_ok(), valid);
+}
+
+/// Service names of a KDC that serves an RDP host, a SQL Server instance on a port and an LDAP service of a domain.
+const SERVICES: &[&[&str]] = &[
+    &["TERMSRV", "rdp.example.com"],
+    &["MSSQLSvc", "sql.example.com:1433"],
+    &["ldap", "dc.example.com", "example.com"],
+];
+
+// A service name is accepted when it has exactly the components of one of the allowed service names.
+#[rstest]
+// oracle: mutant only the first allowed service name is checked
+#[case::second_entry(&["MSSQLSvc", "sql.example.com:1433"], true)]
+// oracle: mutant only the first allowed service name is checked
+#[case::three_components(&["ldap", "dc.example.com", "example.com"], true)]
+// oracle: mutant the host is compared case-sensitively
+#[case::host_case_insensitive(&["MSSQLSvc", "SQL.Example.COM:1433"], true)]
+// oracle: mutant the port is not part of the compared component
+#[case::other_port(&["MSSQLSvc", "sql.example.com:1434"], false)]
+// oracle: mutant the port is not part of the compared component
+#[case::missing_port(&["MSSQLSvc", "sql.example.com"], false)]
+// oracle: mutant the service class and the host are checked against different entries
+#[case::components_of_different_entries(&["TERMSRV", "sql.example.com:1433"], false)]
+// oracle: mutant a name that is a prefix of an allowed name is accepted
+#[case::prefix_of_an_entry(&["ldap", "dc.example.com"], false)]
+// oracle: mutant a name with an extra component is accepted
+#[case::extra_component(&["TERMSRV", "rdp.example.com", "extra"], false)]
+fn sname_validation_against_several_services(#[case] names: &[&str], #[case] valid: bool) {
+    let result = validate_request_sname(&name(NT_SRV_INST, names), SERVICES);
+
+    assert_eq!(result.is_ok(), valid);
+}
+
+#[test]
+fn empty_service_name_matches_no_name() {
+    // oracle: mutant an empty allowed service name matches a request sname without components
+    let result = validate_request_sname(&name(NT_SRV_INST, &[]), &[&[]]);
+
+    assert!(result.is_err());
 }
 
 #[test]

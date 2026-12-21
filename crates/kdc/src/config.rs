@@ -15,7 +15,9 @@ pub struct DomainUser {
 
 /// Kerberos server config
 ///
-/// This config is used to configure the Kerberos server during RDP proxying.
+/// This config is used to configure the Kerberos server during proxying with credential injection.
+/// The service names the KDC issues tickets for are given to the entry point, not set here:
+/// see [`handle_kdc_proxy_message_for_services`](crate::handle_kdc_proxy_message_for_services).
 #[derive(Debug, Clone)]
 pub struct KerberosServer {
     /// KDC and Kerberos Application Server realm.
@@ -36,6 +38,7 @@ pub struct KerberosServer {
     ///
     /// This key is used to decrypt the TGS ticket sent by the client. If you do not plan
     /// to use Kerberos U2U authentication, then the `ticket_decryption_key` is required.
+    /// Service tickets are encrypted with it whichever allowed service they name.
     pub ticket_decryption_key: Option<SecretSlice<u8>>,
     /// The domain user credentials for the Kerberos U2U authentication.
     ///

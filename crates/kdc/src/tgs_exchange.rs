@@ -30,9 +30,6 @@ use crate::{
     supported_cipher_suite, validate_kdc_options, validate_request_from_and_till, validate_request_sname,
 };
 
-/// Kerberos service name for the Terminal Server.
-const TERMSRV: &str = "TERMSRV";
-
 /// Resulting data after the TGS pre-authentication.
 struct TgsPreAuth {
     /// Extracted key from the PA-DATA.
@@ -89,7 +86,7 @@ fn open_tgt(
 
     // * The first string in sname must be equal to TGT_SERVICE_NAME.
     // * The second string in sname must be equal to KDC realm.
-    validate_request_sname(&sname.0, &[TGT_SERVICE_NAME, realm])?;
+    validate_request_sname(&sname.0, &[&[TGT_SERVICE_NAME, realm]])?;
 
     let cipher = supported_cipher_suite(enc_part.0.etype.0.0.as_slice())?.cipher();
 
@@ -306,7 +303,7 @@ fn tgs_preauth(
 pub(super) fn handle_tgs_req(
     tgs_req: &TgsReq,
     kdc_config: &KerberosServer,
-    hostname: &str,
+    services: &[&[&str]],
 ) -> Result<TgsRep, KdcError> {
     let KdcReq {
         pvno,
@@ -356,10 +353,8 @@ pub(super) fn handle_tgs_req(
         .as_ref()
         .ok_or(KdcError::InvalidSname("sname is missing in TGS_REQ".to_owned()))?
         .0;
-    // The TGS_REQ service name must meet the following requirements:
-    // * The first string in sname must be equal to [TERMSRV].
-    // * The second string in sname must be equal to Devolutions Gateway hostname.
-    validate_request_sname(sname, &[TERMSRV, hostname])?;
+    // The KDC issues tickets only for the service names it was given.
+    validate_request_sname(sname, services)?;
 
     let pa_datas = &padata
         .0
@@ -410,8 +405,8 @@ pub(super) fn handle_tgs_req(
         // > ...the name of the requested server will be compared to the name of the client in the additional ticket.
         // > If it is different, the request will be rejected.
         //
-        // The requested server is always `TERMSRV/<hostname>`, so the additional ticket is compared with
-        // the configured service user instead. Without one, any client's TGT would be accepted, and the
+        // The requested server is one of the given service names, which are not principals of the KDC database,
+        // so the additional ticket is compared with the configured service user instead. Without one, any client's TGT would be accepted, and the
         // issued ticket would be encrypted with a key that the requester chose.
         let service_user = kdc_config.service_user.as_ref().ok_or(KdcError::BadOption(
             "user-to-user authentication requires a configured service user",

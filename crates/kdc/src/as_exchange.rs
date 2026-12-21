@@ -143,7 +143,7 @@ pub(super) fn handle_as_req(as_req: &AsReq, kdc_config: &KerberosServer) -> Resu
     // The AS_REQ service name must meet the following requirements:
     // * The first string in sname must be equal to TGT_SERVICE_NAME.
     // * The second string in sname must be equal to KDC realm.
-    validate_request_sname(&sname, &[TGT_SERVICE_NAME, &kdc_config.realm])?;
+    validate_request_sname(&sname, &[&[TGT_SERVICE_NAME, &kdc_config.realm]])?;
 
     let realm = realm_asn1.0.0.as_utf8();
     if !realm.eq_ignore_ascii_case(&kdc_config.realm) {

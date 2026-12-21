@@ -220,6 +220,14 @@ pub fn exchange_raw(raw: &[u8], config: &KerberosServer) -> Vec<u8> {
     reply.kerb_message.0.0[4..].to_vec()
 }
 
+/// Like [`exchange_raw`], through the entry point that issues tickets for the given service names.
+pub fn exchange_raw_for_services(raw: &[u8], config: &KerberosServer, services: &[&[&str]]) -> Vec<u8> {
+    let message = kkdcp_message(raw, u32::try_from(raw.len()).unwrap());
+
+    let reply = kdc::handle_kdc_proxy_message_for_services(message, config, services).unwrap();
+    reply.kerb_message.0.0[4..].to_vec()
+}
+
 pub enum Reply<R> {
     Ok(R),
     Err(KrbError),
@@ -256,10 +264,23 @@ pub fn send_as(req: &AsReq, config: &KerberosServer) -> Reply<AsRep> {
 }
 
 pub fn send_tgs(req: &TgsReq, config: &KerberosServer) -> Reply<TgsRep> {
-    let raw = exchange_raw(&picky_asn1_der::to_vec(req).unwrap(), config);
-    match picky_asn1_der::from_bytes::<TgsRep>(&raw) {
+    parse_tgs_reply(&exchange_raw(&picky_asn1_der::to_vec(req).unwrap(), config))
+}
+
+/// Like [`send_tgs`], through the entry point that issues tickets for the given service names.
+pub fn send_tgs_for_services(req: &TgsReq, config: &KerberosServer, services: &[&[&str]]) -> Reply<TgsRep> {
+    parse_tgs_reply(&exchange_raw_for_services(
+        &picky_asn1_der::to_vec(req).unwrap(),
+        config,
+        services,
+    ))
+}
+
+/// Decodes a raw reply as either a TGS-REP or a KRB-ERROR.
+pub fn parse_tgs_reply(raw: &[u8]) -> Reply<TgsRep> {
+    match picky_asn1_der::from_bytes::<TgsRep>(raw) {
         Ok(rep) => Reply::Ok(rep),
-        Err(_) => Reply::Err(picky_asn1_der::from_bytes(&raw).expect("reply is neither TGS-REP nor KRB-ERROR")),
+        Err(_) => Reply::Err(picky_asn1_der::from_bytes(raw).expect("reply is neither TGS-REP nor KRB-ERROR")),
     }
 }
 
@@ -492,6 +513,13 @@ pub fn tgs_req_body() -> KdcReqBody {
 /// A TGS-REQ for `TERMSRV/HOSTNAME` with a valid PA-TGS-REQ for `tgt`.
 pub fn valid_tgs_request(tgt: &Tgt) -> TgsReq {
     let body = tgs_req_body();
+    tgs_req(Some(vec![tgt.pa_tgs_req(&tgt.session_key, None, &body)]), body)
+}
+
+/// A TGS-REQ for the service name `sname` with a valid PA-TGS-REQ for `tgt`.
+pub fn tgs_request_for_service(tgt: &Tgt, sname: &[&str]) -> TgsReq {
+    let mut body = tgs_req_body();
+    body.sname = Optional::from(Some(ExplicitContextTag3::from(principal(NT_SRV_INST, sname))));
     tgs_req(Some(vec![tgt.pa_tgs_req(&tgt.session_key, None, &body)]), body)
 }
 
