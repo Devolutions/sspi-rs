@@ -184,7 +184,7 @@ bitflags::bitflags! {
     ///
     /// Current state of this reader: is a DWORD possibly OR'd with the following values:
     #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-    pub struct State: Dword {
+    struct State: Dword {
         /// There is no card in the reader.
         const Absent = 0x0002;
         /// There is a card in the reader, but it has not been moved into position for use.
@@ -200,19 +200,38 @@ bitflags::bitflags! {
     }
 }
 
-impl From<State> for winscard::winscard::State {
-    fn from(value: State) -> Self {
-        #[allow(clippy::useless_conversion)]
-        let bits: u32 = value.bits().try_into().expect("Card state value should fit in u32");
-        if let Ok(state) = Self::try_from(bits) {
-            // If the pcsc-lite card state has only one bit set, then we can safely convert it to the Windows WinSCard state.
-            state
+/// Translates the card state reported by `pcsc-lite` into its Windows counterpart.
+///
+/// `pcsc-lite` combines every flag that applies, while Windows reports one state, so the most advanced flag decides.
+///
+/// `protocol` is the active protocol reported together with the state.
+/// `pcsc-lite` keeps a card in the negotiable state after it has negotiated a protocol, while Windows reports
+/// the specific state then, and declares the protocol meaningful only in that state.
+pub fn pcsc_lite_state_to_win_scard(state: Dword, protocol: Protocol) -> winscard::winscard::State {
+    use winscard::winscard::State as WinScardState;
+
+    // The `pcsc-lite` client returns the number of card events in the bits above the low 16.
+    // No flag is declared there, so the truncation drops the number.
+    let state = State::from_bits_truncate(state);
+
+    if state.contains(State::Specific) {
+        WinScardState::Specific
+    } else if state.contains(State::Negotiable) {
+        if protocol == Protocol::UNDEFINED {
+            WinScardState::Negotiable
         } else {
-            // If the pcsc-lite card state has more then one bit set, then we just return the `State::Specific` state. The Windows
-            // WinSCard usually returns this state for the working inserted smart card. We do the same for the emulated smart cards
-            // and for the system scards in the case of state uncertainty.
-            Self::Specific
+            WinScardState::Specific
         }
+    } else if state.contains(State::Powered) {
+        WinScardState::Powered
+    } else if state.contains(State::Swallowed) {
+        WinScardState::Swallowed
+    } else if state.contains(State::Present) {
+        WinScardState::Present
+    } else if state.contains(State::Absent) {
+        WinScardState::Absent
+    } else {
+        WinScardState::Unknown
     }
 }
 
@@ -433,11 +452,11 @@ mod tests {
     use std::ptr;
 
     use rstest::rstest;
-    use winscard::winscard::{CurrentState, Protocol, ReaderState, ShareMode};
+    use winscard::winscard::{CurrentState, Protocol, ReaderState, ShareMode, State};
 
     use super::{
-        Dword, MAX_ATR_SIZE, ScardReaderState, pcsc_lite_protocol_to_win_scard, win_scard_ctl_code_to_pcsc_lite,
-        win_scard_protocols_to_pcsc_lite,
+        Dword, MAX_ATR_SIZE, ScardReaderState, pcsc_lite_protocol_to_win_scard, pcsc_lite_state_to_win_scard,
+        win_scard_ctl_code_to_pcsc_lite, win_scard_protocols_to_pcsc_lite,
     };
 
     fn reader_state(atr_len: usize) -> ReaderState<'static> {
@@ -590,6 +609,31 @@ mod tests {
         #[case] expected: Dword,
     ) {
         assert_eq!(win_scard_protocols_to_pcsc_lite(share_mode, requested), expected);
+    }
+
+    // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_UNKNOWN: the native state flags.
+    // oracle: spec Microsoft Learn winscard.h §SCardStatusW function: the state is `SCARD_NEGOTIABLE` while the card
+    // awaits PTS negotiation, and `SCARD_SPECIFIC` once a protocol is established.
+    #[rstest]
+    #[case::none(0x0, Protocol::UNDEFINED, State::Unknown)]
+    #[case::unknown(0x1, Protocol::UNDEFINED, State::Unknown)]
+    #[case::powered(0x14, Protocol::UNDEFINED, State::Powered)]
+    // oracle: reference pcsc-lite src/eventhandler.c: the states that the daemon reports.
+    #[case::absent(0x2, Protocol::UNDEFINED, State::Absent)]
+    #[case::present(0x4, Protocol::UNDEFINED, State::Present)]
+    #[case::swallowed(0x0C, Protocol::UNDEFINED, State::Swallowed)]
+    #[case::negotiable(0x34, Protocol::UNDEFINED, State::Negotiable)]
+    #[case::negotiable_with_protocol(0x34, Protocol::T0, State::Specific)]
+    // oracle: reference macOS 27.0.1 PCSC.framework: shared T=1, shared RAW, and direct connections to a YubiKey.
+    #[case::macos_shared_t1(0x54, Protocol::T1, State::Specific)]
+    #[case::macos_shared_raw(0x34, Protocol::Raw, State::Specific)]
+    #[case::macos_direct(0x4, Protocol::Raw, State::Present)]
+    // oracle: reference pcsc-lite src/winscard_clnt.c §SCardStatus: the upper bits hold the event counter.
+    #[case::absent_after_events(0x0003_0002, Protocol::UNDEFINED, State::Absent)]
+    #[case::present_after_events(0x0003_0004, Protocol::UNDEFINED, State::Present)]
+    #[case::negotiable_after_events(0x0003_0034, Protocol::UNDEFINED, State::Negotiable)]
+    fn card_state_is_translated(#[case] native: Dword, #[case] protocol: Protocol, #[case] expected: State) {
+        assert_eq!(pcsc_lite_state_to_win_scard(native, protocol), expected);
     }
 
     #[test]
