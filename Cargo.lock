@@ -2068,9 +2068,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "picky"
-version = "7.0.0-rc.31"
+version = "7.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b68e625464f8515cc815801b1e3d1c35508cb3075cac16826ef8d676db021e0"
+checksum = "9d1667535a86dcc8fd9655b747318a01aa461b33cc83a216bb011e7a2d369799"
 dependencies = [
  "base64",
  "crypto-bigint",
@@ -2125,9 +2125,9 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1-x509"
-version = "0.16.0"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cec89648519f3512ee2fd81de3a398bd4eeb5f184f5c4c65b49def166aab2be1"
+checksum = "d42e497d02f9d756f2cf03d21200a60287f0ad82d8a179c255c3a43314a46899"
 dependencies = [
  "base64",
  "crypto-bigint",

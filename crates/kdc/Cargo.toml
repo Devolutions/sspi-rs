@@ -11,16 +11,16 @@ description = "A minimal Rust implementation of the KDC (Key Distribution Center
 
 [dependencies]
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
-picky-asn1-der = "0.5"
-picky-krb = "0.13"
+picky-asn1-der = "0.5.7"
+picky-krb = "0.13.3"
 tracing = { version = "0.1", default-features = false }
-time = { version = "0.3", default-features = false }
+time = { version = "0.3.1", default-features = false }
 
 thiserror = "2.0"
 argon2 = { version = "0.5", features = ["std"] }
 
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
-secrecy = "0.10"
+secrecy = "0.10.3"
 
 [dev-dependencies]
 rstest = { version = "0.26", default-features = false }
