@@ -417,6 +417,11 @@ fn verify_signed_auth_pack<'a>(signed_data: &'a SignedData, client_cert: &Cert) 
         return Err(KDC_ERROR_INVALID_SIG);
     }
 
+    // [Message Digest Calculation Process](https://www.rfc-editor.org/rfc/rfc5652#section-5.4):
+    // the signature covers the DER encoding of the `SET OF` signed attributes, which sorts them by their encodings.
+    let mut sorted_attributes = attributes.clone();
+    sorted_attributes.sort_by_cached_key(|attribute| picky_asn1_der::to_vec(attribute).unwrap());
+
     let public_key = client_cert.public_key();
     let signature_algorithm = &signer_info.signature_algorithm.0;
     let algorithm = match (public_key.kind(), hash) {
@@ -429,7 +434,7 @@ fn verify_signed_auth_pack<'a>(signed_data: &'a SignedData, client_cert: &Cert) 
     algorithm
         .verify(
             public_key,
-            &picky_asn1_der::to_vec(&Asn1SetOf::from(attributes.clone())).unwrap(),
+            &picky_asn1_der::to_vec(&Asn1SetOf::from(sorted_attributes)).unwrap(),
             &signer_info.signature.0.0,
         )
         .map_err(|_| KDC_ERROR_INVALID_SIG)?;
