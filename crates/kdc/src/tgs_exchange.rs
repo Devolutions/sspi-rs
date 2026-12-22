@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use argon2::password_hash::rand_core::{OsRng, RngCore as _};
+use ctutils::CtEq as _;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, IntegerAsn1, OctetStringAsn1, Optional,
@@ -171,7 +172,10 @@ fn verify_authenticator_checksum(
         .hasher(session_key, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM)
         .map_err(|_| KdcError::InternalError("failed to compute the TGS_REQ authenticator checksum"))?
         .checksum(&picky_asn1_der::to_vec(req_body)?);
-    if checksum.checksum.0.0 != expected {
+    // UNTESTED: the running time does not depend on where the checksums differ.
+    // Otherwise, a client that forges the checksum could learn how many leading octets are right.
+    // When changing this, check that the replacement documents a constant-time comparison of byte slices.
+    if !checksum.checksum.0.0.as_slice().ct_eq(expected.as_slice()).to_bool() {
         return Err(KdcError::Modified(
             "the TGS_REQ does not match the authenticator checksum",
         ));

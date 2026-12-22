@@ -10,6 +10,7 @@ authors = ["Devolutions Inc. <infos@devolutions.net>"]
 description = "A minimal Rust implementation of the KDC (Key Distribution Center)"
 
 [dependencies]
+ctutils = "0.4"
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
 picky-asn1-der = "0.5"
 picky-krb = "0.14"
