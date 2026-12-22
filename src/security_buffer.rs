@@ -1,7 +1,9 @@
 use std::fmt;
 use std::mem::take;
 
-use crate::{BufferType, Error, ErrorKind, Result, SecurityBuffer, SecurityBufferFlags, SecurityBufferType};
+#[cfg(feature = "ntlm")]
+use crate::SecurityBuffer;
+use crate::{BufferType, Error, ErrorKind, Result, SecurityBufferFlags, SecurityBufferType};
 
 /// A security buffer type with a mutable reference to the buffer data.
 /// unflagged
@@ -425,27 +427,32 @@ fn write_buffer(buf: &[u8], buf_name: &str, f: &mut fmt::Formatter<'_>) -> fmt::
 /// Buffer contents can be plaintext application data or key material.
 /// A log at `DEBUG` level or above must use this wrapper instead of the buffers' own `Debug` output.
 /// Obtain it with [`BufferSummaryExt::summary`].
+#[cfg(feature = "ntlm")]
 pub(crate) struct BufferSummary<'a, B>(&'a [B]);
 
 /// Adds [`summary`](BufferSummaryExt::summary) to slices of security buffers, so that a `tracing` field can be written
 /// as `buffers = ?message.summary()`.
+#[cfg(feature = "ntlm")]
 pub(crate) trait BufferSummaryExt<B> {
     /// Returns a `Debug` view of the buffers that shows only their types and lengths.
     fn summary(&self) -> BufferSummary<'_, B>;
 }
 
+#[cfg(feature = "ntlm")]
 impl<B> BufferSummaryExt<B> for [B] {
     fn summary(&self) -> BufferSummary<'_, B> {
         BufferSummary(self)
     }
 }
 
+#[cfg(feature = "ntlm")]
 impl fmt::Debug for BufferSummary<'_, SecurityBufferRef<'_>> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_summary(f, self.0.iter().map(|buf| (buf.buffer_type(), buf.buf_len())))
     }
 }
 
+#[cfg(feature = "ntlm")]
 impl fmt::Debug for BufferSummary<'_, SecurityBuffer> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_summary(
@@ -455,6 +462,7 @@ impl fmt::Debug for BufferSummary<'_, SecurityBuffer> {
     }
 }
 
+#[cfg(feature = "ntlm")]
 fn write_summary(f: &mut fmt::Formatter<'_>, bufs: impl Iterator<Item = (BufferType, usize)>) -> fmt::Result {
     f.write_str("[")?;
     for (idx, (buffer_type, len)) in bufs.enumerate() {
@@ -466,7 +474,7 @@ fn write_summary(f: &mut fmt::Formatter<'_>, bufs: impl Iterator<Item = (BufferT
     f.write_str("]")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ntlm"))]
 mod tests {
     use super::*;
 

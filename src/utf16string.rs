@@ -53,7 +53,7 @@ pub trait Utf16StringExt: Sized {
     /// Returns reference to internal buffer as &[u8], assuming the little endianness.
     fn as_bytes_le(&self) -> &[u8];
 
-    /// Returns internal buffer as Vec<u8>, assuming the little endianness.
+    /// Returns internal buffer as `Vec<u8>`, assuming the little endianness.
     fn to_bytes_le(&self) -> Vec<u8> {
         self.as_bytes_le().to_vec()
     }
@@ -62,7 +62,7 @@ pub trait Utf16StringExt: Sized {
     ///
     /// Behavior is undefined is any of the following conditions are violated:
     ///
-    /// - `ptr` must be a [valid], null-terminated C string.
+    /// - `ptr` must be a valid, null-terminated C string.
     ///
     /// # Panics
     ///
@@ -140,12 +140,12 @@ pub trait U16CStringExt: Sized {
     /// Returns reference to internal buffer (including nul byte) as &[u8], assuming the native endianness.
     fn as_bytes_with_nul(&self) -> &[u8];
 
-    /// Returns internal buffer as Vec<u8> (excluding nul byte), assuming the native endianness.
+    /// Returns internal buffer as `Vec<u8>` (excluding nul byte), assuming the native endianness.
     fn to_bytes(&self) -> Vec<u8> {
         self.as_bytes().to_vec()
     }
 
-    /// Returns internal buffer as Vec<u8> (including nul byte), assuming the native endianness.
+    /// Returns internal buffer as `Vec<u8>` (including nul byte), assuming the native endianness.
     fn to_bytes_with_nul(&self) -> Vec<u8> {
         self.as_bytes_with_nul().to_vec()
     }

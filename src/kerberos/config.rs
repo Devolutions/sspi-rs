@@ -5,7 +5,9 @@ use url::Url;
 
 use crate::kdc::detect_kdc_url;
 use crate::kerberos::ServerProperties;
+#[cfg(feature = "negotiate")]
 use crate::negotiate::{NegotiatedProtocol, ProtocolConfig};
+#[cfg(feature = "negotiate")]
 use crate::{Kerberos, Result};
 
 /// Strategy for resolving the KDC to use for Kerberos authentication.
@@ -49,6 +51,7 @@ pub struct KerberosConfig {
     pub enforce_kdc_ca_cert: bool,
 }
 
+#[cfg(feature = "negotiate")]
 impl ProtocolConfig for KerberosConfig {
     fn new_instance(&self) -> Result<NegotiatedProtocol> {
         Ok(NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(
@@ -126,6 +129,7 @@ pub struct KerberosServerConfig {
     pub server_properties: ServerProperties,
 }
 
+#[cfg(feature = "negotiate")]
 impl ProtocolConfig for KerberosServerConfig {
     fn new_instance(&self) -> Result<NegotiatedProtocol> {
         Ok(NegotiatedProtocol::Kerberos(Kerberos::new_server_from_config(

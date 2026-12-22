@@ -5,6 +5,7 @@ use std::task::{Context, Poll, Waker};
 
 use url::Url;
 
+#[cfg(feature = "credssp")]
 use crate::credssp::ServerError;
 use crate::network_client::{AsyncNetworkClient, NetworkClient, NetworkProtocol};
 use crate::{AcceptSecurityContextResult, Error, InitializeSecurityContextResult};
@@ -156,6 +157,7 @@ where
     }
 }
 
+#[cfg(feature = "credssp")]
 impl<'a, YieldTy, ResumeTy, OutTy> Generator<'a, YieldTy, ResumeTy, Result<OutTy, ServerError>>
 where
     OutTy: Send + 'a,
@@ -200,6 +202,7 @@ pub type GeneratorAcceptSecurityContext<'a> =
 
 pub type GeneratorChangePassword<'a> = Generator<'a, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<()>>;
 
+#[cfg(feature = "kerberos")]
 pub(crate) type YieldPointLocal = YieldPoint<NetworkRequest, crate::Result<Vec<u8>>>;
 
 impl<'a, YieldType, ResumeType, OutType, ErrorType> From<Result<OutType, ErrorType>>

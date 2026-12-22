@@ -35,6 +35,7 @@ use picky_krb::negoex::{NegoexMessage, RANDOM_ARRAY_SIZE};
 use picky_krb::pkinit::{PaPkAsRep, Pku2uNegoRep, Pku2uNegoReqMetadata};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use secrecy::{ExposeSecret, SecretSlice};
 use uuid::Uuid;
 pub use validate::validate_signed_data;
 
@@ -58,8 +59,6 @@ use crate::pk_init::{
 };
 use crate::pku2u::cert_utils::validation::validate_peer_p2p_certificate;
 use crate::pku2u::extractors::{extract_krb_rep, extract_krb_result, extract_session_key_and_nonce_from_as_rep};
-use secrecy::{ExposeSecret, SecretSlice};
-
 use crate::pku2u::generators::generate_as_req_username_from_certificate;
 use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{generate_random_symmetric_key, get_encryption_key, save_decrypted_data};
@@ -1558,10 +1557,12 @@ pub fn fuzz_token(data: &[u8]) {
 mod tests {
     use crypto_bigint::rand_core::TryRng;
     use picky::key::PrivateKey;
+    #[cfg(feature = "negotiate")]
     use picky::oids;
     use picky_asn1_x509::Certificate;
     use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL};
     use picky_krb::crypto::CipherSuite;
+    #[cfg(feature = "negotiate")]
     use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit};
     use picky_krb::negoex::data_types::MessageType;
     use picky_krb::negoex::messages::{Exchange, Nego};
@@ -1581,10 +1582,11 @@ mod tests {
     use crate::kerberos::EncryptionParams;
     use crate::{
         AuthIdentityBuffers, BufferType, CertTrustErrorStatus, ClientRequestFlags, DataRepresentation, EncryptionFlags,
-        ErrorKind, Negotiate, NegotiateConfig, PackageCapabilities, Pku2u, Pku2uConfig, Pku2uState, Result,
-        SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, SspiEx,
-        SspiImpl,
+        ErrorKind, PackageCapabilities, Pku2u, Pku2uConfig, Pku2uState, Result, SecurityBuffer, SecurityBufferFlags,
+        SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, SspiEx, SspiImpl,
     };
+    #[cfg(feature = "negotiate")]
+    use crate::{Negotiate, NegotiateConfig};
 
     #[test]
     fn negoex_decode_rejects_out_of_bounds_auth_scheme_vector() {
@@ -1900,30 +1902,33 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         assert_eq!(sizes.max_signature, 28);
         assert_eq!(sizes.block, 1);
 
-        let mut negotiate = Negotiate::new_client(NegotiateConfig::new(
-            Box::new(pku2u_client.config.clone()),
-            Some(String::from("pku2u,!kerberos,!ntlm")),
-            "hostname".into(),
-        ))
-        .unwrap();
-        let mut credentials_handle = None;
-        let mut input = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
-        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
-        let mut builder = negotiate
-            .initialize_security_context()
-            .with_credentials_handle(&mut credentials_handle)
-            .with_context_requirements(ClientRequestFlags::MUTUAL_AUTH)
-            .with_target_data_representation(DataRepresentation::Native)
-            .with_target_name("TERMSRV/host.example.com")
-            .with_input(&mut input)
-            .with_output(&mut output);
-        <Negotiate as SspiImpl>::initialize_security_context_impl(&mut negotiate, &mut builder)
-            .unwrap()
-            .resolve_to_result()
+        #[cfg(feature = "negotiate")]
+        {
+            let mut negotiate = Negotiate::new_client(NegotiateConfig::new(
+                Box::new(pku2u_client.config.clone()),
+                Some(String::from("pku2u,!kerberos,!ntlm")),
+                "hostname".into(),
+            ))
             .unwrap();
-        let token: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(&output[0].buffer).unwrap();
-        let mech_types = token.0.neg_token_init.0.mech_types.0.unwrap().0;
-        assert_eq!(mech_types.0[0].0, oids::negoex());
+            let mut credentials_handle = None;
+            let mut input = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+            let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+            let mut builder = negotiate
+                .initialize_security_context()
+                .with_credentials_handle(&mut credentials_handle)
+                .with_context_requirements(ClientRequestFlags::MUTUAL_AUTH)
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_target_name("TERMSRV/host.example.com")
+                .with_input(&mut input)
+                .with_output(&mut output);
+            <Negotiate as SspiImpl>::initialize_security_context_impl(&mut negotiate, &mut builder)
+                .unwrap()
+                .resolve_to_result()
+                .unwrap();
+            let token: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(&output[0].buffer).unwrap();
+            let mech_types = token.0.neg_token_init.0.mech_types.0.unwrap().0;
+            assert_eq!(mech_types.0[0].0, oids::negoex());
+        }
 
         let mic = pku2u_server
             .generate_mic_token(b"SPNEGO mech list", crate::private::Sealed)
