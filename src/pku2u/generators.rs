@@ -255,16 +255,12 @@ pub fn generate_authenticator_extension(
     payload: &[u8],
     checksum_suite: &ChecksumSuite,
 ) -> Result<AuthenticatorChecksumExtension> {
-    let hasher = checksum_suite.hasher();
+    let checksum = checksum_suite.hasher(key, KEY_USAGE_FINISHED)?.checksum(payload);
 
     let krb_finished = KrbFinished {
         gss_mic: ExplicitContextTag1::from(Checksum {
             cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(vec![checksum_suite.into()])),
-            checksum: ExplicitContextTag1::from(OctetStringAsn1::from(hasher.checksum(
-                key,
-                KEY_USAGE_FINISHED,
-                payload,
-            )?)),
+            checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum.to_vec())),
         }),
     };
 
@@ -403,10 +399,10 @@ pub(super) fn generate_ap_rep(
         )))),
     });
 
-    let cipher = encryption_type.cipher();
     let encoded_enc_ap_rep_part = picky_asn1_der::to_vec(&enc_ap_rep_part)?;
-    let encrypted_enc_ap_rep_part =
-        cipher.encrypt(session_key.expose_secret(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
+    let encrypted_enc_ap_rep_part = encryption_type
+        .encryptor(session_key.expose_secret(), AP_REP_ENC)?
+        .encrypt(&encoded_enc_ap_rep_part)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -486,7 +482,7 @@ mod tests {
             assert_eq!(finished.gss_mic.0.cksumtype.0.0, vec![u8::from(&suite)]);
             assert_eq!(
                 finished.gss_mic.0.checksum.0.0,
-                suite.hasher().checksum(&key, KEY_USAGE_FINISHED, payload).unwrap()
+                suite.hasher(&key, KEY_USAGE_FINISHED).unwrap().checksum(payload)
             );
         }
     }

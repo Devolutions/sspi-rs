@@ -312,15 +312,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cbc"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
-dependencies = [
- "cipher",
-]
-
-[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -600,6 +591,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cts"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6ae47d18aa4f3701bc9b644cf9a74a45e6eace39feabeab15864728aa1e45a9"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -747,7 +747,6 @@ dependencies = [
  "picky-asn1",
  "picky-asn1-der",
  "picky-asn1-x509",
- "picky-krb",
  "rand 0.10.5",
  "rand_core 0.10.1",
  "regex",
@@ -856,6 +855,15 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "ecb"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26f2a8b3e564eba0877223dc343703ad0385794e882e6d13f3a4dd5c6b1f41ac"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "ecdsa"
@@ -1710,6 +1718,7 @@ dependencies = [
 name = "kdc"
 version = "0.2.0"
 dependencies = [
+ "ctutils",
  "argon2",
  "picky-asn1",
  "picky-asn1-der",
@@ -2141,19 +2150,17 @@ dependencies = [
 
 [[package]]
 name = "picky-krb"
-version = "0.13.3"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ecfbcdb82e815ca88758119a2fca5b5ff651e5dd3885eef35c88dcf713435c7"
+checksum = "12a8250db05206e5b7532942a0ae2e8794c9e8e84d61cc4b07b711de03d39230"
 dependencies = [
  "aes",
- "block-padding",
  "byteorder",
- "cbc",
  "cipher",
  "crypto-bigint",
- "des",
+ "cts",
+ "ecb",
  "hmac",
- "inout",
  "oid",
  "pbkdf2",
  "picky-asn1",
@@ -2165,6 +2172,7 @@ dependencies = [
  "sha1",
  "thiserror",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3007,6 +3015,7 @@ dependencies = [
  "crypto-bigint",
  "crypto-mac",
  "cryptoki",
+ "ctutils",
  "futures",
  "getrandom 0.3.4",
  "hickory-proto",

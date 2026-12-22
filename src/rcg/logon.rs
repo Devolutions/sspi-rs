@@ -37,7 +37,6 @@ use picky_krb::constants::types::{
 };
 use picky_krb::credssp::{TsCredentials, TsRemoteGuardCreds, TsRemoteGuardPackageCred};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::checksum_sha_aes;
 use picky_krb::data_types::{
     ApOptions, Authenticator, AuthenticatorInner, Checksum, EncKrbCredPart, EncKrbCredPartInner, EncryptedData,
     EncryptionKey, KerberosFlags, KerberosStringAsn1, KerberosTime, KrbCredInfo, KrbResult, PaData, PrincipalName,
@@ -52,7 +51,7 @@ use zeroize::Zeroizing;
 
 use super::key_store::KeyRole;
 use super::ntlm::{NTLM_PACKAGE_NAME, NtlmCredential, NtlmRedirectionPolicy};
-use super::{CapturedTgt, ClientBinding, KERBEROS_PACKAGE_NAME, etype_of, integer_to_i32, wrap};
+use super::{CapturedTgt, ClientBinding, KERBEROS_PACKAGE_NAME, etype_of, integer_to_i32};
 use crate::generator::YieldPointLocal;
 use crate::kerberos::client::generators::{generate_nonce, nonce_to_asn1};
 use crate::kerberos::flags::KdcOptions;
@@ -84,15 +83,6 @@ const DEFAULT_TGS_OPTIONS: KdcOptions = KdcOptions::RENEWABLE.union(KdcOptions::
 /// [5.3 Tickets]: https://www.rfc-editor.org/rfc/rfc4120#section-5.3
 const TICKET_FLAG_FORWARDED_BIT: usize = 2;
 
-/// HMAC-SHA1-96-AES128 checksum type ([RFC 3962]).
-///
-/// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
-const HMAC_SHA1_96_AES128: u8 = 15;
-/// HMAC-SHA1-96-AES256 checksum type ([RFC 3962]).
-///
-/// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
-const HMAC_SHA1_96_AES256: u8 = 16;
-
 fn kerberos_string(value: &str) -> crate::Result<KerberosStringAsn1> {
     Ok(KerberosStringAsn1::from(IA5String::from_string(value.to_owned())?))
 }
@@ -111,17 +101,6 @@ fn principal_name(name_type: u8, names: &[&str]) -> crate::Result<PrincipalName>
 
 fn kerberos_time(time: OffsetDateTime) -> KerberosTime {
     KerberosTime::from(GeneralizedTime::from(time))
-}
-
-fn checksum_type(cipher_suite: &CipherSuite) -> crate::Result<u8> {
-    match cipher_suite {
-        CipherSuite::Aes256CtsHmacSha196 => Ok(HMAC_SHA1_96_AES256),
-        CipherSuite::Aes128CtsHmacSha196 => Ok(HMAC_SHA1_96_AES128),
-        _ => Err(Error::new(
-            ErrorKind::AlgorithmMismatch,
-            "remote credential guard requires AES session keys",
-        )),
-    }
 }
 
 fn names_match(actual: &PrincipalName, expected: &PrincipalName) -> bool {
@@ -161,7 +140,6 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
         now,
     } = options;
 
-    let aes_size = wrap::aes_size(&tgt.cipher_suite)?;
     let till = now
         .checked_add(REQUESTED_TICKET_LIFETIME)
         .ok_or_else(|| Error::new(ErrorKind::TimeSkew, "ticket end time is out of range"))?;
@@ -186,12 +164,13 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
         additional_tickets: Optional::from(None),
     };
 
-    let checksum = checksum_sha_aes(
-        tgt.session_key.expose_secret(),
-        TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
-        &picky_asn1_der::to_vec(&req_body)?,
-        &aes_size,
-    )?;
+    let checksum = tgt
+        .cipher_suite
+        .hasher(
+            tgt.session_key.expose_secret(),
+            TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
+        )?
+        .checksum(&picky_asn1_der::to_vec(&req_body)?);
 
     let microseconds = now.microsecond();
     let authenticator = Authenticator::from(AuthenticatorInner {
@@ -199,8 +178,8 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
         crealm: ExplicitContextTag1::from(client.realm_asn1()?),
         cname: ExplicitContextTag2::from(client.name.clone()),
         cksum: Optional::from(Some(ExplicitContextTag3::from(Checksum {
-            cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(vec![checksum_type(&tgt.cipher_suite)?])),
-            checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum)),
+            cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(vec![u8::from(tgt.cipher_suite.checksum_type())])),
+            checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum.to_vec())),
         }))),
         cusec: ExplicitContextTag4::from(IntegerAsn1::from_bytes_be_unsigned(microseconds.to_be_bytes().to_vec())),
         ctime: ExplicitContextTag5::from(kerberos_time(now)),
@@ -210,11 +189,10 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
     });
 
     let encoded_authenticator = Zeroizing::new(picky_asn1_der::to_vec(&authenticator)?);
-    let encrypted_authenticator = tgt.cipher_suite.cipher().encrypt(
-        tgt.session_key.expose_secret(),
-        TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
-        &encoded_authenticator,
-    )?;
+    let encrypted_authenticator = tgt
+        .cipher_suite
+        .encryptor(tgt.session_key.expose_secret(), TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR)?
+        .encrypt(&encoded_authenticator)?;
 
     let ap_req = ApReq::from(ApReqInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -286,12 +264,8 @@ pub(super) fn process_tgs_rep(
 
     let plaintext = Zeroizing::new(
         tgt.cipher_suite
-            .cipher()
-            .decrypt(
-                tgt.session_key.expose_secret(),
-                TGS_REP_ENC_SESSION_KEY,
-                &tgs_rep.enc_part.0.cipher.0.0,
-            )
+            .decryptor(tgt.session_key.expose_secret(), TGS_REP_ENC_SESSION_KEY)
+            .and_then(|decryptor| decryptor.decrypt(&tgs_rep.enc_part.0.cipher.0.0))
             .map_err(|_| Error::new(ErrorKind::DecryptFailure, "failed to decrypt the TGS-REP"))?,
     );
 
@@ -323,7 +297,7 @@ pub(super) fn process_tgs_rep(
 
     let cipher_suite = super::aes_cipher_suite(integer_to_i32(&part.key.0.key_type.0)?)?;
     let session_key = SecretSlice::from(std::mem::take(&mut part.key.0.key_value.0.0));
-    if session_key.expose_secret().len() != cipher_suite.cipher().key_size() {
+    if session_key.expose_secret().len() != cipher_suite.key_generator().key_size() {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             "the TGS-REP session key length does not match its encryption type",
@@ -381,11 +355,10 @@ pub(super) fn build_krb_cred(
     });
 
     let encoded_enc_part = Zeroizing::new(picky_asn1_der::to_vec(&enc_part)?);
-    let cipher = service_ticket.cipher_suite.cipher().encrypt(
-        service_ticket.session_key.expose_secret(),
-        KRB_CRED_ENC_PART,
-        &encoded_enc_part,
-    )?;
+    let cipher = service_ticket
+        .cipher_suite
+        .encryptor(service_ticket.session_key.expose_secret(), KRB_CRED_ENC_PART)?
+        .encrypt(&encoded_enc_part)?;
 
     Ok(picky_asn1_der::to_vec(&KrbCred::from(KrbCredInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),

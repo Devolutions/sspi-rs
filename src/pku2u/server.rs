@@ -47,6 +47,7 @@ use rand_core::SeedableRng as _;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use super::extractors::extract_krb_rep;
 use super::generators::{
@@ -67,7 +68,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 use crate::pku2u::cert_utils::validation::{
     extract_signing_certificate, validate_peer_p2p_certificate, validate_server_p2p_certificate,
 };
-use crate::utils::generate_random_symmetric_key;
+use crate::utils::{constant_time_eq, generate_random_symmetric_key};
 use crate::{
     AcceptSecurityContextResult, BufferType, Error, ErrorKind, KERBEROS_VERSION, Result, SecurityBuffer,
     SecurityStatus, ServerResponseFlags, SspiImpl, Username,
@@ -293,7 +294,6 @@ pub(crate) async fn accept_security_context(
                 server.encryption_params.encryption_type.as_ref(),
                 "encryption type is not set"
             )
-            .cipher()
             .checksum_type();
             if checksum_suite != expected_checksum_suite {
                 return Err(Error::new(
@@ -303,12 +303,10 @@ pub(crate) async fn accept_security_context(
                     ),
                 ));
             }
-            let expected_initiator_checksum = checksum_suite.hasher().checksum(
-                validated.authenticator_subkey.expose_secret(),
-                INITIATOR_SIGN,
-                &server.negoex_messages,
-            )?;
-            if initiator_verify.checksum.checksum_value != expected_initiator_checksum {
+            let expected_initiator_checksum = checksum_suite
+                .hasher(validated.authenticator_subkey.expose_secret(), INITIATOR_SIGN)?
+                .checksum(&server.negoex_messages);
+            if !constant_time_eq(&initiator_verify.checksum.checksum_value, &expected_initiator_checksum) {
                 return Err(Error::new(
                     ErrorKind::MessageAltered,
                     "bad verify message signature from initiator",
@@ -357,11 +355,10 @@ pub(crate) async fn accept_security_context(
             ap_rep_exchange.encode(&mut mech_token_out)?;
             ap_rep_exchange.encode(&mut server.negoex_messages)?;
 
-            let acceptor_checksum = checksum_suite.hasher().checksum(
-                acceptor_subkey.expose_secret(),
-                ACCEPTOR_SIGN,
-                &server.negoex_messages,
-            )?;
+            let acceptor_checksum = checksum_suite
+                .hasher(acceptor_subkey.expose_secret(), ACCEPTOR_SIGN)?
+                .checksum(&server.negoex_messages)
+                .to_vec();
             let verify = Verify::new(
                 MessageType::Verify,
                 server.conversation_id,
@@ -614,7 +611,7 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
             client_nonce: &client_nonce,
             server_nonce: &server_nonce,
         }),
-        cipher_suite.cipher().as_ref(),
+        &cipher_suite.key_generator(),
     )?;
 
     let mut rng = StdRng::try_from_rng(&mut SysRng)?;
@@ -646,9 +643,10 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
         authorization_data: Optional::from(None),
     });
 
-    let cipher = cipher_suite.cipher();
     let encoded_enc_ticket_part = picky_asn1_der::to_vec(&enc_ticket_part)?;
-    let encrypted_enc_ticket_part = cipher.encrypt(&ticket_encryption_key, TICKET_REP, &encoded_enc_ticket_part)?;
+    let encrypted_enc_ticket_part = cipher_suite
+        .encryptor(&ticket_encryption_key, TICKET_REP)?
+        .encrypt(&encoded_enc_ticket_part)?;
 
     let ticket = Ticket::from(TicketInner {
         tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -684,7 +682,9 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
     };
 
     let encoded_enc_kdc_rep_part = picky_asn1_der::to_vec(&EncAsRepPart::from(enc_kdc_rep_part))?;
-    let encrypted_enc_kdc_rep_part = cipher.encrypt(&dh_derived_key, AS_REP_ENC, &encoded_enc_kdc_rep_part)?;
+    let encrypted_enc_kdc_rep_part = cipher_suite
+        .encryptor(&dh_derived_key, AS_REP_ENC)?
+        .encrypt(&encoded_enc_kdc_rep_part)?;
 
     let pa_data = generate_pa_pk_as_rep(
         server,
@@ -795,19 +795,22 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
         "ticket encryption key is not set"
     );
     let ticket_enc_part = &ap_req.0.ticket.0.0.enc_part.0;
-    let ticket_cipher = CipherSuite::try_from(ticket_enc_part.etype.0.0.as_slice())?.cipher();
-    let decoded_enc_ticket_part =
-        ticket_cipher.decrypt(ticket_key.expose_secret(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
+    let ticket_cipher_suite = CipherSuite::try_from(ticket_enc_part.etype.0.0.as_slice())?;
+    let decoded_enc_ticket_part = Zeroizing::new(
+        ticket_cipher_suite
+            .decryptor(ticket_key.expose_secret(), TICKET_REP)?
+            .decrypt(&ticket_enc_part.cipher.0.0)?,
+    );
     let enc_ticket_part: EncTicketPart = picky_asn1_der::from_bytes(&decoded_enc_ticket_part)?;
 
     let session_key = check_if_empty!(server.encryption_params.session_key.as_ref(), "session key is not set");
     let authenticator_enc_part = &ap_req.0.authenticator.0;
-    let authenticator_cipher = CipherSuite::try_from(authenticator_enc_part.etype.0.0.as_slice())?.cipher();
-    let decoded_authenticator = authenticator_cipher.decrypt(
-        session_key.expose_secret(),
-        AP_REQ_AUTHENTICATOR,
-        &authenticator_enc_part.cipher.0.0,
-    )?;
+    let authenticator_cipher_suite = CipherSuite::try_from(authenticator_enc_part.etype.0.0.as_slice())?;
+    let decoded_authenticator = Zeroizing::new(
+        authenticator_cipher_suite
+            .decryptor(session_key.expose_secret(), AP_REQ_AUTHENTICATOR)?
+            .decrypt(&authenticator_enc_part.cipher.0.0)?,
+    );
     let authenticator: Authenticator = picky_asn1_der::from_bytes(&decoded_authenticator)?;
     let AuthenticatorInner {
         crealm,
@@ -930,14 +933,11 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
         server.encryption_params.encryption_type.as_ref(),
         "encryption type is not set"
     )
-    .cipher()
     .checksum_type();
-    let expected_finished_checksum = checksum_suite.hasher().checksum(
-        authenticator_subkey.expose_secret(),
-        KEY_USAGE_FINISHED,
-        &server.gss_api_messages,
-    )?;
-    if finished.gss_mic.0.checksum.0.0 != expected_finished_checksum {
+    let expected_finished_checksum = checksum_suite
+        .hasher(authenticator_subkey.expose_secret(), KEY_USAGE_FINISHED)?
+        .checksum(&server.gss_api_messages);
+    if !constant_time_eq(&finished.gss_mic.0.checksum.0.0, &expected_finished_checksum) {
         return Err(Error::new(
             ErrorKind::MessageAltered,
             "bad Finished checksum: AS-REQ/AS-REP transcript does not match",

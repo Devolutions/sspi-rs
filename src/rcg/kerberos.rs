@@ -15,6 +15,7 @@
 //! [4.1 Requesting a Service Ticket]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpear/
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use picky_asn1::date::GeneralizedTime;
 use picky_asn1::wrapper::{
@@ -28,7 +29,6 @@ use picky_krb::constants::key_usages::{
 };
 use picky_krb::constants::types::AP_REP_MSG_TYPE;
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::checksum_sha_aes;
 use picky_krb::data_types::{
     Authenticator, AuthenticatorInner, AuthorizationData, Checksum, EncApRepPart, EncryptedData, EncryptionKey,
     KerberosTime,
@@ -39,11 +39,12 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use super::key_store::KeyRole;
 use super::session::RemoteGuardSession;
-use super::{FILETIME_UNIX_EPOCH_OFFSET_SECONDS, aes_cipher_suite, etype_of, integer_to_i32, wrap};
+use super::{FILETIME_UNIX_EPOCH_OFFSET_SECONDS, aes_cipher_suite, etype_of, integer_to_i32};
 use crate::crypto::compute_md5;
 use crate::kerberos::{KERBEROS_VERSION, TGT_SERVICE_NAME};
 use secrecy::{ExposeSecret, SecretSlice};
 
+use crate::utils::constant_time_eq;
 use crate::{Error, ErrorKind};
 
 /// Upper bound on any ASN.1 input of an operation.
@@ -59,15 +60,6 @@ const MAX_SERVER_SUBKEYS: usize = 64;
 ///
 /// [RFC 3961]: https://www.rfc-editor.org/rfc/rfc3961#section-6.1.1
 const RSA_MD5: i32 = 7;
-
-/// HMAC-SHA1-96-AES128 checksum type ([RFC 3962]).
-///
-/// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
-const HMAC_SHA1_96_AES128: i32 = 15;
-/// HMAC-SHA1-96-AES256 checksum type ([RFC 3962]).
-///
-/// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
-const HMAC_SHA1_96_AES256: i32 = 16;
 
 /// Reference to a key in a `KERB_RPC_ENCRYPTION_KEY` structure
 /// (MS-RDPEAR [2.2.1.2.8 KERB_RPC_ENCRYPTION_KEY]).
@@ -241,7 +233,7 @@ impl ServerSubkeys {
     fn find(&self, cipher_suite: &CipherSuite, key: &[u8]) -> Option<&ServerSubkey> {
         let mut found = None;
         for entry in &self.entries {
-            if wrap::constant_time_eq(entry.key.expose_secret(), key) && found.is_none() {
+            if constant_time_eq(entry.key.expose_secret(), key) && found.is_none() {
                 found = Some(entry);
             }
         }
@@ -321,7 +313,7 @@ impl RemoteGuardSession {
         &self,
         input: &[u8],
         key: &OperationKey,
-        usage: i32,
+        usage: NonZeroU32,
     ) -> crate::Result<Zeroizing<Vec<u8>>> {
         let encrypted: EncryptedData = decode(input, "encrypted data")?;
 
@@ -334,8 +326,8 @@ impl RemoteGuardSession {
 
         let plaintext = key
             .cipher_suite
-            .cipher()
-            .decrypt(key.key.expose_secret(), usage, &encrypted.cipher.0.0)
+            .decryptor(key.key.expose_secret(), usage)
+            .and_then(|decryptor| decryptor.decrypt(&encrypted.cipher.0.0))
             .map_err(|_| {
                 Error::new(
                     ErrorKind::DecryptFailure,
@@ -346,11 +338,11 @@ impl RemoteGuardSession {
         Ok(Zeroizing::new(plaintext))
     }
 
-    fn encrypt_to_der(&self, key: &OperationKey, usage: i32, plaintext: &[u8]) -> crate::Result<Vec<u8>> {
+    fn encrypt_to_der(&self, key: &OperationKey, usage: NonZeroU32, plaintext: &[u8]) -> crate::Result<Vec<u8>> {
         let cipher = key
             .cipher_suite
-            .cipher()
-            .encrypt(key.key.expose_secret(), usage, plaintext)?;
+            .encryptor(key.key.expose_secret(), usage)?
+            .encrypt(plaintext)?;
 
         Ok(picky_asn1_der::to_vec(&encrypted_data(&key.cipher_suite, cipher))?)
     }
@@ -368,10 +360,7 @@ impl RemoteGuardSession {
         let _: KdcReqBody = decode(request.request_body, "KDC-REQ-BODY")?;
 
         let key = self.owned_key(request.key, KeyRole::TicketGranting)?;
-        let expected_checksum_type = match key.cipher_suite {
-            CipherSuite::Aes128CtsHmacSha196 => HMAC_SHA1_96_AES128,
-            _ => HMAC_SHA1_96_AES256,
-        };
+        let expected_checksum_type = i32::from(u8::from(key.cipher_suite.checksum_type()));
         if request.checksum_type != RSA_MD5 && request.checksum_type != expected_checksum_type {
             return Err(Error::new(
                 ErrorKind::AlgorithmMismatch,
@@ -382,13 +371,10 @@ impl RemoteGuardSession {
         let checksum = if request.checksum_type == RSA_MD5 {
             compute_md5(request.request_body).to_vec()
         } else {
-            let aes_size = wrap::aes_size(&key.cipher_suite)?;
-            checksum_sha_aes(
-                key.key.expose_secret(),
-                TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
-                request.request_body,
-                &aes_size,
-            )?
+            key.cipher_suite
+                .hasher(key.key.expose_secret(), TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM)?
+                .checksum(request.request_body)
+                .to_vec()
         };
 
         Ok(picky_asn1_der::to_vec(&Checksum {
@@ -408,12 +394,14 @@ impl RemoteGuardSession {
 
         let _: AuthorizationData = decode(request.plain_auth_data, "authorization data")?;
 
-        let (key, usage) = match i32::try_from(request.key_usage) {
-            Ok(TGS_REQ_AUTH_DATA_SESSION_KEY) => (
+        let (key, usage) = match request.key_usage {
+            usage if usage == TGS_REQ_AUTH_DATA_SESSION_KEY.get() => (
                 self.owned_key(request.key, KeyRole::TicketGranting)?,
                 TGS_REQ_AUTH_DATA_SESSION_KEY,
             ),
-            Ok(TGS_REQ_AUTH_DATA_SUB_KEY) => (self.server_subkey(request.key)?, TGS_REQ_AUTH_DATA_SUB_KEY),
+            usage if usage == TGS_REQ_AUTH_DATA_SUB_KEY.get() => {
+                (self.server_subkey(request.key)?, TGS_REQ_AUTH_DATA_SUB_KEY)
+            }
             _ => {
                 return Err(Error::new(
                     ErrorKind::UnsupportedFunction,
@@ -432,12 +420,12 @@ impl RemoteGuardSession {
     ) -> crate::Result<ApReqAuthenticator> {
         self.check_usable()?;
 
-        let (key, usage) = match i32::try_from(request.key_usage) {
-            Ok(TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR) => (
+        let (key, usage) = match request.key_usage {
+            usage if usage == TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR.get() => (
                 self.owned_key(request.encryption_key, KeyRole::TicketGranting)?,
                 TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
             ),
-            Ok(AP_REQ_AUTHENTICATOR) => (
+            usage if usage == AP_REQ_AUTHENTICATOR.get() => (
                 self.owned_key(request.encryption_key, KeyRole::Service)?,
                 AP_REQ_AUTHENTICATOR,
             ),
@@ -469,7 +457,7 @@ impl RemoteGuardSession {
             .sub_key
             .map(|sub_key| -> crate::Result<(CipherSuite, &[u8])> {
                 let cipher_suite = aes_cipher_suite(sub_key.encryption_type)?;
-                if sub_key.value.len() != cipher_suite.cipher().key_size() {
+                if sub_key.value.len() != cipher_suite.key_generator().key_size() {
                     return Err(Error::new(
                         ErrorKind::InvalidParameter,
                         "subkey length does not match its encryption type",
@@ -556,12 +544,12 @@ impl RemoteGuardSession {
             ));
         }
 
-        let (key, usage) = match i32::try_from(request.key_usage) {
-            Ok(TGS_REP_ENC_SESSION_KEY) => (
+        let (key, usage) = match request.key_usage {
+            usage if usage == TGS_REP_ENC_SESSION_KEY.get() => (
                 self.owned_key(request.key, KeyRole::TicketGranting)?,
                 TGS_REP_ENC_SESSION_KEY,
             ),
-            Ok(TGS_REP_ENC_SUB_KEY) => (self.server_subkey(request.key)?, TGS_REP_ENC_SUB_KEY),
+            usage if usage == TGS_REP_ENC_SUB_KEY.get() => (self.server_subkey(request.key)?, TGS_REP_ENC_SUB_KEY),
             _ => {
                 return Err(Error::new(
                     ErrorKind::UnsupportedFunction,
@@ -697,8 +685,8 @@ impl RemoteGuardSession {
         let key = self.owned_key(request.session_key, KeyRole::Service)?;
         let cipher = key
             .cipher_suite
-            .cipher()
-            .encrypt(key.key.expose_secret(), AP_REP_ENC, request.reply_body)?;
+            .encryptor(key.key.expose_secret(), AP_REP_ENC)?
+            .encrypt(request.reply_body)?;
 
         reply.0.enc_part = ExplicitContextTag2::from(encrypted_data(&key.cipher_suite, cipher));
 

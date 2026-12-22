@@ -11,7 +11,7 @@ cargo-fuzz = true
 [dependencies]
 dpapi-fuzzing.path = "../crates/dpapi-fuzzing"
 kdc = { path = "../crates/kdc" }
-picky-krb = "0.13"
+picky-krb = "0.14"
 libfuzzer-sys = "0.4"
 sspi = { path = "..", features = ["__test-data"] }
 

@@ -454,10 +454,14 @@ mod tests {
         let encrypted: EncryptedData = picky_asn1_der::from_bytes(&pa_data.padata_data.0.0).unwrap();
         assert_eq!(encrypted.etype.0.0, [17]);
         // The key is the AES128 key of the password and the salt of the hint.
-        let cipher = CipherSuite::Aes128CtsHmacSha196.cipher();
-        let key = cipher.generate_key_from_password(b"password", b"hint-salt").unwrap();
-        cipher
-            .decrypt(&key, PA_ENC_TIMESTAMP_KEY_USAGE, &encrypted.cipher.0.0)
+        let cipher_suite = CipherSuite::Aes128CtsHmacSha196;
+        let key = cipher_suite
+            .key_generator()
+            .generate_key_from_password(b"password", b"hint-salt");
+        cipher_suite
+            .decryptor(&key, PA_ENC_TIMESTAMP_KEY_USAGE)
+            .unwrap()
+            .decrypt(&encrypted.cipher.0.0)
             .expect("the timestamp is encrypted with the key of the hint");
     }
 }

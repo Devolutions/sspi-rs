@@ -114,9 +114,10 @@ impl CapturedTgt {
         cipher_suite: CipherSuite,
         session_key: SecretSlice<u8>,
     ) -> crate::Result<Self> {
-        wrap::aes_size(&cipher_suite)?;
+        // The suite comes from the KDC reply, so it has not been restricted yet.
+        let cipher_suite = aes_cipher_suite(etype_of(&cipher_suite))?;
 
-        if session_key.expose_secret().len() != cipher_suite.cipher().key_size() {
+        if session_key.expose_secret().len() != cipher_suite.key_generator().key_size() {
             return Err(Error::new(
                 ErrorKind::AlgorithmMismatch,
                 "TGT session key length does not match its encryption type",
@@ -163,9 +164,7 @@ impl ProtectionContext {
         next_send_seq: u64,
         next_recv_seq: u64,
     ) -> crate::Result<Self> {
-        wrap::aes_size(&cipher_suite)?;
-
-        if key.expose_secret().len() != cipher_suite.cipher().key_size() {
+        if key.expose_secret().len() != cipher_suite.key_generator().key_size() {
             return Err(Error::new(
                 ErrorKind::InvalidParameter,
                 "remote credential guard context key length does not match its encryption type",
@@ -515,15 +514,21 @@ pub(crate) fn integer_to_i32(value: &IntegerAsn1) -> crate::Result<i32> {
     i32::try_from(i64::from_be_bytes(buf)).map_err(|_| out_of_range())
 }
 
-/// Cipher suite for an RFC 3961 encryption type number, restricted to AES.
+/// Cipher suite for an RFC 3961 encryption type number, restricted to AES with HMAC-SHA1-96.
 pub(crate) fn aes_cipher_suite(etype: i32) -> crate::Result<CipherSuite> {
-    let suite = usize::try_from(etype)
+    usize::try_from(etype)
         .ok()
         .and_then(|etype| CipherSuite::try_from(etype).ok())
-        .ok_or_else(|| Error::new(ErrorKind::AlgorithmMismatch, "unsupported kerberos encryption type"))?;
-    wrap::aes_size(&suite)?;
-
-    Ok(suite)
+        // UNTESTED: a suite that `picky-krb` adds later is refused.
+        // The token sizes in `wrap` assume the AES block and HMAC-SHA1-96 checksum sizes.
+        // Before accepting another suite here, check `SEAL_OVERHEAD` and `MIC_TOKEN_LEN`.
+        .filter(|suite| {
+            matches!(
+                suite,
+                CipherSuite::Aes256CtsHmacSha196 | CipherSuite::Aes128CtsHmacSha196
+            )
+        })
+        .ok_or_else(|| Error::new(ErrorKind::AlgorithmMismatch, "unsupported kerberos encryption type"))
 }
 
 pub(crate) fn etype_of(cipher_suite: &CipherSuite) -> i32 {

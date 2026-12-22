@@ -1,6 +1,7 @@
+use std::num::NonZeroU32;
+
 use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::crypto::aes::AesSize;
 
 use secrecy::{ExposeSecret, SecretSlice};
 
@@ -9,8 +10,8 @@ pub struct EncryptionParams {
     pub encryption_type: Option<CipherSuite>,
     pub session_key: Option<SecretSlice<u8>>,
     pub sub_session_key: Option<SecretSlice<u8>>,
-    pub sspi_encrypt_key_usage: i32,
-    pub sspi_decrypt_key_usage: i32,
+    pub sspi_encrypt_key_usage: NonZeroU32,
+    pub sspi_decrypt_key_usage: NonZeroU32,
     /// EC field of the Kerberos Wrap token.
     ///
     /// Related documentation:
@@ -45,22 +46,17 @@ impl EncryptionParams {
         }
     }
 
-    pub fn aes_size(&self) -> Option<AesSize> {
-        self.encryption_type.as_ref().and_then(|e_type| match e_type {
-            CipherSuite::Aes256CtsHmacSha196 => Some(AesSize::Aes256),
-            CipherSuite::Aes128CtsHmacSha196 => Some(AesSize::Aes128),
-            CipherSuite::Des3CbcSha1Kd => None,
-        })
-    }
-
-    pub fn active_key_aes_size(&self) -> Option<AesSize> {
+    /// Returns the AES cipher suite whose key length matches the active key: the sub-session key if set, otherwise the session key.
+    ///
+    /// Returns `None` if neither key is set or the key length matches no AES suite.
+    pub fn active_key_cipher_suite(&self) -> Option<CipherSuite> {
         let key = self.sub_session_key.as_ref().or(self.session_key.as_ref())?;
 
         // The supported AES enctypes have distinct key lengths, so the active key
         // remains authoritative when an AP subkey differs from the ticket enctype.
         match key.expose_secret().len() {
-            16 => Some(AesSize::Aes128),
-            32 => Some(AesSize::Aes256),
+            16 => Some(CipherSuite::Aes128CtsHmacSha196),
+            32 => Some(CipherSuite::Aes256CtsHmacSha196),
             _ => None,
         }
     }

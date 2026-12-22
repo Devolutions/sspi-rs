@@ -122,7 +122,7 @@ picky = { version = "=7.0.0-rc.31", default-features = false }
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
 picky-asn1-der = "0.5"
 picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
-picky-krb = "0.13.3"
+picky-krb = "0.14"
 
 uuid = { version = "1.23", default-features = true, features = ["v4"] }
 # `rt-multi-thread` feature is required for `tokio::task::block_in_place` function.
@@ -135,6 +135,7 @@ tracing-subscriber = { version = "0.3", optional = true, default-features = fals
 serde = "1"
 byteorder = "1.5"
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
+ctutils = "0.4"
 hmac = "0.13"
 widestring = "1.2"
 # ECDH key agreement for PKINIT with EC smart card certificates.
@@ -240,7 +241,9 @@ opt-level = 3
 opt-level = 3
 [profile.ffi-production.package.ctr]
 opt-level = 3
-[profile.ffi-production.package.cbc]
+[profile.ffi-production.package.cts]
+opt-level = 3
+[profile.ffi-production.package.ecb]
 opt-level = 3
 [profile.ffi-production.package.des]
 opt-level = 3

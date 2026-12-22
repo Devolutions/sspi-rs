@@ -2,7 +2,6 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use dpapi_core::{DecodeOwned, ReadCursor, compute_padding, decode_owned, read_padding};
 use dpapi_pdu::gkdi::{GroupKeyEnvelope, KDF_ALGORITHM_NAME, KdfParameters, KeyIdentifier};
 use dpapi_pdu::rpc::SyntaxId;
-use picky_krb::crypto::aes::AES256_KEY_SIZE;
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
 use secrecy::ExposeSecret;
@@ -11,7 +10,8 @@ use uuid::uuid;
 
 use crate::Result;
 use crate::crypto::{
-    KDS_SERVICE_LABEL, compute_kek, compute_kek_from_public_key, compute_l2_key, compute_public_key, kdf,
+    AES256_KEY_SIZE, KDS_SERVICE_LABEL, compute_kek, compute_kek_from_public_key, compute_l2_key, compute_public_key,
+    kdf,
 };
 
 pub const ISD_KEY: SyntaxId = SyntaxId {
