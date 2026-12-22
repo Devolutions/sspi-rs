@@ -1,4 +1,7 @@
 use oid::ObjectIdentifier;
+use picky::hash::HashAlgorithm;
+use picky::key::PublicKey as RsaPublicKey;
+use picky::signature::SignatureAlgorithm;
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
 use picky_asn1::wrapper::{
@@ -423,6 +426,88 @@ pub(crate) fn generate_signer_info(
         signature: SignatureValue(OctetStringAsn1::from(signature)),
         unsigned_attrs: Optional::from(UnsignedAttributes(Vec::new())),
     })
+}
+
+/// Validates the message digest and the RSA signature of a PKINIT `SignedData`.
+///
+/// The digest algorithm that the signer names must be one of the `accepted_digests`.
+/// It hashes both the content and the signed attributes.
+/// See [RFC 5652, Section 5.4: Message Digest Calculation Process][digest].
+///
+/// [digest]: https://www.rfc-editor.org/rfc/rfc5652#section-5.4
+pub(crate) fn validate_signed_data(
+    signed_data: &SignedData,
+    rsa_public_key: &RsaPublicKey,
+    accepted_digests: &[HashAlgorithm],
+) -> Result<()> {
+    let signer_info = signed_data
+        .signers_infos
+        .0
+        .0
+        .first()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "Missing signers_infos in signed data"))?;
+
+    let digest_algorithm = &signer_info.digest_algorithm.0;
+    let hash_algorithm = [
+        (oids::sha1(), HashAlgorithm::SHA1),
+        (oids::sha256(), HashAlgorithm::SHA2_256),
+        (oids::sha384(), HashAlgorithm::SHA2_384),
+        (oids::sha512(), HashAlgorithm::SHA2_512),
+    ]
+    .into_iter()
+    .find_map(|(oid, hash)| digest_algorithm.is_a(oid).then_some(hash))
+    .filter(|hash| accepted_digests.contains(hash))
+    .ok_or_else(|| {
+        let oid: String = digest_algorithm.oid().into();
+        Error::new(
+            ErrorKind::InvalidToken,
+            format!("SignedData uses an unsupported digest algorithm: {oid}"),
+        )
+    })?;
+
+    let content = match &signed_data
+        .content_info
+        .content
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "SignedData has no encapsulated content"))?
+        .0
+    {
+        ContentValue::OctetString(content) => &content.0,
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidToken,
+                "SignedData encapsulated content is not an octet string",
+            ));
+        }
+    };
+
+    let mut message_digests = signer_info.signed_attrs.0.0.0.iter().filter_map(|attribute| {
+        if attribute.ty.0 == oids::message_digest() {
+            if let AttributeValues::MessageDigest(values) = &attribute.value {
+                values.0.first().map(|value| value.0.as_slice())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    let message_digest = message_digests
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "SignedData has no messageDigest attribute"))?;
+    if message_digests.next().is_some() || message_digest != hash_algorithm.digest(content) {
+        return Err(Error::new(
+            ErrorKind::MessageAltered,
+            "SignedData messageDigest does not match its encapsulated content",
+        ));
+    }
+
+    let signed_attributes = Asn1SetOf::from(signer_info.signed_attrs.0.0.0.clone());
+    let encoded_signed_attributes = picky_asn1_der::to_vec(&signed_attributes)?;
+
+    SignatureAlgorithm::RsaPkcs1v15(hash_algorithm)
+        .verify(rsa_public_key, &encoded_signed_attributes, &signer_info.signature.0.0)
+        .map_err(|_| Error::new(ErrorKind::InvalidToken, "Invalid signed data signature"))
 }
 
 /// Extracts the server DH public key (the DER-encoded `INTEGER` inside of the `subjectPublicKey`).

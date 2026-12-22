@@ -90,12 +90,23 @@ fn verify_kdc_reply(
     enforce_ca_cert: bool,
     now: OffsetDateTime,
 ) -> Result<()> {
+    use picky::hash::HashAlgorithm;
+
     use super::kdc_cert::{validate_content_type_attribute, validate_kdc_certificate};
-    use crate::pku2u::{validate_server_p2p_certificate, validate_signed_data};
+    use crate::pk_init::validate_signed_data;
+    use crate::pku2u::validate_server_p2p_certificate;
+
+    // The KDC chooses the digest. Windows KDCs that implement RFC 8636 can reply with SHA-2, older ones reply with SHA-1.
+    const ACCEPTED_DIGESTS: &[HashAlgorithm] = &[
+        HashAlgorithm::SHA1,
+        HashAlgorithm::SHA2_256,
+        HashAlgorithm::SHA2_384,
+        HashAlgorithm::SHA2_512,
+    ];
 
     validate_kdc_certificate(signed_data, ca_cert, enforce_ca_cert, now)?;
     let rsa_public_key = validate_server_p2p_certificate(signed_data)?;
-    validate_signed_data(signed_data, &rsa_public_key)?;
+    validate_signed_data(signed_data, &rsa_public_key, ACCEPTED_DIGESTS)?;
     validate_content_type_attribute(signed_data)
 }
 
@@ -283,11 +294,13 @@ mod tests {
     use picky_asn1_x509::{AlgorithmIdentifier, Attribute, AttributeValues, Certificate, ShaVariant, oids};
     use picky_krb::data_types::KerberosTime;
     use picky_krb::pkinit::KdcDhKeyInfo;
+    use rstest::rstest;
     use time::{Date, Month, OffsetDateTime};
 
     use super::verify_kdc_reply;
     use crate::ErrorKind;
     use crate::pk_init::extract_server_dh_public_key;
+    use crate::pku2u::{validate_server_p2p_certificate, validate_signed_data};
 
     const DH_PUBLIC_KEY: [u8; 3] = [0x01, 0x02, 0x03];
 
@@ -347,6 +360,23 @@ mod tests {
         with_content_type: bool,
         dh_key_expiration: Option<OffsetDateTime>,
     ) -> SignedData {
+        signed_dh_reply_with_digest(
+            fixture,
+            with_content_type,
+            dh_key_expiration,
+            HashAlgorithm::SHA1,
+            ShaVariant::SHA1,
+        )
+    }
+
+    /// Same as [`signed_dh_reply`], but hashes with `hash` and names `named_digest` as the digest algorithm.
+    fn signed_dh_reply_with_digest(
+        fixture: &KdcFixture,
+        with_content_type: bool,
+        dh_key_expiration: Option<OffsetDateTime>,
+        hash: HashAlgorithm,
+        named_digest: ShaVariant,
+    ) -> SignedData {
         let key_info = KdcDhKeyInfo {
             subject_public_key: ExplicitContextTag0::from(BitStringAsn1::from(BitString::with_bytes(
                 picky_asn1_der::to_vec(&IntegerAsn1::from(DH_PUBLIC_KEY.to_vec())).unwrap(),
@@ -370,11 +400,9 @@ mod tests {
         }
         attributes.push(Attribute {
             ty: ObjectIdentifierAsn1::from(oids::message_digest()),
-            value: AttributeValues::MessageDigest(Asn1SetOf::from(vec![OctetStringAsn1::from(
-                HashAlgorithm::SHA1.digest(&content),
-            )])),
+            value: AttributeValues::MessageDigest(Asn1SetOf::from(vec![OctetStringAsn1::from(hash.digest(&content))])),
         });
-        let signature = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA1)
+        let signature = SignatureAlgorithm::RsaPkcs1v15(hash)
             .sign(
                 &picky_asn1_der::to_vec(&Asn1SetOf::from(attributes.clone())).unwrap(),
                 &fixture.kdc_key,
@@ -384,7 +412,9 @@ mod tests {
         let kdc_cert = asn1_cert(&fixture.kdc_cert);
         let signed_data = SignedData {
             version: CmsVersion::V3,
-            digest_algorithms: DigestAlgorithmIdentifiers(Asn1SetOf::from(vec![AlgorithmIdentifier::new_sha1()])),
+            digest_algorithms: DigestAlgorithmIdentifiers(Asn1SetOf::from(vec![AlgorithmIdentifier::new_sha(
+                named_digest,
+            )])),
             content_info: EncapsulatedContentInfo::new(oids::kpinit_dh_key_data(), Some(content)),
             certificates: Optional::from(CertificateSet(vec![CertificateChoices::Certificate(Asn1RawDer(
                 fixture.kdc_cert.to_der().unwrap(),
@@ -396,7 +426,7 @@ mod tests {
                     issuer: kdc_cert.tbs_certificate.issuer.clone(),
                     serial_number: CertificateSerialNumber(kdc_cert.tbs_certificate.serial_number.clone()),
                 }),
-                digest_algorithm: DigestAlgorithmIdentifier(AlgorithmIdentifier::new_sha(ShaVariant::SHA1)),
+                digest_algorithm: DigestAlgorithmIdentifier(AlgorithmIdentifier::new_sha(named_digest)),
                 signed_attrs: Optional::from(Attributes(Asn1SequenceOf::from(attributes))),
                 signature_algorithm: SignatureAlgorithmIdentifier(AlgorithmIdentifier::new_rsa_encryption()),
                 signature: SignatureValue(OctetStringAsn1::from(signature)),
@@ -423,6 +453,47 @@ mod tests {
         let key = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap();
 
         assert_eq!(key, DH_PUBLIC_KEY);
+    }
+
+    // oracle: spec RFC 5652 §5.4 and §5.5 (the digest algorithm named by the signer hashes the content and the signed attributes)
+    #[rstest]
+    #[case::sha256(HashAlgorithm::SHA2_256, ShaVariant::SHA2_256)]
+    #[case::sha384(HashAlgorithm::SHA2_384, ShaVariant::SHA2_384)]
+    #[case::sha512(HashAlgorithm::SHA2_512, ShaVariant::SHA2_512)]
+    fn dh_reply_signed_with_sha2_is_accepted(#[case] hash: HashAlgorithm, #[case] named_digest: ShaVariant) {
+        let fixture = kdc_fixture(2028);
+        let expiration = Some(now() + time::Duration::hours(1));
+        let signed_data = signed_dh_reply_with_digest(&fixture, true, expiration, hash, named_digest);
+
+        let key = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap();
+
+        assert_eq!(key, DH_PUBLIC_KEY);
+    }
+
+    // oracle: spec RFC 5652 §5.6 (the message digest is computed with the digest algorithm named by the signer)
+    #[test]
+    fn dh_reply_hashed_with_another_digest_than_named_is_rejected() {
+        let fixture = kdc_fixture(2028);
+        let expiration = Some(now() + time::Duration::hours(1));
+        let signed_data =
+            signed_dh_reply_with_digest(&fixture, true, expiration, HashAlgorithm::SHA1, ShaVariant::SHA2_256);
+
+        let error = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::MessageAltered);
+    }
+
+    // oracle: mutant the accepted digests are ignored, so PKU2U accepts every digest that the KDC reply can use
+    #[test]
+    fn pku2u_signed_data_with_sha2_is_rejected() {
+        let fixture = kdc_fixture(2028);
+        let signed_data =
+            signed_dh_reply_with_digest(&fixture, true, None, HashAlgorithm::SHA2_256, ShaVariant::SHA2_256);
+        let rsa_public_key = validate_server_p2p_certificate(&signed_data).unwrap();
+
+        let error = validate_signed_data(&signed_data, &rsa_public_key).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 
     // oracle: spec RFC 5652 §11.1 (the content-type attribute MUST be present)
