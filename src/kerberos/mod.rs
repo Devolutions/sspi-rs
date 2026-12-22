@@ -31,7 +31,9 @@ use url::Url;
 pub use self::client::initialize_security_context;
 use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
-pub use self::server::{AuthenticatorsCache, ClientPrincipal, ServerProperties, accept_security_context};
+pub use self::server::{
+    AuthenticatorsCache, ClientPrincipal, InitiatorRequest, ServerProperties, accept_security_context,
+};
 use super::channel_bindings::ChannelBindings;
 use crate::builders::ChangePassword;
 use crate::generator::{
@@ -118,6 +120,7 @@ pub struct Kerberos {
     pub(crate) key_agreement: Option<KeyAgreement>,
     pub(crate) krb5_user_to_user: bool,
     pub(crate) client_principal: Option<ClientPrincipal>,
+    pub(crate) initiator_request: Option<InitiatorRequest>,
     pub(crate) server: Option<Box<ServerProperties>>,
     pub(crate) remote_seq_number: u32,
     /// KDC time minus local time, learned from a clock-skew error during AS pre-authentication.
@@ -150,6 +153,13 @@ impl Kerberos {
         }
     }
 
+    /// Returns what the client asked for in the GSS checksum of its authenticator, on the server side of this context.
+    ///
+    /// Available as [`Kerberos::client_principal`] is, and `None` too when the client sent no such checksum.
+    pub fn initiator_request(&self) -> Option<InitiatorRequest> {
+        self.client_principal().and(self.initiator_request)
+    }
+
     pub fn new_client_from_config(config: KerberosConfig) -> Result<Self> {
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
@@ -165,6 +175,7 @@ impl Kerberos {
             key_agreement: None,
             krb5_user_to_user: false,
             client_principal: None,
+            initiator_request: None,
             server: None,
             remote_seq_number: 0,
             clock_offset: Duration::ZERO,
@@ -191,6 +202,7 @@ impl Kerberos {
             key_agreement: None,
             krb5_user_to_user: false,
             client_principal: None,
+            initiator_request: None,
             server: Some(Box::new(server_properties)),
             remote_seq_number: 0,
             clock_offset: Duration::ZERO,
@@ -1197,6 +1209,7 @@ pub mod test_data {
             key_agreement: None,
             krb5_user_to_user: false,
             client_principal: None,
+            initiator_request: None,
             server: None,
             remote_seq_number: 0,
             clock_offset: time::Duration::ZERO,
@@ -1247,6 +1260,7 @@ pub mod test_data {
             key_agreement: None,
             krb5_user_to_user: false,
             client_principal: None,
+            initiator_request: None,
             server: Some(Box::new(fake_server_properties())),
             remote_seq_number: 0,
             clock_offset: time::Duration::ZERO,

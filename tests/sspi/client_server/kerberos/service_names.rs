@@ -284,3 +284,51 @@ fn kerberos_refuses_a_client_of_an_unconfigured_service_name() {
     assert_eq!(error.error_type, ErrorKind::InvalidToken);
     assert!(error.description.contains("invalid ticket service name"), "{error}");
 }
+
+// oracle: RFC 4120 §3.2.3: the acceptor selects the key by the encryption type and version of the ticket, so it can have
+// others for the same name.
+#[rstest]
+#[case::integrity(ClientRequestFlags::INTEGRITY, true, false)]
+#[case::confidentiality(ClientRequestFlags::INTEGRITY.union(ClientRequestFlags::CONFIDENTIALITY), true, true)]
+fn kerberos_authenticates_with_any_key_of_the_service_and_tells_what_the_client_asked_for(
+    #[case] client_flags: ClientRequestFlags,
+    #[case] integrity: bool,
+    #[case] confidentiality: bool,
+) {
+    let (credentials, mut network_client) = environment();
+    let mut client = SspiContext::Kerberos(Kerberos::new_client_from_config(client_config()).unwrap());
+    let service: &[&str] = &[FIRST_SERVICE, SERVER_COMPUTER_NAME];
+    let mut server_properties = ServerProperties::new(
+        service,
+        None,
+        MAX_TIME_SKEW,
+        Some(SecretSlice::from(vec![0x44; 16])),
+        Arc::default(),
+    )
+    .unwrap();
+    for key in [vec![0x44; 32], service_key(FIRST_SERVICE)] {
+        server_properties
+            .add_service_key(service, SecretSlice::from(key))
+            .unwrap();
+    }
+    let kerberos_config = kerberos_server_config(&credentials).kerberos_config;
+    let mut server =
+        SspiContext::Kerberos(Kerberos::new_server_from_config(kerberos_config, server_properties).unwrap());
+
+    authenticate(
+        &mut client,
+        ClientRequestFlags::MUTUAL_AUTH | client_flags,
+        &target_name(FIRST_SERVICE),
+        &mut server,
+        ServerRequestFlags::MUTUAL_AUTH,
+        &credentials,
+        &mut network_client,
+    )
+    .unwrap();
+
+    let request = server.initiator_request().unwrap();
+    assert_eq!(request.integrity, integrity);
+    assert_eq!(request.confidentiality, confidentiality);
+    assert!(!request.channel_bindings);
+    assert_eq!(client.initiator_request(), None);
+}

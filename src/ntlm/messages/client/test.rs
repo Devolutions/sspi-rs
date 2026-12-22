@@ -393,3 +393,42 @@ fn write_authenticate_fails_on_incorrect_state() {
     let mut buff = Vec::new();
     assert!(write_authenticate(&mut context, &TEST_CREDENTIALS, &mut buff).is_err());
 }
+
+// oracle: [MS-NLMP] 2.2.1.3: `WorkstationFields` is Len, MaxLen and BufferOffset, the name is in UTF-16LE without a
+// terminator, and 2.2.2.5: bit 0x2000 is NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED.
+#[test]
+fn write_authenticate_writes_the_workstation_only_when_it_is_set() {
+    for workstation in [None, Some("PC1")] {
+        let mut context = Ntlm::new();
+        context.set_version(NTLM_VERSION);
+        context.state = NtlmState::Authenticate;
+        context.negotiate_message = Some(NegotiateMessage::new(vec![0x01, 0x02, 0x03]));
+        context.challenge_message = Some(ChallengeMessage::new(
+            vec![0x04, 0x05, 0x06],
+            Vec::new(),
+            [0x00; CHALLENGE_SIZE],
+            0,
+        ));
+        context.set_names(NtlmNames {
+            workstation: workstation.map(str::to_owned),
+            ..NtlmNames::default()
+        });
+
+        let mut buff = Vec::new();
+        write_authenticate(&mut context, &TEST_CREDENTIALS, &mut buff).unwrap();
+
+        let field = &buff[AUTHENTICATE_WORKSTATION_START..AUTHENTICATE_WORKSTATION_START + 8];
+        let len = usize::from(u16::from_le_bytes([field[0], field[1]]));
+        let max_len = usize::from(u16::from_le_bytes([field[2], field[3]]));
+        let offset = usize::try_from(u32::from_le_bytes(field[4..].try_into().unwrap())).unwrap();
+        let expected: &[u8] = if workstation.is_some() { b"P\x00C\x001\x00" } else { b"" };
+        assert_eq!(max_len, len);
+        assert_eq!(&buff[offset..offset + len], expected);
+        assert_eq!(
+            context
+                .flags
+                .contains(NegotiateFlags::NTLM_SSP_NEGOTIATE_WORKSTATION_SUPPLIED),
+            workstation.is_some()
+        );
+    }
+}

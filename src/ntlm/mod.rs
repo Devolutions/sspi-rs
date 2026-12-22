@@ -13,7 +13,7 @@ use byteorder::{LittleEndian, WriteBytesExt};
 pub use hash::{NTLM_HASH_PREFIX, NtlmHash, NtlmHashError};
 use messages::{client, server};
 
-pub use self::config::NtlmConfig;
+pub use self::config::{NtlmConfig, NtlmNames};
 use super::channel_bindings::ChannelBindings;
 use crate::crypto::{HASH_SIZE, Rc4, compute_hmac_md5};
 use crate::generator::{GeneratorAcceptSecurityContext, GeneratorInitSecurityContext};
@@ -74,6 +74,7 @@ enum NtlmState {
 #[derive(Debug, Clone)]
 pub struct Ntlm {
     config: NtlmConfig,
+    names: NtlmNames,
 
     negotiate_message: Option<NegotiateMessage>,
     challenge_message: Option<ChallengeMessage>,
@@ -145,6 +146,7 @@ impl Ntlm {
     pub fn new() -> Self {
         Self {
             config: NtlmConfig::default(),
+            names: NtlmNames::default(),
 
             negotiate_message: None,
             challenge_message: None,
@@ -174,9 +176,15 @@ impl Ntlm {
         }
     }
 
+    /// Sets the names to put in the messages that are still to be written.
+    pub fn set_names(&mut self, names: NtlmNames) {
+        self.names = names;
+    }
+
     pub fn with_config(config: NtlmConfig) -> Self {
         Self {
             config,
+            names: NtlmNames::default(),
 
             negotiate_message: None,
             challenge_message: None,
@@ -209,6 +217,7 @@ impl Ntlm {
     pub fn with_auth_identity(identity: Option<AuthIdentityBuffers>, config: NtlmConfig) -> Self {
         Self {
             config,
+            names: NtlmNames::default(),
 
             negotiate_message: None,
             challenge_message: None,

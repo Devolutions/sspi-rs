@@ -1706,3 +1706,367 @@ fn initialize_security_context_should_fail_with_invalid_parameter() {
             .expect("ErrorKind is castable to u32")
     );
 }
+
+/// A Kerberos exchange through the C functions, with a KDC proxy served by the host HTTP callback.
+#[cfg(not(miri))]
+mod kerberos_acceptor {
+    use std::ffi::c_char;
+
+    use ffi_types::sspi::{
+        SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_INITIATOR_REQUEST, SecPkgContextInitiatorRequest,
+        SecPkgContextNamesW, SecPkgCredentialsKdcUrlW, SecPkgCredentialsKerberosServiceKeyW,
+        SecPkgCredentialsNtlmNamesW,
+    };
+    use kdc::config::{DomainUser, KerberosServer};
+    use picky_krb::messages::KdcProxyMessage;
+
+    use super::*;
+    use crate::network_client::{CALLBACK_TESTS, RustSspiSetHttpCallback, WriteResponse};
+    use crate::sspi::sec_handle::{
+        SECPKG_CRED_ATTR_KDC_URL, SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY, SECPKG_CRED_ATTR_NTLM_NAMES,
+    };
+
+    const SERVICE_KEY: [u8; 32] = [0x5a; 32];
+    const ISC_REQ_MUTUAL_AUTH: u32 = 0x2;
+    const ISC_REQ_CONFIDENTIALITY: u32 = 0x10;
+    const ISC_REQ_INTEGRITY: u32 = 0x1_0000;
+
+    unsafe extern "system" fn serve_kdc_proxy(
+        _user_data: *mut c_void,
+        _url: *const c_char,
+        body: *const u8,
+        body_len: usize,
+        write: WriteResponse,
+        response_ctx: *mut c_void,
+    ) -> i32 {
+        // SAFETY: arguments are valid per the `HttpCallback` contract.
+        let body = unsafe { std::slice::from_raw_parts(body, body_len) };
+        let request: KdcProxyMessage = picky_asn1_der::from_bytes(body).unwrap();
+        let config = KerberosServer {
+            realm: "EXAMPLE.COM".to_owned(),
+            users: vec![DomainUser {
+                username: "alice@EXAMPLE.COM".to_owned(),
+                password: "password".to_owned().into(),
+                salt: "EXAMPLE.COMalice".to_owned(),
+            }],
+            max_time_skew: 300,
+            krbtgt_key: vec![0xaa; 32].into(),
+            ticket_decryption_key: Some(SERVICE_KEY.to_vec().into()),
+            service_user: None,
+        };
+        let reply =
+            kdc::handle_kdc_proxy_message_for_services(request, &config, &[&["HTTP", "server.example.com"]]).unwrap();
+        let reply = picky_asn1_der::to_vec(&reply).unwrap();
+        // SAFETY: `write` and `response_ctx` come from the caller and the slice is valid.
+        unsafe { write(response_ctx, reply.as_ptr(), reply.len()) };
+        0
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+
+    fn acquire(package: &str, user: &str, domain: &str, password: &str) -> SecHandle {
+        let [package, user, domain, password] = [package, user, domain, password].map(wide);
+        let credentials = SecWinntAuthIdentityW {
+            user: user.as_ptr(),
+            user_length: u32::try_from(user.len()).unwrap() - 1,
+            domain: domain.as_ptr(),
+            domain_length: u32::try_from(domain.len()).unwrap() - 1,
+            password: password.as_ptr(),
+            password_length: u32::try_from(password.len()).unwrap() - 1,
+            flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+        };
+        let mut handle = empty_handle();
+        let status = unsafe {
+            AcquireCredentialsHandleW(
+                null_mut(),
+                package.as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                null(),
+                ptr::from_ref(&credentials).cast(),
+                dummy,
+                null(),
+                &mut handle,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, 0);
+        handle
+    }
+
+    fn set_attribute<T>(credentials: &mut SecHandle, attribute: u32, mut value: T) -> u32 {
+        unsafe {
+            SetCredentialsAttributesW(
+                credentials,
+                attribute,
+                ptr::from_mut(&mut value).cast(),
+                size_of::<T>().try_into().unwrap(),
+            )
+        }
+    }
+
+    fn add_service_key(credentials: &mut SecHandle, name: &str, key: &[u8]) -> u32 {
+        let mut name = wide(name);
+        let mut key = key.to_vec();
+        set_attribute(
+            credentials,
+            SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY,
+            SecPkgCredentialsKerberosServiceKeyW {
+                service_principal_name: name.as_mut_ptr(),
+                key: key.as_mut_ptr(),
+                key_length: key.len().try_into().unwrap(),
+            },
+        )
+    }
+
+    /// Runs one step of either side, and returns its status and output token.
+    fn step(
+        credentials: &mut SecHandle,
+        context: &mut SecHandle,
+        target: Option<&str>,
+        token: &[u8],
+    ) -> (u32, Vec<u8>) {
+        let mut token = token.to_vec();
+        let mut input = SecBuffer {
+            cb_buffer: token.len().try_into().unwrap(),
+            buffer_type: SECBUFFER_TOKEN,
+            pv_buffer: token.as_mut_ptr().cast(),
+        };
+        let mut input_desc = SecBufferDesc {
+            ul_version: 0,
+            c_buffers: 1,
+            p_buffers: &mut input,
+        };
+        let mut output = vec![0_u8; 0x4000];
+        let mut output_buffer = SecBuffer {
+            cb_buffer: output.len().try_into().unwrap(),
+            buffer_type: SECBUFFER_TOKEN,
+            pv_buffer: output.as_mut_ptr().cast(),
+        };
+        let mut output_desc = SecBufferDesc {
+            ul_version: 0,
+            c_buffers: 1,
+            p_buffers: &mut output_buffer,
+        };
+        let mut attributes = 0;
+        let context: *mut SecHandle = context;
+        let status = if let Some(target) = target {
+            let target = wide(target);
+            unsafe {
+                InitializeSecurityContextW(
+                    credentials,
+                    context,
+                    target.as_ptr(),
+                    ISC_REQ_MUTUAL_AUTH | ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY,
+                    0,
+                    SECURITY_NATIVE_DREP,
+                    if token.is_empty() { null_mut() } else { &mut input_desc },
+                    0,
+                    context,
+                    &mut output_desc,
+                    &mut attributes,
+                    null_mut(),
+                )
+            }
+        } else {
+            unsafe {
+                AcceptSecurityContext(
+                    credentials,
+                    context,
+                    &mut input_desc,
+                    0,
+                    SECURITY_NATIVE_DREP,
+                    context,
+                    &mut output_desc,
+                    &mut attributes,
+                    null_mut(),
+                )
+            }
+        };
+        output.truncate(output_buffer.cb_buffer.try_into().unwrap());
+        (status, output)
+    }
+
+    // oracle: the ticket the KDC issued to alice is encrypted with the last of the keys, and the client asked for
+    // integrity and confidentiality, without channel bindings.
+    fn authenticate(package: &str) {
+        let _guard = CALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `serve_kdc_proxy` follows the callback contract and has no user data.
+        unsafe { RustSspiSetHttpCallback(Some(serve_kdc_proxy), null_mut()) };
+
+        let mut client_credentials = acquire(package, "alice", "EXAMPLE.COM", "password");
+        let mut kdc_url = wide("https://kdc.test/KdcProxy");
+        let kdc_url = SecPkgCredentialsKdcUrlW {
+            kdc_url: kdc_url.as_mut_ptr(),
+        };
+        assert_eq!(
+            set_attribute(&mut client_credentials, SECPKG_CRED_ATTR_KDC_URL, kdc_url),
+            0
+        );
+
+        let mut server_credentials = acquire(package, "", "", "");
+        for key in [&[1_u8; 16][..], &[2; 32], &SERVICE_KEY] {
+            assert_eq!(
+                add_service_key(&mut server_credentials, "HTTP/server.example.com", key),
+                0
+            );
+        }
+
+        let (mut client, mut server) = (empty_handle(), empty_handle());
+        let mut token = Vec::new();
+        for round in 0.. {
+            assert!(round < 4, "the exchange does not end");
+            let (client_status, output) = step(
+                &mut client_credentials,
+                &mut client,
+                Some("HTTP/server.example.com"),
+                &token,
+            );
+            assert!(is_handshake_status(client_status), "client: {client_status:#x}");
+            if output.is_empty() {
+                break;
+            }
+            let (server_status, output) = step(&mut server_credentials, &mut server, None, &output);
+            assert!(is_handshake_status(server_status), "server: {server_status:#x}");
+            token = output;
+            if client_status == 0 {
+                break;
+            }
+        }
+        // SAFETY: clearing the registration has no preconditions.
+        unsafe { RustSspiSetHttpCallback(None, null_mut()) };
+
+        let mut names = SecPkgContextNamesW { user_name: null_mut() };
+        let status = unsafe {
+            QueryContextAttributesW(
+                &mut server,
+                SECPKG_ATTR_CLIENT_PRINCIPAL,
+                ptr::from_mut(&mut names).cast(),
+            )
+        };
+        assert_eq!(status, 0);
+        let principal = unsafe { U16CString::from_ptr_str(names.user_name) }
+            .to_string()
+            .unwrap();
+        assert_eq!(principal, "alice@EXAMPLE.COM");
+        assert_eq!(unsafe { FreeContextBuffer(names.user_name.cast()) }, 0);
+
+        let mut request = SecPkgContextInitiatorRequest {
+            integrity: 9,
+            confidentiality: 9,
+            channel_bindings: 9,
+        };
+        let buffer = ptr::from_mut(&mut request).cast();
+        assert_eq!(
+            unsafe { QueryContextAttributesW(&mut server, SECPKG_ATTR_INITIATOR_REQUEST, buffer) },
+            0
+        );
+        assert_eq!(
+            (request.integrity, request.confidentiality, request.channel_bindings),
+            (1, 1, 0)
+        );
+        assert_ne!(
+            unsafe { QueryContextAttributesW(&mut client, SECPKG_ATTR_INITIATOR_REQUEST, buffer) },
+            0
+        );
+
+        for context in [&mut client, &mut server] {
+            assert_eq!(unsafe { DeleteSecurityContext(context) }, 0);
+        }
+        free_credentials_handle(&mut client_credentials);
+        free_credentials_handle(&mut server_credentials);
+    }
+
+    #[test]
+    fn accepts_a_kerberos_client_with_a_service_key() {
+        authenticate("Kerberos");
+    }
+
+    #[test]
+    fn accepts_a_negotiate_client_with_a_service_key() {
+        authenticate("Negotiate");
+    }
+
+    #[test]
+    fn refuses_a_service_key_that_is_not_valid() {
+        let mut credentials = acquire("Kerberos", "", "", "");
+
+        for (name, key) in [
+            ("HTTP/server.example.com", &[0_u8; 0][..]),
+            ("HTTP/server.example.com", &[0; 24]),
+            ("", &[0; 32]),
+            ("HTTP/", &[0; 32]),
+            ("HTTP/s\u{e9}rveur", &[0; 32]),
+        ] {
+            assert_ne!(
+                add_service_key(&mut credentials, name, key),
+                0,
+                "{name:?}, {}",
+                key.len()
+            );
+        }
+
+        free_credentials_handle(&mut credentials);
+    }
+
+    // oracle: [MS-NLMP] 2.2.1.2 and 2.2.1.3 give the messages the names in UTF-16LE.
+    #[test]
+    fn puts_the_ntlm_names_in_the_messages() {
+        let [
+            mut workstation,
+            mut netbios_domain,
+            mut netbios_computer,
+            mut dns_domain,
+            mut dns_computer,
+        ] = [
+            "CLIENT1",
+            "NBDOMAIN",
+            "NBCOMPUTER",
+            "domain.test",
+            "computer.domain.test",
+        ]
+        .map(wide);
+        let mut client_credentials = acquire("NTLM", "alice", "EXAMPLE", "password");
+        let mut server_credentials = acquire("NTLM", "alice", "EXAMPLE", "password");
+        for (credentials, is_client) in [(&mut client_credentials, true), (&mut server_credentials, false)] {
+            let name = |name: &mut Vec<u16>, of_client: bool| {
+                if of_client == is_client {
+                    name.as_mut_ptr()
+                } else {
+                    null_mut()
+                }
+            };
+            let names = SecPkgCredentialsNtlmNamesW {
+                workstation: name(&mut workstation, true),
+                netbios_domain_name: name(&mut netbios_domain, false),
+                netbios_computer_name: name(&mut netbios_computer, false),
+                dns_domain_name: name(&mut dns_domain, false),
+                dns_computer_name: name(&mut dns_computer, false),
+            };
+            assert_eq!(set_attribute(credentials, SECPKG_CRED_ATTR_NTLM_NAMES, names), 0);
+        }
+
+        let (mut client, mut server) = (empty_handle(), empty_handle());
+        let (_, negotiate) = step(&mut client_credentials, &mut client, Some("HTTP/server"), &[]);
+        let (_, challenge) = step(&mut server_credentials, &mut server, None, &negotiate);
+        let (_, authenticate) = step(&mut client_credentials, &mut client, Some("HTTP/server"), &challenge);
+        let (status, _) = step(&mut server_credentials, &mut server, None, &authenticate);
+
+        assert!(is_handshake_status(status), "{status:#x}");
+        let contains = |message: &[u8], name: &str| {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            message.windows(name.len()).any(|window| window == name)
+        };
+        for name in ["NBDOMAIN", "NBCOMPUTER", "domain.test", "computer.domain.test"] {
+            assert!(contains(&challenge, name), "{name}");
+        }
+        assert!(contains(&authenticate, "CLIENT1"));
+
+        for context in [&mut client, &mut server] {
+            assert_eq!(unsafe { DeleteSecurityContext(context) }, 0);
+        }
+        free_credentials_handle(&mut client_credentials);
+        free_credentials_handle(&mut server_credentials);
+    }
+}

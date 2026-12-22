@@ -21,7 +21,10 @@ use super::credentials_attributes::CredentialsAttributes;
 use super::sec_buffer::{
     PSecBuffer, PSecBufferDesc, SecBuffer, copy_to_c_sec_buffer, p_sec_buffers_to_security_buffers,
 };
-use super::sec_handle::{CredentialsHandle, PCredHandle, PCtxtHandle, p_ctxt_handle_to_sspi_context};
+use super::sec_handle::{
+    CredentialsHandle, PCredHandle, PCtxtHandle, SecHandle, create_kerberos_acceptor, initialize_context_handle,
+    p_ctxt_handle_to_sspi_context,
+};
 use super::utils::log_sec_handle;
 use crate::sspi::sec_handle::{SecurityPackageId, SspiHandle, credentials_by_handle, release_credentials};
 
@@ -110,6 +113,16 @@ pub unsafe extern "system" fn AcceptSecurityContext(
                 Some(data) => data,
                 None => return ErrorKind::InvalidHandle.to_u32().unwrap(),
             };
+
+        let mut acceptor_handle = SecHandle { dw_lower: 0, dw_upper: 0 };
+        // SAFETY: `ph_context` is either null or convertible to a reference.
+        if unsafe { ph_context.as_ref() }.is_none_or(|context| context.dw_upper == 0)
+            && let Some(acceptor) =
+                try_execute!(create_kerberos_acceptor(&security_package_name, &auth_data, &attributes))
+        {
+            try_execute!(initialize_context_handle(&mut acceptor_handle, &security_package_name, acceptor));
+            ph_context = &mut acceptor_handle;
+        }
 
         let mut sspi_context_ptr = try_execute!(
             // SAFETY:

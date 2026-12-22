@@ -243,6 +243,29 @@ pub const SECPKG_ATTR_SERVER_AUTH_FLAGS: u32 = 0x80000083;
 pub const SECPKG_ATTR_CERT_TRUST_STATUS: u32 = 0x80000084;
 pub const SECPKG_ATTR_CONNECTION_INFO: u32 = 0x5a;
 pub const SECPKG_ATTR_SESSION_KEY: u32 = 9;
+/// Not in the Windows SDK: the Kerberos principal of the client of an acceptor, in a [`SecPkgContextNamesW`] or [`SecPkgContextNamesA`].
+pub const SECPKG_ATTR_CLIENT_PRINCIPAL: u32 = 501;
+/// Not in the Windows SDK: what the Kerberos client of an acceptor asked for, in a [`SecPkgContextInitiatorRequest`].
+pub const SECPKG_ATTR_INITIATOR_REQUEST: u32 = 502;
+
+/// What the Kerberos client of an acceptor asked for in its AP-REQ. Each field is 0 or 1.
+///
+/// ```c
+/// typedef struct _SecPkgContext_InitiatorRequest {
+///   unsigned long fIntegrity;
+///   unsigned long fConfidentiality;
+///   unsigned long fChannelBindings;
+/// } SecPkgContext_InitiatorRequest;
+/// ```
+#[derive(Debug)]
+#[repr(C)]
+pub struct SecPkgContextInitiatorRequest {
+    pub integrity: u32,
+    pub confidentiality: u32,
+    /// Whether the client sent channel bindings.
+    /// They were checked only if the acceptor was given those of the connection.
+    pub channel_bindings: u32,
+}
 pub const SEC_WINNT_AUTH_IDENTITY_ANSI: u32 = 0x1;
 pub const SEC_WINNT_AUTH_IDENTITY_UNICODE: u32 = 0x2;
 pub const SEC_WINNT_AUTH_IDENTITY_VERSION: u32 = 0x200;
@@ -378,6 +401,48 @@ pub struct SecPkgCredentialsKdcUrlA {
 #[repr(C)]
 pub struct SecPkgCredentialsKdcUrlW {
     pub kdc_url: *mut SecWChar,
+}
+
+/// A key of the service an acceptor runs as, for `SetCredentialsAttributesW`.
+///
+/// ```c
+/// typedef struct _SecPkgCredentials_KerberosServiceKeyW {
+///   SEC_WCHAR *ServicePrincipalName;
+///   unsigned char *Key;
+///   unsigned long KeyLength;
+/// } SecPkgCredentials_KerberosServiceKeyW;
+/// ```
+#[derive(Debug)]
+#[repr(C)]
+pub struct SecPkgCredentialsKerberosServiceKeyW {
+    /// The null-terminated service principal name, without a realm: `HTTP/server.example.com`.
+    pub service_principal_name: *mut SecWChar,
+    pub key: *mut u8,
+    pub key_length: u32,
+}
+
+/// The names for the NTLM messages, for `SetCredentialsAttributesW`.
+/// Each is a null-terminated string, or null to leave the name out.
+///
+/// ```c
+/// typedef struct _SecPkgCredentials_NtlmNamesW {
+///   SEC_WCHAR *Workstation;
+///   SEC_WCHAR *NetBiosDomainName;
+///   SEC_WCHAR *NetBiosComputerName;
+///   SEC_WCHAR *DnsDomainName;
+///   SEC_WCHAR *DnsComputerName;
+/// } SecPkgCredentials_NtlmNamesW;
+/// ```
+#[derive(Debug)]
+#[repr(C)]
+pub struct SecPkgCredentialsNtlmNamesW {
+    /// `Workstation` of the client's AUTHENTICATE message.
+    pub workstation: *mut SecWChar,
+    /// `MsvAvNbDomainName` of the server's CHALLENGE message, as the other names below.
+    pub netbios_domain_name: *mut SecWChar,
+    pub netbios_computer_name: *mut SecWChar,
+    pub dns_domain_name: *mut SecWChar,
+    pub dns_computer_name: *mut SecWChar,
 }
 
 /// [SEC_WINNT_AUTH_IDENTITY_W](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_winnt_auth_identity_w)

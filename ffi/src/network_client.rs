@@ -45,7 +45,8 @@ static HTTP_CALLBACK: Mutex<Option<Registration>> = Mutex::new(None);
 ///
 /// When set, `http://` and `https://` requests made by SSPI functions, such as Kerberos KDC proxy calls, go through it.
 /// The host application then controls TLS, certificate trust and any trust prompt.
-/// TCP and UDP requests, and DPAPI functions, are unaffected.
+/// Requests made by DPAPI functions go through it too.
+/// TCP and UDP requests are unaffected.
 ///
 /// The callback signature is `int callback(void* user_data, const char* url, const uint8_t* body, size_t body_len, write_response, void* response_ctx)`.
 /// `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
@@ -85,15 +86,34 @@ pub(crate) struct HostNetworkClient;
 
 impl NetworkClient for HostNetworkClient {
     fn send(&self, request: &NetworkRequest) -> Result<Vec<u8>> {
-        let registration = *HTTP_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let Some(Registration { callback, user_data }) = registration else {
-            return ReqwestNetworkClient.send(request);
-        };
-
-        if !matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
-            return ReqwestNetworkClient.send(request);
+        match HostRequest::new(request) {
+            Some(host_request) => host_request.send(),
+            None => ReqwestNetworkClient.send(request),
         }
+    }
+}
+
+/// A request for the host-registered HTTP callback.
+pub(crate) struct HostRequest<'a> {
+    registration: Registration,
+    request: &'a NetworkRequest,
+}
+
+impl<'a> HostRequest<'a> {
+    /// Returns `None` when no callback is registered or `request` is not for HTTP(S).
+    pub(crate) fn new(request: &'a NetworkRequest) -> Option<Self> {
+        let registration = (*HTTP_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()))?;
+
+        matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https)
+            .then_some(Self { registration, request })
+    }
+
+    /// Invokes the callback on the current thread.
+    pub(crate) fn send(self) -> Result<Vec<u8>> {
+        let Self {
+            registration: Registration { callback, user_data },
+            request,
+        } = self;
 
         let url = CString::new(request.url.as_str())
             .map_err(|e| Error::new(ErrorKind::InvalidParameter, format!("invalid request URL: {e}")))?;
@@ -123,6 +143,10 @@ impl NetworkClient for HostNetworkClient {
         Ok(response)
     }
 }
+
+/// Held by each test that registers a callback, because the registration is process-wide.
+#[cfg(test)]
+pub(crate) static CALLBACK_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -170,6 +194,7 @@ mod tests {
     // oracle: hand-written from the `HttpCallback` contract: the URL and body reach the callback, chunks are concatenated in order, the registered `user_data` is passed back, and a non-zero status is reported as `NoAuthenticatingAuthority` with that status.
     #[test]
     fn registered_callback_serves_https_and_reports_failure() {
+        let _guard = CALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let calls = AtomicUsize::new(0);
         // SAFETY: `echo_upper` follows the callback contract and `calls` outlives the registration.
         unsafe { RustSspiSetHttpCallback(Some(echo_upper), (&raw const calls).cast_mut().cast()) };

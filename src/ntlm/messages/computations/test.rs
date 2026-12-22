@@ -2,6 +2,7 @@ use time::{Date, Month, OffsetDateTime};
 
 use crate::channel_bindings::ChannelBindings;
 use crate::crypto::compute_md5_channel_bindings_hash;
+use crate::ntlm::NtlmNames;
 use crate::ntlm::messages::av_pair::*;
 use crate::ntlm::messages::computations::*;
 use crate::ntlm::messages::test::*;
@@ -35,7 +36,7 @@ fn get_system_time_as_file_time_test_returns_value_in_correct_case() {
 
 #[test]
 fn get_challenge_target_info_correct_writes_needed_values_with_timestamp() {
-    let challenge_target_info_buffer = get_challenge_target_info(TIMESTAMP).unwrap();
+    let challenge_target_info_buffer = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
     let mut av_pairs = AvPair::buffer_to_av_pairs(&challenge_target_info_buffer).unwrap();
 
     // check that does not have duplicates
@@ -62,7 +63,7 @@ fn get_challenge_target_info_correct_writes_needed_values_with_timestamp() {
 
 #[test]
 fn get_challenge_target_info_correct_writes_needed_values_with_empty_timestamp() {
-    let challenge_target_info_buffer = get_challenge_target_info(TIMESTAMP).unwrap();
+    let challenge_target_info_buffer = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
     let mut av_pairs = AvPair::buffer_to_av_pairs(&challenge_target_info_buffer).unwrap();
 
     // check that does not have duplicates
@@ -90,7 +91,7 @@ fn get_challenge_target_info_correct_writes_needed_values_with_empty_timestamp()
 #[test]
 fn get_authenticate_target_info_correct_returns_with_use_mic() {
     let send_single_host_data = false;
-    let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
+    let target_info = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
 
     let mut authenticate_target_info =
         get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
@@ -131,7 +132,7 @@ fn get_authenticate_target_info_correct_returns_with_use_mic() {
 #[test]
 fn get_authenticate_target_info_correct_returns_with_send_single_host_data() {
     let send_single_host_data = true;
-    let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
+    let target_info = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
 
     let mut authenticate_target_info =
         get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
@@ -173,7 +174,7 @@ fn get_authenticate_target_info_correct_returns_with_send_single_host_data() {
 #[test]
 fn get_authenticate_target_info_returns_without_principal_name() {
     let send_single_host_data = false;
-    let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
+    let target_info = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
 
     let mut authenticate_target_info =
         get_authenticate_target_info(target_info.as_ref(), None, None, send_single_host_data).unwrap();
@@ -251,7 +252,7 @@ fn get_authenticate_target_info_appends_spn_after_channel_bindings() {
 
 #[test]
 fn get_authenticate_target_info_omits_empty_spn() {
-    let target_info = get_challenge_target_info(TIMESTAMP).unwrap();
+    let target_info = get_challenge_target_info(TIMESTAMP, &NtlmNames::default()).unwrap();
 
     let with_empty_spn = get_authenticate_target_info(&target_info, None, Some(""), false).unwrap();
     let without_spn = get_authenticate_target_info(&target_info, None, None, false).unwrap();

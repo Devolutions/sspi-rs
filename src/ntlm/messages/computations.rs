@@ -15,7 +15,7 @@ use crate::ntlm::messages::av_pair::*;
 use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::ntlm::{
-    AuthIdentityBuffers, CHALLENGE_SIZE, LM_CHALLENGE_RESPONSE_BUFFER_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE,
+    AuthIdentityBuffers, CHALLENGE_SIZE, LM_CHALLENGE_RESPONSE_BUFFER_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE, NtlmNames,
 };
 use crate::{NtlmHash, NtlmHashError, Utf16String, Utf16StringExt};
 
@@ -70,13 +70,18 @@ fn convert_to_file_time(end_date: OffsetDateTime) -> crate::Result<u64> {
     }
 }
 
-pub(super) fn get_challenge_target_info(timestamp: u64) -> crate::Result<Vec<u8>> {
+pub(super) fn get_challenge_target_info(timestamp: u64, names: &NtlmNames) -> crate::Result<Vec<u8>> {
+    let encode = |name: &Option<String>| {
+        name.as_deref()
+            .map_or_else(Vec::new, |name| Utf16String::from(name).to_bytes_le())
+    };
+
     // Windows requires _DomainName, _ComputerName fields, but does not care what they are contain
     let av_pairs = vec![
-        AvPair::NbDomainName(Vec::new()),
-        AvPair::NbComputerName(Vec::new()),
-        AvPair::DnsDomainName(Vec::new()),
-        AvPair::DnsComputerName(Vec::new()),
+        AvPair::NbDomainName(encode(&names.netbios_domain_name)),
+        AvPair::NbComputerName(encode(&names.netbios_computer_name)),
+        AvPair::DnsDomainName(encode(&names.dns_domain_name)),
+        AvPair::DnsComputerName(encode(&names.dns_computer_name)),
         AvPair::Timestamp(timestamp),
         AvPair::EOL,
     ];

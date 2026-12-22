@@ -3,10 +3,14 @@ use std::ptr::NonNull;
 use std::slice::from_raw_parts;
 
 use ffi_types::sspi::SecWChar;
-pub use ffi_types::sspi::{SecPkgCredentialsKdcProxySettingsW, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW};
+pub use ffi_types::sspi::{
+    SecPkgCredentialsKdcProxySettingsW, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW,
+    SecPkgCredentialsKerberosServiceKeyW, SecPkgCredentialsNtlmNamesW,
+};
 use libc::c_void;
-use secrecy::SecretString;
-use sspi::{Error, ErrorKind, Result};
+use secrecy::{SecretSlice, SecretString};
+use sspi::ntlm::NtlmNames;
+use sspi::{Error, ErrorKind, Result, U16CString};
 
 use super::utils::hostname;
 
@@ -23,6 +27,16 @@ pub struct CredentialsAttributes {
     pub kdc_url: Option<String>,
     pub kdc_proxy_settings: Option<KdcProxySettings>,
     pub workstation: Option<String>,
+    pub ntlm_names: NtlmNames,
+    /// The keys an acceptor decrypts service tickets with, in the order they were added.
+    pub kerberos_service_keys: Vec<KerberosServiceKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KerberosServiceKey {
+    /// The components of the service principal name.
+    pub service_name: Vec<String>,
+    pub key: SecretSlice<u8>,
 }
 
 impl CredentialsAttributes {
@@ -54,6 +68,84 @@ impl CredentialsAttributes {
             hostname()
         }
     }
+}
+
+/// Copies the [KerberosServiceKey] out of its C structure.
+///
+/// # Safety
+///
+/// - `service_principal_name` must be null or a valid pointer to a null-terminated string.
+/// - `key` must be null or valid for reads of `key_length` bytes.
+pub unsafe fn extract_kerberos_service_key(
+    service_key: &SecPkgCredentialsKerberosServiceKeyW,
+) -> Result<KerberosServiceKey> {
+    let SecPkgCredentialsKerberosServiceKeyW {
+        service_principal_name,
+        key,
+        key_length,
+    } = service_key;
+
+    // SAFETY: Per the safety preconditions.
+    let service_principal_name = unsafe { copy_optional_string(*service_principal_name) }?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "the service principal name cannot be null"))?;
+    let service_name: Vec<String> = service_principal_name.split('/').map(str::to_owned).collect();
+    if service_name.iter().any(String::is_empty) || !service_principal_name.is_ascii() {
+        return Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "the service principal name is not valid",
+        ));
+    }
+
+    // The keys of AES128-CTS-HMAC-SHA1-96 and AES256-CTS-HMAC-SHA1-96.
+    if key.is_null() || !matches!(key_length, 16 | 32) {
+        return Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "the service key must have 16 or 32 bytes",
+        ));
+    }
+    // SAFETY: `key` is non-null due to the prior check, and valid for reads of `key_length` bytes per the safety preconditions.
+    let key = unsafe { from_raw_parts(*key, usize::try_from(*key_length)?) };
+
+    Ok(KerberosServiceKey {
+        service_name,
+        key: SecretSlice::from(key.to_vec()),
+    })
+}
+
+/// Copies the [NtlmNames] out of their C structure.
+///
+/// # Safety
+///
+/// Each field must be null or a valid pointer to a null-terminated string.
+pub unsafe fn extract_ntlm_names(names: &SecPkgCredentialsNtlmNamesW) -> Result<NtlmNames> {
+    let mut ntlm_names = NtlmNames::default();
+
+    // SAFETY: Per the safety preconditions.
+    ntlm_names.workstation = unsafe { copy_optional_string(names.workstation) }?;
+    // SAFETY: Per the safety preconditions.
+    ntlm_names.netbios_domain_name = unsafe { copy_optional_string(names.netbios_domain_name) }?;
+    // SAFETY: Per the safety preconditions.
+    ntlm_names.netbios_computer_name = unsafe { copy_optional_string(names.netbios_computer_name) }?;
+    // SAFETY: Per the safety preconditions.
+    ntlm_names.dns_domain_name = unsafe { copy_optional_string(names.dns_domain_name) }?;
+    // SAFETY: Per the safety preconditions.
+    ntlm_names.dns_computer_name = unsafe { copy_optional_string(names.dns_computer_name) }?;
+
+    Ok(ntlm_names)
+}
+
+/// Copies the string `value` points to, or returns `None` when it is null.
+///
+/// # Safety
+///
+/// `value` must be null or a valid pointer to a null-terminated string.
+unsafe fn copy_optional_string(value: *const SecWChar) -> Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+
+    // SAFETY: `value` is non-null due to the prior check, and points to a null-terminated string per the safety preconditions.
+    Ok(Some(unsafe { U16CString::from_ptr_str(value) }.to_string()?))
 }
 
 /// Extracts [KdcProxySettings].

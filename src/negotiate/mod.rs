@@ -19,10 +19,10 @@ use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, YieldPointLocal,
 };
 use crate::kdc::{KdcCandidates, detect_kdc_candidates};
-use crate::kerberos::ClientPrincipal;
 use crate::kerberos::client::principal::{get_client_principal_name, get_client_principal_realm};
 use crate::kerberos::config::KdcResolution;
-use crate::ntlm::NtlmConfig;
+use crate::kerberos::{ClientPrincipal, InitiatorRequest};
+use crate::ntlm::{NtlmConfig, NtlmNames};
 use crate::security_buffer::BufferSummaryExt as _;
 #[allow(unused)]
 use crate::utils::is_azure_ad_domain;
@@ -228,6 +228,8 @@ pub struct Negotiate {
     /// The caller authorizes the clients that Kerberos authenticates, so a Kerberos client need not be among the
     /// identities of the acceptor.
     authorizes_externally: bool,
+    /// The names for the NTLM context, whenever it is created.
+    ntlm_names: NtlmNames,
     /// Remote Credential Guard: Kerberos is the only allowed mechanism and the `mechListMIC` is mandatory.
     remote_guard: bool,
 }
@@ -347,6 +349,7 @@ impl Negotiate {
             first_mech_selected: false,
             remote_guard: false,
             authorizes_externally: false,
+            ntlm_names: NtlmNames::default(),
         })
     }
 
@@ -575,8 +578,7 @@ impl Negotiate {
             self.package_list.kerberos = false;
 
             if self.protocol_name() != ntlm::PKG_NAME {
-                self.protocol =
-                    NegotiatedProtocol::Ntlm(Ntlm::with_config(NtlmConfig::new(self.client_computer_name.clone())));
+                self.switch_to_ntlm(self.client_computer_name.clone());
             }
 
             if let Some(user) = username
@@ -726,6 +728,20 @@ impl Negotiate {
         Ok(filtered_protocol)
     }
 
+    /// Sets the names for the NTLM messages, if NTLM is negotiated.
+    pub fn set_ntlm_names(&mut self, names: NtlmNames) {
+        if let NegotiatedProtocol::Ntlm(ntlm) = &mut self.protocol {
+            ntlm.set_names(names.clone());
+        }
+        self.ntlm_names = names;
+    }
+
+    fn switch_to_ntlm(&mut self, client_computer_name: String) {
+        let mut ntlm = Ntlm::with_config(NtlmConfig::new(client_computer_name));
+        ntlm.set_names(self.ntlm_names.clone());
+        self.protocol = NegotiatedProtocol::Ntlm(ntlm);
+    }
+
     pub fn negotiated_protocol(&self) -> &NegotiatedProtocol {
         &self.protocol
     }
@@ -748,6 +764,15 @@ impl Negotiate {
         }
 
         kerberos.client_principal()
+    }
+
+    /// What the client authenticated by a Kerberos acceptor asked for, available as [`Negotiate::client_principal`] is.
+    pub fn initiator_request(&self) -> Option<InitiatorRequest> {
+        self.client_principal()?;
+        match &self.protocol {
+            NegotiatedProtocol::Kerberos(kerberos) => kerberos.initiator_request(),
+            _ => None,
+        }
     }
 
     fn is_protocol_ntlm(&self) -> bool {
@@ -773,8 +798,7 @@ impl Negotiate {
             self.package_list.pku2u = false;
 
             if !self.is_protocol_ntlm() {
-                let ntlm_config = NtlmConfig::new(self.client_computer_name.clone());
-                self.protocol = NegotiatedProtocol::Ntlm(Ntlm::with_config(ntlm_config));
+                self.switch_to_ntlm(self.client_computer_name.clone());
             }
         }
     }
@@ -787,8 +811,7 @@ impl Negotiate {
             return false;
         }
 
-        let ntlm_config = NtlmConfig::new(self.client_computer_name.clone());
-        self.protocol = NegotiatedProtocol::Ntlm(Ntlm::with_config(ntlm_config));
+        self.switch_to_ntlm(self.client_computer_name.clone());
         // We need to disable Kerberos completely after falling back to NTLM.
         self.package_list.kerberos = false;
 
@@ -1152,6 +1175,7 @@ mod u2u_tests {
             mic_needed: true,
             first_mech_selected: false,
             authorizes_externally: false,
+            ntlm_names: NtlmNames::default(),
             remote_guard: false,
         }
     }

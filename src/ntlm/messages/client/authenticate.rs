@@ -16,7 +16,7 @@ use crate::ntlm::{
     AuthIdentityBuffers, AuthenticateMessage, ENCRYPTED_RANDOM_SESSION_KEY_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE, Mic,
     NegotiateFlags, Ntlm, NtlmState, SESSION_KEY_SIZE,
 };
-use crate::{Result, SecurityStatus, Utf16StringExt};
+use crate::{Result, SecurityStatus, Utf16String, Utf16StringExt};
 
 const MIC_SIZE: u8 = 16;
 const BASE_OFFSET: u8 = 64;
@@ -37,11 +37,14 @@ impl AuthenticateMessageFields {
         identity: &AuthIdentityBuffers,
         lm_challenge_response: &[u8],
         nt_challenge_response: &[u8],
+        workstation: Option<&str>,
         negotiate_flags: NegotiateFlags,
         encrypted_random_session_key_buffer: &[u8],
         offset: u32,
     ) -> Result<Self> {
-        let mut workstation = MessageFields::new();
+        let mut workstation = MessageFields::with_buffer(
+            workstation.map_or_else(Vec::new, |workstation| Utf16String::from(workstation).to_bytes_le()),
+        );
         let mut domain_name = MessageFields::with_buffer(identity.domain.to_bytes_le());
         let mut encrypted_random_session_key = MessageFields::new();
         let mut user_name = MessageFields::with_buffer(identity.user.to_bytes_le());
@@ -51,8 +54,6 @@ impl AuthenticateMessageFields {
         if negotiate_flags.contains(NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH) {
             encrypted_random_session_key.buffer = encrypted_random_session_key_buffer.to_vec();
         }
-
-        // will not set workstation because it is not used anywhere
 
         domain_name.buffer_offset = offset;
 
@@ -149,6 +150,7 @@ pub(crate) fn write_authenticate(
         credentials,
         lm_challenge_response.as_ref(),
         nt_challenge_response.as_ref(),
+        context.names.workstation.as_deref(),
         context.flags,
         encrypted_session_key.as_ref(),
         AUTH_MESSAGE_OFFSET.into(),
@@ -217,7 +219,9 @@ fn get_flags(context: &Ntlm, identity: &AuthIdentityBuffers) -> NegotiateFlags {
         flags |= NegotiateFlags::NTLM_SSP_NEGOTIATE_DOMAIN_SUPPLIED;
     }
 
-    // will not set workstation because it is not used anywhere
+    if context.names.workstation.is_some() {
+        flags |= NegotiateFlags::NTLM_SSP_NEGOTIATE_WORKSTATION_SUPPLIED;
+    }
 
     flags |= NegotiateFlags::NTLM_SSP_NEGOTIATE56
         | NegotiateFlags::NTLM_SSP_NEGOTIATE128

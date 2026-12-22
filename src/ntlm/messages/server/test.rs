@@ -301,6 +301,32 @@ fn write_challenge_writes_target_info() {
     );
 }
 
+// oracle: [MS-NLMP] 2.2.2.1: AvId, AvLen and the name in UTF-16LE, with 2 for the NetBIOS domain, 1 for the NetBIOS
+// computer, 4 for the DNS domain and 3 for the DNS computer.
+#[test]
+fn write_challenge_writes_the_names_of_the_server() {
+    let mut context = Ntlm::new();
+    context.set_version(LOCAL_CHALLENGE_VERSION);
+    context.state = NtlmState::Challenge;
+    context.negotiate_message = Some(NegotiateMessage::new(LOCAL_NEGOTIATE_MESSAGE.to_vec()));
+    context.flags = NegotiateFlags::from_bits(LOCAL_NEGOTIATE_FLAGS).unwrap();
+    context.set_names(NtlmNames {
+        netbios_domain_name: Some("D".to_owned()),
+        netbios_computer_name: Some("PC".to_owned()),
+        dns_domain_name: Some("d.a".to_owned()),
+        dns_computer_name: None,
+        ..NtlmNames::default()
+    });
+
+    let mut buff = Vec::new();
+    write_challenge(&mut context, &mut buff).unwrap();
+
+    assert!(
+        buff[CHALLENGE_HEADER_SIZE..]
+            .starts_with(b"\x02\0\x02\0D\0\x01\0\x04\0P\0C\0\x04\0\x06\0d\0.\0a\0\x03\0\0\0\x07\0\x08\0")
+    );
+}
+
 #[test]
 fn write_challenge_writes_correct_version() {
     let mut context = Ntlm::new();

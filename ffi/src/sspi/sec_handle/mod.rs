@@ -10,7 +10,8 @@ use std::ffi::{CStr, c_ulonglong};
 use std::mem::size_of;
 use std::ptr::{self, NonNull, copy_nonoverlapping};
 use std::slice::from_raw_parts;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use libc::c_void;
 use num_traits::{FromPrimitive, ToPrimitive};
@@ -25,11 +26,12 @@ use sspi::credssp::sspi_cred_ssp;
 #[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
 use sspi::kerberos::config::KerberosConfig;
+use sspi::kerberos::{AuthenticatorsCache, InitiatorRequest, ServerProperties};
 use sspi::ntlm::NtlmConfig;
 use sspi::{
-    CertContext, ClientRequestFlags, ConnectionInfo, Credentials, CredentialsBuffers, DataRepresentation, Error,
-    ErrorKind, KdcResolution, Kerberos, Negotiate, NegotiateConfig, Ntlm, PackageInfo, Result, Sspi, SspiImpl,
-    StreamSizes, U16CString, Utf16String, Utf16StringExt, kerberos, negotiate, ntlm, pku2u,
+    AuthIdentity, CertContext, ClientRequestFlags, ConnectionInfo, Credentials, CredentialsBuffers, DataRepresentation,
+    Error, ErrorKind, KdcResolution, Kerberos, KerberosServerConfig, Negotiate, NegotiateConfig, Ntlm, PackageInfo,
+    Result, Sspi, SspiImpl, StreamSizes, U16CString, Utf16String, Utf16StringExt, kerberos, negotiate, ntlm, pku2u,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Security::Cryptography::{
@@ -50,20 +52,23 @@ pub use ffi_types::sspi::{
     InitializeSecurityContextFnA, InitializeSecurityContextFnW, PCredHandle, PCtxtHandle, QueryContextAttributesExFnA,
     QueryContextAttributesExFnW, QueryContextAttributesFnA, QueryContextAttributesFnW, QueryCredentialsAttributesExFnA,
     QueryCredentialsAttributesExFnW, QueryCredentialsAttributesFnA, QueryCredentialsAttributesFnW,
-    SECPKG_ATTR_CERT_TRUST_STATUS, SECPKG_ATTR_CONNECTION_INFO, SECPKG_ATTR_NAMES, SECPKG_ATTR_NEGOTIATION_INFO,
-    SECPKG_ATTR_NEGOTIATION_PACKAGE, SECPKG_ATTR_PACKAGE_INFO, SECPKG_ATTR_REMOTE_CERT_CONTEXT,
-    SECPKG_ATTR_SERVER_AUTH_FLAGS, SECPKG_ATTR_SESSION_KEY, SECPKG_ATTR_SIZES, SECPKG_ATTR_STREAM_SIZES,
-    SECPKG_NEGOTIATION_COMPLETE, SECPKG_NEGOTIATION_IN_PROGRESS, SECPKG_NEGOTIATION_OPTIMISTIC, SecHandle,
-    SetContextAttributesFnA, SetContextAttributesFnW, SetCredentialsAttributesFnA, SetCredentialsAttributesFnW,
+    SECPKG_ATTR_CERT_TRUST_STATUS, SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_CONNECTION_INFO,
+    SECPKG_ATTR_INITIATOR_REQUEST, SECPKG_ATTR_NAMES, SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_NEGOTIATION_PACKAGE,
+    SECPKG_ATTR_PACKAGE_INFO, SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_SERVER_AUTH_FLAGS, SECPKG_ATTR_SESSION_KEY,
+    SECPKG_ATTR_SIZES, SECPKG_ATTR_STREAM_SIZES, SECPKG_NEGOTIATION_COMPLETE, SECPKG_NEGOTIATION_IN_PROGRESS,
+    SECPKG_NEGOTIATION_OPTIMISTIC, SecHandle, SetContextAttributesFnA, SetContextAttributesFnW,
+    SetCredentialsAttributesFnA, SetCredentialsAttributesFnW,
 };
 use ffi_types::sspi::{
     CertTrustStatus, LpStr, LpcWStr, PSecurityString, PTimeStamp, SecChar, SecGetKeyFn, SecPkgContextConnectionInfo,
-    SecPkgContextFlags, SecPkgContextNamesA, SecPkgContextNamesW, SecPkgContextSessionKey, SecPkgContextSizes,
-    SecPkgContextStreamSizes, SecWChar, SecurityStatus,
+    SecPkgContextFlags, SecPkgContextInitiatorRequest, SecPkgContextNamesA, SecPkgContextNamesW,
+    SecPkgContextSessionKey, SecPkgContextSizes, SecPkgContextStreamSizes, SecWChar, SecurityStatus,
 };
 
 use super::credentials_attributes::{
-    CredentialsAttributes, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW, extract_kdc_proxy_settings,
+    CredentialsAttributes, KerberosServiceKey, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW,
+    SecPkgCredentialsKerberosServiceKeyW, SecPkgCredentialsNtlmNamesW, extract_kdc_proxy_settings,
+    extract_kerberos_service_key, extract_ntlm_names,
 };
 use super::sec_buffer::{
     PSecBuffer, PSecBufferDesc, copy_to_c_sec_buffer, p_sec_buffers_to_security_buffers,
@@ -82,6 +87,18 @@ const SECPKG_CRED_ATTR_NAMES: u32 = 1;
 const SECPKG_CRED_ATTR_KDC_PROXY_SETTINGS: u32 = 3;
 
 const SECPKG_CRED_ATTR_KDC_URL: u32 = 501;
+/// Adds a key of the service, for `AcceptSecurityContext` with Kerberos or Negotiate.
+///
+/// Set it once for each key: a service can have several names, encryption types and key versions.
+const SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY: u32 = 502;
+/// Sets the names for the NTLM messages.
+const SECPKG_CRED_ATTR_NTLM_NAMES: u32 = 503;
+
+/// The clock skew an acceptor allows, which is the default of Windows and MIT Kerberos.
+const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
+/// The authenticators that the acceptors of this process have seen.
+static AUTHENTICATORS: LazyLock<Arc<Mutex<AuthenticatorsCache>>> = LazyLock::new(Arc::default);
 
 /// Identifies the security package a security context handle belongs to.
 ///
@@ -143,6 +160,14 @@ impl SspiHandle {
         Self {
             sspi_context: Mutex::new(sspi_context),
         }
+    }
+
+    fn client_principal(&self) -> Result<Option<String>> {
+        Ok(self.sspi_context.lock()?.client_principal().map(ToString::to_string))
+    }
+
+    fn initiator_request(&self) -> Result<Option<InitiatorRequest>> {
+        Ok(self.sspi_context.lock()?.initiator_request())
     }
 }
 
@@ -479,7 +504,88 @@ fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negoti
         )
     };
 
-    Negotiate::new_client(negotiate_config.with_enforce_kdc_ca_cert(enforce_kdc_ca_cert))
+    let mut negotiate = Negotiate::new_client(negotiate_config.with_enforce_kdc_ca_cert(enforce_kdc_ca_cert))?;
+    negotiate.set_ntlm_names(attributes.ntlm_names.clone());
+
+    Ok(negotiate)
+}
+
+/// Creates the context of an acceptor that has the keys of its service.
+///
+/// Returns `None` when the credentials have no such key or `security_package_name` does not use one.
+/// The caller authorizes the clients that Kerberos authenticates.
+/// NTLM clients are checked against `credentials`.
+pub(crate) fn create_kerberos_acceptor(
+    security_package_name: &str,
+    credentials: &CredentialsBuffers,
+    attributes: &CredentialsAttributes,
+) -> Result<Option<SspiContext>> {
+    let [first, others @ ..] = attributes.kerberos_service_keys.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(security_package_name, kerberos::PKG_NAME | negotiate::PKG_NAME) {
+        return Ok(None);
+    }
+
+    fn components(key: &KerberosServiceKey) -> Vec<&str> {
+        key.service_name.iter().map(String::as_str).collect()
+    }
+
+    let mut server_properties = ServerProperties::new(
+        &components(first),
+        None,
+        MAX_CLOCK_SKEW,
+        Some(first.key.clone()),
+        Arc::clone(&AUTHENTICATORS),
+    )?;
+    for other in others {
+        server_properties.add_service_key(&components(other), other.key.clone())?;
+    }
+
+    let computer_name = attributes.hostname()?;
+    let kerberos_config = KerberosConfig::new(KdcResolution::KdcUrl(None), computer_name.clone());
+
+    if security_package_name == kerberos::PKG_NAME {
+        return Ok(Some(SspiContext::Kerberos(Kerberos::new_server_from_config(
+            kerberos_config,
+            server_properties,
+        )?)));
+    }
+
+    let accounts = match credentials.as_auth_identity() {
+        Some(identity) if !identity.user.is_empty() => {
+            vec![AuthIdentity::try_from(identity).map_err(|error| Error::new(ErrorKind::InvalidParameter, error))?]
+        }
+        _ => Vec::new(),
+    };
+    let mut negotiate = Negotiate::new_server_authorizing_kerberos_externally(
+        NegotiateConfig::new(
+            Box::new(KerberosServerConfig {
+                kerberos_config,
+                server_properties,
+            }),
+            attributes.package_list.clone(),
+            computer_name,
+        ),
+        accounts,
+    )?;
+    negotiate.set_ntlm_names(attributes.ntlm_names.clone());
+
+    Ok(Some(SspiContext::Negotiate(negotiate)))
+}
+
+/// Writes a new context into `context`, for [`p_ctxt_handle_to_sspi_context`] to find.
+pub(crate) fn initialize_context_handle(
+    context: &mut SecHandle,
+    security_package_name: &str,
+    sspi_context: SspiContext,
+) -> Result<()> {
+    context.dw_lower = SecurityPackageId::from_package_name(security_package_name)?.into();
+    context.dw_upper = into_raw_ptr(SspiHandle::new(sspi_context))
+        .expose_provenance()
+        .try_into()?;
+
+    Ok(())
 }
 
 /// Transforms [&mut PCtxtHandle] to [*mut SspiHandle].
@@ -514,7 +620,7 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
 
         info!(?name, "Creating context");
 
-        let sspi_context = SspiHandle::new(match name {
+        let sspi_context = match name {
             negotiate::PKG_NAME => SspiContext::Negotiate(create_negotiate_context(attributes)?),
             pku2u::PKG_NAME => {
                 #[cfg(not(target_os = "windows"))]
@@ -544,7 +650,10 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
             ntlm::PKG_NAME => {
                 let hostname = attributes.hostname()?;
 
-                SspiContext::Ntlm(Ntlm::with_config(NtlmConfig::new(hostname)))
+                let mut ntlm = Ntlm::with_config(NtlmConfig::new(hostname));
+                ntlm.set_names(attributes.ntlm_names.clone());
+
+                SspiContext::Ntlm(ntlm)
             }
             #[cfg(feature = "tsssp")]
             sspi_cred_ssp::PKG_NAME => SspiContext::CredSsp(SspiCredSsp::new_client(SspiContext::Negotiate(
@@ -556,13 +665,12 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
                     format!("security package name `{name}` is not supported"),
                 ));
             }
-        });
+        };
 
         // SAFETY: `*context` is convertible to a reference.
         let context = unsafe { (*context).as_mut() }.expect("context should not be null");
 
-        context.dw_lower = SecurityPackageId::from_package_name(name)?.into();
-        context.dw_upper = into_raw_ptr(sspi_context).expose_provenance().try_into()?;
+        initialize_context_handle(context, name, sspi_context)?;
 
         debug!(?context);
     }
@@ -1264,13 +1372,36 @@ unsafe fn query_context_attributes_common(
 
                 return 0;
             }
-            SECPKG_ATTR_NAMES => {
-                let sspi_names = try_execute!(sspi_context.query_context_names());
+            SECPKG_ATTR_INITIATOR_REQUEST => {
+                let Some(request) = try_execute!(sspi_context.initiator_request()) else {
+                    return ErrorKind::UnsupportedFunction.to_u32().unwrap();
+                };
+
+                // SAFETY: `p_buffer` is non-null, and points to a `SecPkgContextInitiatorRequest` per the safety preconditions.
+                unsafe {
+                    *p_buffer.cast::<SecPkgContextInitiatorRequest>() = SecPkgContextInitiatorRequest {
+                        integrity: request.integrity.into(),
+                        confidentiality: request.confidentiality.into(),
+                        channel_bindings: request.channel_bindings.into(),
+                    };
+                }
+
+                return 0;
+            }
+            attribute @ (SECPKG_ATTR_NAMES | SECPKG_ATTR_CLIENT_PRINCIPAL) => {
+                let name = if attribute == SECPKG_ATTR_CLIENT_PRINCIPAL {
+                    let Some(principal) = try_execute!(sspi_context.client_principal()) else {
+                        return ErrorKind::UnsupportedFunction.to_u32().unwrap();
+                    };
+                    principal
+                } else {
+                    // We use `.inner()` instead of `.account_name()` because we want to return the full username, including the domain part.
+                    try_execute!(sspi_context.query_context_names()).username.inner().to_owned()
+                };
 
                 if is_wide {
                     let sec_pkg_names = p_buffer.cast::<SecPkgContextNamesW>();
-                    // We use `.inner()` instead of `.account_name()` because we want to return the full username, including the domain part.
-                    let wide_username = Utf16String::from_str(sspi_names.username.inner()).into_vec_with_nul();
+                    let wide_username = Utf16String::from_str(&name).into_vec_with_nul();
                     let username_len = wide_username.len();
 
                     // SAFETY: Memory allocation is safe.
@@ -1302,8 +1433,7 @@ unsafe fn query_context_attributes_common(
                 } else {
                     let sec_pkg_names = p_buffer.cast::<SecPkgContextNamesA>();
 
-                    // We use `.inner()` instead of `.account_name()` because we want to return the full username, including the domain part.
-                    let username = sspi_names.username.inner();
+                    let username = name.as_str();
 
                     // SAFETY: Memory allocation is safe.
                     let buf = unsafe {
@@ -1617,6 +1747,11 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
+/// - If `ul_attribute` is [`SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY`],
+///  `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKerberosServiceKeyW`] structure.
+///  The key is copied, and added to those already set.
+/// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_NAMES`],
+///  `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsNtlmNamesW`] structure.
 /// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesW"))]
@@ -1687,6 +1822,28 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
                 attributes.kdc_url = Some(kdc_url);
+            }))
+        } else if ul_attribute == SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY {
+            // SAFETY: `p_buffer` is non-null due to the prior check, and points to the structure of this attribute.
+            let service_key = unsafe { &*p_buffer.cast::<SecPkgCredentialsKerberosServiceKeyW>() };
+            let service_key = try_execute!(
+                // SAFETY: The structure is valid, per the safety preconditions.
+                unsafe { extract_kerberos_service_key(service_key) }
+            );
+
+            try_execute!(update_credentials_attributes(dw_lower, |attributes| {
+                attributes.kerberos_service_keys.push(service_key);
+            }))
+        } else if ul_attribute == SECPKG_CRED_ATTR_NTLM_NAMES {
+            // SAFETY: `p_buffer` is non-null due to the prior check, and points to the structure of this attribute.
+            let ntlm_names = unsafe { &*p_buffer.cast::<SecPkgCredentialsNtlmNamesW>() };
+            let ntlm_names = try_execute!(
+                // SAFETY: The structure is valid, per the safety preconditions.
+                unsafe { extract_ntlm_names(ntlm_names) }
+            );
+
+            try_execute!(update_credentials_attributes(dw_lower, |attributes| {
+                attributes.ntlm_names = ntlm_names;
             }))
         } else {
             return ErrorKind::UnsupportedFunction.to_u32().unwrap();

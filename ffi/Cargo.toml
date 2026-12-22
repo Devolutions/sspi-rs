@@ -69,6 +69,8 @@ csbindgen = "1.9"
 
 [dev-dependencies]
 sspi = { path = "..", default-features = false, features = ["__test-data"] }
+kdc = { path = "../crates/kdc" }
+picky-krb = "0.13"
 
 [lints]
 workspace = true

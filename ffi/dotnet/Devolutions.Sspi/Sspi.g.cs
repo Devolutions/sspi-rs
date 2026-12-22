@@ -36,7 +36,8 @@ namespace Devolutions.Sspi
         ///
         ///  When set, `http://` and `https://` requests made by SSPI functions, such as Kerberos KDC proxy calls, go through it.
         ///  The host application then controls TLS, certificate trust and any trust prompt.
-        ///  TCP and UDP requests, and DPAPI functions, are unaffected.
+        ///  Requests made by DPAPI functions go through it too.
+        ///  TCP and UDP requests are unaffected.
         ///
         ///  The callback signature is `int callback(void* user_data, const char* url, const uint8_t* body, size_t body_len, write_response, void* response_ctx)`.
         ///  `url` is a NUL-terminated UTF-8 string and `body` is the POST body.
@@ -368,6 +369,11 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String and be properly aligned for `u16`.
+        ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY`],
+        ///   `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKerberosServiceKeyW`] structure.
+        ///   The key is copied, and added to those already set.
+        ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_NAMES`],
+        ///   `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsNtlmNamesW`] structure.
         ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

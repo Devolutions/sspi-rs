@@ -3,6 +3,7 @@ mod cache;
 mod extractors;
 mod generators;
 
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ use crate::kerberos::client::extractors::{decrypt_ap_rep, extract_seq_number_fro
 use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
-use secrecy::SecretSlice;
+use secrecy::{ExposeSecret as _, SecretSlice};
 
 use crate::channel_bindings::ChannelBindings;
 use crate::crypto::compute_md5_channel_bindings_hash;
@@ -166,23 +167,53 @@ impl ServerProperties {
                 .any(|(spn, _)| spn.name_string.0 == sname.name_string.0)
     }
 
+    /// The keys of the configured service principals that `sname` names, the primary one first.
+    ///
+    /// A principal can have several, one for each encryption type and key version.
+    /// ASCII case is ignored: a ticket has the name as the client wrote it, and Active Directory ignores the case.
+    fn service_keys_for<'a>(&'a self, sname: &PrincipalName) -> impl Iterator<Item = &'a SecretSlice<u8>> {
+        self.service_keys()
+            .filter(|(principal, _)| {
+                let configured = &principal.name_string.0.0;
+                let named = &sname.name_string.0.0;
+                configured.len() == named.len()
+                    && configured
+                        .iter()
+                        .zip(named)
+                        .all(|(configured, named)| configured.as_bytes().eq_ignore_ascii_case(named.as_bytes()))
+            })
+            .map(|(_, key)| key)
+    }
+
+    fn service_keys(&self) -> impl Iterator<Item = (&PrincipalName, &SecretSlice<u8>)> {
+        self.ticket_decryption_key
+            .iter()
+            .map(|key| (&self.service_name, key))
+            .chain(
+                self.additional_service_keys
+                    .iter()
+                    .map(|(principal, key)| (principal, key)),
+            )
+    }
+
+    /// The name under which authenticators of tickets that `key` decrypts are remembered.
+    ///
+    /// All the names of a key share the first one, so an authenticator is remembered whichever of them its ticket has.
+    fn replay_name(&self, key: &SecretSlice<u8>) -> &PrincipalName {
+        self.service_keys()
+            .find(|(_, configured)| configured.expose_secret() == key.expose_secret())
+            .map_or(&self.service_name, |(principal, _)| principal)
+    }
+
     /// Resolve the ticket-decryption key for an incoming AP-REQ whose ticket
     /// names `ticket_sname`. Matches the requested service principal against
     /// the primary [`service_name`](Self::service_name) and any
     /// [`additional_service_keys`](Self::additional_service_keys), comparing
     /// name components only (ignoring the PrincipalName `name-type`, per
-    /// RFC 4120 §6.2). Returns the matching key, or `None` if no configured
-    /// service principal matches.
+    /// RFC 4120 §6.2) and ignoring ASCII case. Returns the first matching key,
+    /// or `None` if no configured service principal matches.
     pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&SecretSlice<u8>> {
-        if self.service_name.name_string.0 == ticket_sname.name_string.0
-            && let Some(key) = self.ticket_decryption_key.as_ref()
-        {
-            return Some(key);
-        }
-        self.additional_service_keys
-            .iter()
-            .find(|(spn, _)| spn.name_string.0 == ticket_sname.name_string.0)
-            .map(|(_, key)| key)
+        self.service_keys_for(ticket_sname).next()
     }
 }
 
@@ -236,6 +267,68 @@ impl ClientPrincipal {
     /// The realm, in the ticket's case.
     pub fn realm(&self) -> &str {
         &self.realm
+    }
+}
+
+/// The principal as [RFC 1964] 2.1.1 writes it: `alice/admin@EXAMPLE.COM`, with a backslash before a `/`, `@` or `\\`
+/// that is part of a component or of the realm.
+///
+/// [RFC 1964]: https://www.rfc-editor.org/rfc/rfc1964#section-2.1.1
+impl fmt::Display for ClientPrincipal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn write_escaped(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+            for c in value.chars() {
+                if matches!(c, '/' | '@' | '\\') {
+                    f.write_char('\\')?;
+                }
+                f.write_char(c)?;
+            }
+            Ok(())
+        }
+
+        for (index, component) in self.components.iter().enumerate() {
+            if index != 0 {
+                f.write_char('/')?;
+            }
+            write_escaped(f, component)?;
+        }
+        f.write_char('@')?;
+        write_escaped(f, &self.realm)
+    }
+}
+
+/// What a client asked for in the GSS checksum of its authenticator ([RFC 4121] 4.1.1).
+///
+/// The acceptor does not enforce it: per-message protection works whatever the client asked for.
+///
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.1.1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InitiatorRequest {
+    /// `GSS_C_INTEG_FLAG`.
+    pub integrity: bool,
+    /// `GSS_C_CONF_FLAG`.
+    pub confidentiality: bool,
+    /// Whether the client sent channel bindings.
+    /// They were checked only if the acceptor was given those of the connection.
+    pub channel_bindings: bool,
+}
+
+impl InitiatorRequest {
+    fn from_checksum(cksum: &picky_krb::data_types::Checksum) -> Option<Self> {
+        const GSS_C_CONF_FLAG: u32 = 16;
+        const GSS_C_INTEG_FLAG: u32 = 32;
+
+        let checksum = gss_checksum(cksum)?;
+        // Lgth (4), Bnd (16), Flags (4)
+        let bnd = checksum.get(4..20)?;
+        let flags = u32::from_le_bytes(checksum.get(20..24)?.try_into().ok()?);
+
+        Some(Self {
+            integrity: flags & GSS_C_INTEG_FLAG != 0,
+            confidentiality: flags & GSS_C_CONF_FLAG != 0,
+            channel_bindings: bnd.iter().any(|byte| *byte != 0),
+        })
     }
 }
 
@@ -415,25 +508,31 @@ pub async fn accept_security_context(
             //
             // A user-to-user ticket is encrypted with the session key of the acceptor's own TGT,
             // whichever configured service it names.
-            let ticket_decryption_key = if server.krb5_user_to_user {
+            let ticket_decryption_keys: Vec<_> = if server.krb5_user_to_user {
                 server_data
                     .ticket_decryption_key
-                    .as_ref()
+                    .iter()
                     .filter(|_| server_data.is_configured_service(ticket_service_name))
+                    .collect()
             } else {
-                server_data.ticket_decryption_key_for(ticket_service_name)
+                server_data.service_keys_for(ticket_service_name).collect()
             };
-            let ticket_decryption_key = ticket_decryption_key.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidToken,
-                    format!(
-                        "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
-                        ticket_service_name, server_data.service_name
-                    ),
-                )
-            })?;
-
-            let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
+            // Each key is tried: only the right one passes the integrity check of the ticket.
+            let mut decrypted = Err(Error::new(
+                ErrorKind::InvalidToken,
+                format!(
+                    "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
+                    ticket_service_name, server_data.service_name
+                ),
+            ));
+            for key in ticket_decryption_keys {
+                decrypted = decrypt_ap_req_ticket(key, &ap_req).map(|ticket| (ticket, key));
+                if decrypted.is_ok() {
+                    break;
+                }
+            }
+            let (ticket_enc_part, ticket_decryption_key) = decrypted?;
+            let replay_name = server_data.replay_name(ticket_decryption_key).clone();
             let session_key = SecretSlice::from(ticket_enc_part.0.key.0.key_value.0.0.clone());
 
             // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
@@ -590,7 +689,7 @@ pub async fn accept_security_context(
             // Forget it, or the cache grows with every request.
             let cache_record = AuthenticatorCacheRecord {
                 cname: cname.0.clone(),
-                sname: ticket_service_name.clone(),
+                sname: replay_name,
                 ctime: ctime.0.clone(),
                 microseconds: cusec.0.clone(),
             };
@@ -626,6 +725,11 @@ pub async fn accept_security_context(
                 &ticket_enc_part.0.cname.0,
                 &ticket_enc_part.0.crealm.0,
             ));
+
+            server.initiator_request = cksum
+                .0
+                .as_ref()
+                .and_then(|cksum| InitiatorRequest::from_checksum(&cksum.0));
 
             let ap_options_bytes = ap_req.0.ap_options.0.0.as_bytes();
             // [5.5.1.  KRB_AP_REQ Definition](https://www.rfc-editor.org/rfc/rfc4120#section-5.5.1)
@@ -790,14 +894,12 @@ fn check_channel_bindings(
     cksum: Option<&picky_krb::data_types::Checksum>,
     authorization_data: Option<&picky_krb::data_types::AuthorizationData>,
 ) -> Result<()> {
-    use picky_krb::constants::gss_api::AUTHENTICATOR_CHECKSUM_TYPE;
-
     let Some(expected) = expected else {
         return Ok(());
     };
     let bnd = cksum
-        .filter(|cksum| trim_leading_zeros(&cksum.cksumtype.0.0) == trim_leading_zeros(&AUTHENTICATOR_CHECKSUM_TYPE))
-        .and_then(|cksum| cksum.checksum.0.0.get(4..20))
+        .and_then(gss_checksum)
+        .and_then(|checksum| checksum.get(4..20))
         .filter(|bnd| bnd.iter().any(|byte| *byte != 0));
     match bnd {
         Some(bnd) if bnd == compute_md5_channel_bindings_hash(expected)? => Ok(()),
@@ -811,6 +913,16 @@ fn check_channel_bindings(
         )),
         None => Ok(()),
     }
+}
+
+/// The value of the GSS checksum of an authenticator ([RFC 4121] 4.1.1), or `None` for a checksum of another type.
+///
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.1.1
+fn gss_checksum(cksum: &picky_krb::data_types::Checksum) -> Option<&[u8]> {
+    use picky_krb::constants::gss_api::AUTHENTICATOR_CHECKSUM_TYPE;
+
+    (trim_leading_zeros(&cksum.cksumtype.0.0) == trim_leading_zeros(&AUTHENTICATOR_CHECKSUM_TYPE))
+        .then_some(cksum.checksum.0.0.as_slice())
 }
 
 /// Whether `authorization_data` holds `AD-AUTH-DATA-AP-OPTIONS` with `KERB_AP_OPTIONS_CBT` ([MS-KILE] 2.2.11),
@@ -1034,6 +1146,99 @@ mod tests {
 
         assert_eq!(principal.components(), ["Alice", "admin"]);
         assert_eq!(principal.realm(), "Example.COM");
+    }
+
+    // oracle: RFC 1964 §2.1.1: components are separated by `/`, the realm follows `@`, and either character, or a
+    // backslash, that is part of a name has a backslash before it.
+    #[test]
+    fn a_client_principal_is_displayed_with_its_separators_escaped() {
+        let principal = |components: &[&str]| {
+            ClientPrincipal {
+                components: components.iter().map(|component| (*component).to_owned()).collect(),
+                realm: "EXAMPLE.COM".to_owned(),
+            }
+            .to_string()
+        };
+
+        assert_eq!(principal(&["alice"]), "alice@EXAMPLE.COM");
+        assert_eq!(principal(&["alice", "admin"]), "alice/admin@EXAMPLE.COM");
+        assert_eq!(principal(&["alice/admin"]), r"alice\/admin@EXAMPLE.COM");
+        assert_eq!(principal(&[r"a@b\c"]), r"a\@b\\c@EXAMPLE.COM");
+    }
+
+    // oracle: RFC 4121 §4.1.1: type 0x8003, Lgth = 16, Bnd, then Flags in little-endian with GSS_C_CONF_FLAG = 16 and
+    // GSS_C_INTEG_FLAG = 32.
+    #[test]
+    fn the_request_of_the_client_is_read_from_the_gss_checksum() {
+        let request = |cksumtype: &[u8], bnd: u8, flags: u8, len: usize| {
+            let mut value = vec![16, 0, 0, 0];
+            value.extend([bnd; 16]);
+            value.extend([flags, 0, 0, 0]);
+            value.truncate(len);
+            InitiatorRequest::from_checksum(&picky_krb::data_types::Checksum {
+                cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(cksumtype.to_vec())),
+                checksum: ExplicitContextTag1::from(picky_asn1::wrapper::OctetStringAsn1::from(value)),
+            })
+        };
+        let gss: &[u8] = &[0x00, 0x80, 0x03];
+
+        for (bnd, flags, integrity, confidentiality, channel_bindings) in [
+            (0, 0x02, false, false, false),
+            (0, 0x20, true, false, false),
+            (0, 0x10, false, true, false),
+            (7, 0x30, true, true, true),
+        ] {
+            assert_eq!(
+                request(gss, bnd, flags, 24),
+                Some(InitiatorRequest {
+                    integrity,
+                    confidentiality,
+                    channel_bindings,
+                })
+            );
+        }
+        assert_eq!(request(&[7], 7, 0x30, 24), None, "a checksum of another type");
+        assert_eq!(request(gss, 7, 0x30, 23), None, "a checksum without all of its flags");
+    }
+
+    #[test]
+    fn the_keys_of_a_service_are_found_whatever_the_case_of_its_name() {
+        let key = |byte| SecretSlice::from(vec![byte; 32]);
+        let mut properties = ServerProperties::new(
+            &["HTTP", "vm1.example.com"],
+            None,
+            Duration::from_secs(300),
+            Some(key(1)),
+            Arc::default(),
+        )
+        .unwrap();
+        properties
+            .add_service_key(&["HTTP", "vm1.example.com"], key(2))
+            .unwrap();
+        properties
+            .add_service_key(&["WSMAN", "vm1.example.com"], key(1))
+            .unwrap();
+        properties.add_service_key(&["WSMAN", "vm1"], key(3)).unwrap();
+        let name = |components: &[&str]| {
+            ServerProperties::new(components, None, Duration::ZERO, None, Arc::default())
+                .unwrap()
+                .service_name
+        };
+        let keys = |components: &[&str]| {
+            properties
+                .service_keys_for(&name(components))
+                .map(|key| key.expose_secret()[0])
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(keys(&["http", "VM1.example.com"]), [1, 2]);
+        assert_eq!(keys(&["WSMAN", "vm1.example.com"]), [1]);
+        assert!(keys(&["HTTP", "vm1"]).is_empty());
+        assert!(keys(&["HTTP"]).is_empty());
+        assert!(keys(&["HTTP", "vm1.example.com", "x"]).is_empty());
+
+        assert_eq!(*properties.replay_name(&key(1)), name(&["HTTP", "vm1.example.com"]));
+        assert_eq!(*properties.replay_name(&key(3)), name(&["WSMAN", "vm1"]));
     }
 
     #[test]

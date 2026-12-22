@@ -4,8 +4,7 @@ use picky_asn1::tag::Tag;
 use picky_asn1_der::Asn1RawDer;
 use picky_krb::gss_api::{GssApiNegInit, MechTypeList, NegTokenInit};
 
-use crate::ntlm::NtlmConfig;
-use crate::{CredentialsBuffers, Error, ErrorKind, Negotiate, NegotiatedProtocol, Ntlm};
+use crate::{CredentialsBuffers, Error, ErrorKind, Negotiate, NegotiatedProtocol};
 
 /// Decodes the first token of the SPNEGO client: `[APPLICATION 0]`, whose content is that of the [GssApiNegInit] SEQUENCE.
 pub(crate) fn decode_gss_neg_init(data: &[u8]) -> crate::Result<GssApiNegInit> {
@@ -98,11 +97,10 @@ pub(super) fn negotiate_mech_type(
     if let Some(mech_index) = mech_list.0.iter().position(|mech_type| mech_type.0 == ntlm_oid)
         && negotiate.package_list.ntlm
     {
-        if let NegotiatedProtocol::Kerberos(kerberos) = &mut negotiate.protocol {
+        if let NegotiatedProtocol::Kerberos(kerberos) = &negotiate.protocol {
             // Negotiate is configured to use Kerberos, but only NTLM is possible (fallback to NTLM).
-            negotiate.protocol = NegotiatedProtocol::Ntlm(Ntlm::with_config(NtlmConfig {
-                client_computer_name: Some(kerberos.config.client_computer_name.clone()),
-            }));
+            let client_computer_name = kerberos.config.client_computer_name.clone();
+            negotiate.switch_to_ntlm(client_computer_name);
         }
 
         return Ok((ntlm_oid, mech_index));
@@ -164,6 +162,7 @@ mod tests {
             mic_needed: true,
             first_mech_selected: false,
             authorizes_externally: false,
+            ntlm_names: Default::default(),
             remote_guard: false,
         }
     }

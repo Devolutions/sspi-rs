@@ -20,7 +20,7 @@ use crate::generator::{
     Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
-use crate::kerberos::{self, ClientPrincipal, Kerberos};
+use crate::kerberos::{self, ClientPrincipal, InitiatorRequest, Kerberos};
 use crate::network_client::NetworkClient;
 use crate::ntlm::{self, Ntlm, NtlmConfig, SIGNATURE_SIZE};
 use crate::pku2u::{self, Pku2u, Pku2uConfig};
@@ -955,6 +955,17 @@ impl SspiContext {
         match self {
             SspiContext::Negotiate(negotiate) => negotiate.client_principal(),
             SspiContext::Kerberos(kerberos) => kerberos.client_principal(),
+            _ => None,
+        }
+    }
+
+    /// Returns what the client authenticated by a Kerberos server context asked for.
+    ///
+    /// See [`Negotiate::initiator_request`] and [`Kerberos::initiator_request`]; `None` for other packages.
+    pub fn initiator_request(&self) -> Option<InitiatorRequest> {
+        match self {
+            SspiContext::Negotiate(negotiate) => negotiate.initiator_request(),
+            SspiContext::Kerberos(kerberos) => kerberos.initiator_request(),
             _ => None,
         }
     }
