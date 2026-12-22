@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.25.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.24.0...sspi-v0.25.0)] - 2026-12-22
+
+### <!-- 0 -->Security
+
+- [**breaking**] Harden the DPAPI exports ([#804](https://github.com/Devolutions/sspi-rs/issues/804)) ([788e30d92a](https://github.com/Devolutions/sspi-rs/commit/788e30d92aaa6dae1716c7928260fc7e11e7c004)) 
+
+### <!-- 4 -->Bug Fixes
+
+- Handle echoed PKINIT nonces from KDCs ([#833](https://github.com/Devolutions/sspi-rs/issues/833)) ([1c1eb4dcb0](https://github.com/Devolutions/sspi-rs/commit/1c1eb4dcb098da0f0be0cf21b4cc7737de2670c9)) 
+
+  A KDC can return signed `KDCDHKeyInfo` containing both `dhKeyExpiration`
+  and the nonzero `PKAuthenticator.nonce` from the request. The nonce
+  check added in #796 rejects this combination because [RFC 4556
+  §3.2.3](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.3)
+  specifies zero when keys are reused. Tolerate an exact request-nonce
+  echo in this case, but continue to reject unrelated nonces and expired
+  DH keys. KDC signature and key validation are unchanged.
+  
+  Use the same fresh nonce for the `KDC-REQ-BODY` and `PKAuthenticator`,
+  [as MIT Kerberos
+  does](https://github.com/krb5/krb5/blob/master/src/plugins/preauth/pkinit/pkinit_clnt.c).
+  This preserves the strict [RFC 4120
+  §3.1.5](https://www.rfc-editor.org/rfc/rfc4120.html#section-3.1.5) nonce
+  check in the encrypted `AS-REP` while interoperating with the KDC that
+  failed when the two request fields differed.
+
+- Keep KDC proxy requests on the configured route ([#849](https://github.com/Devolutions/sspi-rs/issues/849)) ([2b5018f9de](https://github.com/Devolutions/sspi-rs/commit/2b5018f9def47d4c79d3b87038b5c3fa6e3f8bfb)) 
+
+  A Gateway KDC proxy token is scoped to a realm. When a DPAPI FFI caller
+  supplies an HTTP(S) proxy, reject referrals to other realms instead of
+  looking up a KDC locally. The DPAPI HTTP client also stops following
+  redirects.
+
+### Refactor
+
+- [**breaking**] Resolve and validate the URL for each RPC connection ([#840](https://github.com/Devolutions/sspi-rs/issues/840)) ([e1821ed3a5](https://github.com/Devolutions/sspi-rs/commit/e1821ed3a51376453b2dabd7a7f73845adb37c3f)) 
+
+  DVLS assigns the Gateway session ID, so a token alone isn't enough. Let
+  the caller return the full connection URL for port 135 and again for the
+  dynamic RPC port. Both connections keep the original server name for
+  authentication.
+  
+  `DpapiProtectSecret` and `DpapiUnprotectSecret` now take a required URL
+  callback and `user_data` instead of `proxy_url` and the token callback.
+  Direct callers return the destination unchanged. We validate the URL at
+  the boundary and strip credentials and query parameters from the copy
+  used for logging.
+
+
+
 ## [[0.24.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.1...sspi-v0.24.0)] - 2026-12-10
 
 ### <!-- 0 -->Security

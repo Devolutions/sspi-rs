@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.5.1](https://github.com/Devolutions/sspi-rs/compare/winscard-v0.5.0...winscard-v0.5.1)] - 2026-12-22
+
+### <!-- 4 -->Bug Fixes
+
+- Look up WinSCard handles in registries ([#827](https://github.com/Devolutions/sspi-rs/issues/827)) ([59949b5be6](https://github.com/Devolutions/sspi-rs/commit/59949b5be61bb84419982b20669a4ac5ef4864f0)) 
+
+  Hi,
+  
+  I reworked the WinSCard handles the same way I did for SSPI: #826.
+  
+  It reduced the number of pointer-to-number conversions and improved
+  scard and context handle validations (release and acquisition).
+  
+  ---------
+
+
+
 ## [[0.5.0](https://github.com/Devolutions/sspi-rs/compare/winscard-v0.4.1...winscard-v0.5.0)] - 2026-12-10
 
 ### <!-- 0 -->Security
