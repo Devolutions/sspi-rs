@@ -129,7 +129,12 @@ pub struct SecPkgContextStreamSizes {
     pub c_buffers: u32,
     pub cb_block_size: u32,
 }
-pub type SecGetKeyFn = extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void, *mut i32);
+/// Key retrieval callback passed as `pGetKeyFn` to [AcquireCredentialsHandleW][acquire-credentials-handle].
+///
+/// Callers pass `NULL` when they supply no callback, so the pointer is nullable.
+///
+/// [acquire-credentials-handle]: https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-acquirecredentialshandlew
+pub type SecGetKeyFn = Option<unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void, *mut i32)>;
 
 /// [SecPkgContext_Flags](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-secpkgcontext_flags)
 ///
