@@ -1521,11 +1521,11 @@ impl SspiEx for Pku2u {
 pub fn fuzz_token(data: &[u8]) {
     use std::io::Cursor;
 
-    use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, KrbMessage, MicToken};
+    use picky_krb::gss_api::{KrbMessage, MicToken};
     use picky_krb::messages::{ApReq, AsReq, KrbError};
 
-    if let Ok(token) = picky_asn1_der::from_bytes::<ApplicationTag0<GssApiNegInit>>(data)
-        && let Some(mech_token) = token.0.neg_token_init.0.mech_token.0
+    if let Ok(token) = crate::negotiate::extractors::decode_gss_neg_init(data)
+        && let Some(mech_token) = token.neg_token_init.0.mech_token.0
     {
         let mech_token = mech_token.0.0;
         if let Ok((_, tail)) = decode_nego_message(&mech_token, MessageType::InitiatorNego) {

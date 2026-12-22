@@ -1,6 +1,6 @@
 pub(crate) mod client;
 mod config;
-mod extractors;
+pub(crate) mod extractors;
 mod generators;
 pub(crate) mod server;
 

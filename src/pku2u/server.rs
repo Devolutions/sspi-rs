@@ -36,7 +36,7 @@ use picky_krb::data_types::{
     Authenticator, AuthenticatorInner, EncTicketPart, EncTicketPartInner, EncryptedData, EncryptionKey, KerberosFlags,
     KerberosTime, LastReqInner, Microseconds, PaData, Ticket, TicketInner, TransitedEncoding,
 };
-use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, NegTokenTarg1};
+use picky_krb::gss_api::NegTokenTarg1;
 use picky_krb::messages::{ApReq, AsRep, AsReq, EncAsRepPart, EncKdcRepPart, KdcRep};
 use picky_krb::negoex::NegoexMessage;
 use picky_krb::negoex::data_types::MessageType;
@@ -61,6 +61,7 @@ use super::{
 use crate::builders::FilledAcceptSecurityContext;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::generator::YieldPointLocal;
+use crate::negotiate::extractors::decode_gss_neg_init;
 use crate::pk_init::{DH_NONCE_LEN, Wrapper, generate_signer_info};
 use secrecy::{ExposeSecret, SecretSlice};
 
@@ -111,9 +112,8 @@ pub(crate) async fn accept_security_context(
             // The very first message of the whole conversation: a SPNEGO NegTokenInit whose mechToken
             // is `Nego(InitiatorNego) || Exchange(InitiatorMetaData)`. The acceptor does not yet know
             // the conversation id or auth scheme — both are established here, from the initiator.
-            let neg_token_init: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(&input_token.buffer)?;
+            let neg_token_init = decode_gss_neg_init(&input_token.buffer)?;
             let mech_token = neg_token_init
-                .0
                 .neg_token_init
                 .0
                 .mech_token

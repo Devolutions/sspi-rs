@@ -1,20 +1,32 @@
 use oid::ObjectIdentifier;
 use picky::oids;
-use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenInit};
+use picky_asn1::tag::Tag;
+use picky_asn1_der::Asn1RawDer;
+use picky_krb::gss_api::{GssApiNegInit, MechTypeList, NegTokenInit};
 
 use crate::ntlm::NtlmConfig;
 use crate::{CredentialsBuffers, Error, ErrorKind, Negotiate, NegotiatedProtocol, Ntlm};
 
+/// Decodes the first token of the SPNEGO client: `[APPLICATION 0]`, whose content is that of the [GssApiNegInit] SEQUENCE.
+pub(crate) fn decode_gss_neg_init(data: &[u8]) -> crate::Result<GssApiNegInit> {
+    let mut raw = picky_asn1_der::from_bytes::<Asn1RawDer>(data)?.0;
+
+    if let Some(tag) = raw.first_mut() {
+        *tag = Tag::SEQUENCE.inner();
+    }
+
+    Ok(picky_asn1_der::from_bytes(&raw)?)
+}
+
 /// Extract TGT request and mech types from the first token returned by the Kerberos client.
 #[instrument(ret, level = "trace")]
 pub(super) fn decode_initial_neg_init(data: &[u8]) -> crate::Result<(Option<Vec<u8>>, MechTypeList)> {
-    let token: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(data)?;
     let NegTokenInit {
         mech_types,
         req_flags: _,
         mech_token,
         mech_list_mic: _,
-    } = token.0.neg_token_init.0;
+    } = decode_gss_neg_init(data)?.neg_token_init.0;
 
     let mech_types = mech_types
         .0
@@ -246,6 +258,20 @@ mod tests {
         match generator.start() {
             GeneratorState::Suspended(_) => None,
             GeneratorState::Completed(result) => Some(result),
+        }
+    }
+
+    #[test]
+    fn an_invalid_first_token_is_an_error() {
+        // Empty, truncated, and [APPLICATION 0] whose content is not a GssApiNegInit.
+        for token in [
+            &[][..],
+            &[0x60],
+            &[0x60, 0x00],
+            &[0x60, 0x02, 0x05, 0x00],
+            &[0x60, 0x03, 0x06, 0x01, 0x2A],
+        ] {
+            assert!(super::decode_initial_neg_init(token).is_err(), "{token:02x?}");
         }
     }
 
