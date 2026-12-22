@@ -238,12 +238,10 @@ pub(super) fn nt_owf(password: &[u16]) -> crate::Result<SecretBox<[u8; NT_OWF_LE
         }
 
         let mut hash = SecretBox::new(Box::new([0; NT_OWF_LEN]));
-        for (byte, digits) in hash.expose_secret_mut().iter_mut().zip(hex.chunks_exact(2)) {
+        let (digit_pairs, _) = hex.as_chunks::<2>();
+        for (byte, &[high, low]) in hash.expose_secret_mut().iter_mut().zip(digit_pairs) {
             let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|c| c.to_digit(16));
-            let (Some(high), Some(low)) = (
-                digits.first().and_then(|&u| digit(u)),
-                digits.get(1).and_then(|&u| digit(u)),
-            ) else {
+            let (Some(high), Some(low)) = (digit(high), digit(low)) else {
                 return Err(invalid_hash());
             };
             *byte = u8::try_from(high * 16 + low).map_err(|_| invalid_hash())?;
