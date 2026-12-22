@@ -567,6 +567,8 @@ mod tests {
 
     // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_PROTOCOL_T0: the native protocol identifiers.
     #[rstest]
+    #[case::t0(ShareMode::Shared, Protocol::T0, 0x1)]
+    #[case::t1(ShareMode::Shared, Protocol::T1, 0x2)]
     #[case::raw(ShareMode::Shared, Protocol::Raw, 0x4)]
     #[case::iso(ShareMode::Shared, Protocol::T0 | Protocol::T1, 0x3)]
     // oracle: reference pcsc-lite src/winscard.c §SCardConnect: a requested RAW wins over T=0 and T=1.
