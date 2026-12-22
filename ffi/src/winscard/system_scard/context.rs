@@ -158,7 +158,7 @@ impl WinScardContext for SystemScardContext {
         #[allow(clippy::useless_conversion)]
         let active_protocol = active_protocol.try_into()?;
         let protocol = Protocol::from_bits(active_protocol).unwrap_or_default();
-        let handle = Box::new(SystemScard::new(scard, protocol, self.h_context)?);
+        let handle = Box::new(SystemScard::new(scard, protocol, self.h_context, self.api.clone())?);
 
         Ok(ScardConnectData { handle, protocol })
     }
@@ -781,14 +781,13 @@ impl WinScardContext for SystemScardContext {
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use std::ffi::{CStr, c_char, c_void};
-    use std::process::abort;
-    use std::ptr::null;
 
     use winscard::winscard::{CurrentState, ReaderState, WinScardContext};
 
     use super::SystemScardContext;
     use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
     use crate::winscard::pcsc_lite::{Dword, ScardContext, ScardReaderState, ScardStatus};
+    use crate::winscard::system_scard::test_support::fake_api;
 
     #[cfg(target_os = "macos")]
     type NativeDword = u32;
@@ -805,54 +804,6 @@ mod tests {
         event_state: NativeDword,
         atr_len: NativeDword,
         atr: [u8; 33],
-    }
-
-    unsafe extern "system" fn release_context(_: ScardContext) -> ScardStatus {
-        0
-    }
-
-    unsafe extern "system" fn unexpected_call() -> ScardStatus {
-        abort()
-    }
-
-    /// Builds a function table that does not need an installed pcsc-lite library.
-    fn fake_api() -> PcscLiteApiFunctionTable {
-        macro_rules! unexpected {
-            () => {{
-                #[expect(
-                    clippy::missing_transmute_annotations,
-                    reason = "the table field supplies the function type"
-                )]
-                // SAFETY: Both types are non-null function pointers, and the test never calls the resulting one.
-                unsafe {
-                    std::mem::transmute::<unsafe extern "system" fn() -> ScardStatus, _>(unexpected_call)
-                }
-            }};
-        }
-
-        PcscLiteApiFunctionTable {
-            SCardEstablishContext: unexpected!(),
-            SCardReleaseContext: release_context,
-            SCardConnect: unexpected!(),
-            SCardReconnect: unexpected!(),
-            SCardDisconnect: unexpected!(),
-            SCardBeginTransaction: unexpected!(),
-            SCardEndTransaction: unexpected!(),
-            SCardStatus: unexpected!(),
-            SCardGetStatusChange: get_status_change,
-            SCardControl: unexpected!(),
-            SCardGetAttrib: unexpected!(),
-            SCardSetAttrib: unexpected!(),
-            SCardTransmit: unexpected!(),
-            SCardListReaders: unexpected!(),
-            SCardListReaderGroups: unexpected!(),
-            SCardCancel: unexpected!(),
-            SCardIsValidContext: unexpected!(),
-
-            g_rgSCardT0Pci: null(),
-            g_rgSCardT1Pci: null(),
-            g_rgSCardRawPci: null(),
-        }
     }
 
     unsafe extern "system" fn get_status_change(
@@ -898,7 +849,10 @@ mod tests {
         // oracle: spec pcsc-lite src/PCSC/pcsclite.h.in §SCARD_READERSTATE
         let mut context = SystemScardContext {
             h_context: 1,
-            api: fake_api(),
+            api: PcscLiteApiFunctionTable {
+                SCardGetStatusChange: get_status_change,
+                ..fake_api()
+            },
         };
         let mut states = [
             ReaderState {

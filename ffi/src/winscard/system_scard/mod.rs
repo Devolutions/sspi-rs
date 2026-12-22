@@ -270,3 +270,6 @@ pub fn init_scard_api_table() -> WinScardResult<SCardApiFunctionTable> {
         g_rgSCardRawPci: load_io_request!("g_rgSCardRawPci"),
     })
 }
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod test_support;
