@@ -43,6 +43,42 @@ fn native_control_code(code: ControlCode) -> crate::winscard::pcsc_lite::Dword {
     crate::winscard::pcsc_lite::win_scard_ctl_code_to_pcsc_lite(code).into()
 }
 
+/// Converts the preferred protocols into the value expected by the underlying smart card API.
+#[cfg(target_os = "windows")]
+pub(super) fn native_protocols(_share_mode: ShareMode, protocols: Option<Protocol>) -> u32 {
+    protocols.unwrap_or_default().bits()
+}
+
+/// Converts the preferred protocols into the value expected by the underlying smart card API.
+///
+/// See [`crate::winscard::pcsc_lite::win_scard_protocols_to_pcsc_lite`].
+#[cfg(not(target_os = "windows"))]
+pub(super) fn native_protocols(
+    share_mode: ShareMode,
+    protocols: Option<Protocol>,
+) -> crate::winscard::pcsc_lite::Dword {
+    crate::winscard::pcsc_lite::win_scard_protocols_to_pcsc_lite(share_mode, protocols.unwrap_or_default())
+}
+
+/// Converts the protocol reported by the underlying smart card API into the [Protocol].
+#[cfg(target_os = "windows")]
+pub(super) fn protocol_from_native(protocol: u32) -> WinScardResult<Protocol> {
+    Protocol::from_bits(protocol).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InternalError,
+            format!("unknown WinSCard protocol: {protocol:#x}"),
+        )
+    })
+}
+
+/// Converts the protocol reported by the underlying smart card API into the [Protocol].
+///
+/// See [`crate::winscard::pcsc_lite::pcsc_lite_protocol_to_win_scard`].
+#[cfg(not(target_os = "windows"))]
+pub(super) fn protocol_from_native(protocol: crate::winscard::pcsc_lite::Dword) -> WinScardResult<Protocol> {
+    crate::winscard::pcsc_lite::pcsc_lite_protocol_to_win_scard(protocol)
+}
+
 /// Returns a pointer to the `SCardControl` input buffer.
 ///
 /// An empty slice has a dangling pointer, so a null pointer is returned instead. Both `WinSCard`
@@ -237,11 +273,7 @@ impl WinScard for SystemScard {
                 .into(),
             #[cfg(target_os = "windows")]
             state: state.try_into()?,
-            protocol: Protocol::from_bits(
-                #[allow(clippy::useless_conversion)]
-                protocol.try_into()?,
-            )
-            .ok_or_else(|| Error::new(ErrorKind::InternalError, format!("Invalid protocol value: {protocol}")))?,
+            protocol: protocol_from_native(protocol)?,
             atr: atr.into(),
         };
 
@@ -399,7 +431,7 @@ impl WinScard for SystemScard {
         preferred_protocol: Option<Protocol>,
         initialization: ReaderAction,
     ) -> WinScardResult<Protocol> {
-        let dw_preferred_protocols = preferred_protocol.unwrap_or_default().bits();
+        let dw_preferred_protocols = native_protocols(share_mode, preferred_protocol);
         let mut active_protocol = 0;
 
         try_execute!(
@@ -410,7 +442,7 @@ impl WinScard for SystemScard {
                 (self.api.SCardReconnect)(
                     self.h_card()?,
                     share_mode.into(),
-                    dw_preferred_protocols.into(),
+                    dw_preferred_protocols,
                     initialization.into(),
                     &mut active_protocol,
                 )
@@ -418,14 +450,12 @@ impl WinScard for SystemScard {
             "SCardReconnect failed"
         )?;
 
+        let protocol = protocol_from_native(active_protocol);
         // `transmit` selects the send PCI by this protocol.
-        self.active_protocol = Protocol::from_bits(
-            #[allow(clippy::useless_conversion)]
-            active_protocol.try_into()?,
-        )
-        .unwrap_or_default();
+        // An unknown protocol still replaces the previous one, which the card no longer uses.
+        self.active_protocol = protocol.as_ref().copied().unwrap_or_default();
 
-        Ok(self.active_protocol)
+        protocol
     }
 
     fn get_attribute(&self, attribute_id: AttributeId) -> WinScardResult<Cow<'_, [u8]>> {
@@ -500,7 +530,7 @@ impl WinScard for SystemScard {
 mod tests {
     use std::ptr::null;
 
-    use super::control_input_ptr;
+    use super::{control_input_ptr, protocol_from_native};
 
     #[test]
     fn empty_control_input_is_a_null_pointer() {
@@ -513,10 +543,18 @@ mod tests {
         let input = [1_u8, 2, 3];
         assert_eq!(input.as_ptr().cast(), control_input_ptr(&input));
     }
+
+    #[test]
+    fn unknown_active_protocol_is_an_error() {
+        // `SCARD_PROTOCOL_T15` of pcsc-lite, which Windows does not define.
+        // oracle: regression Devolutions/sspi-rs#812
+        assert!(protocol_from_native(0x8).is_err());
+    }
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
 mod fake_api_tests {
+    use ffi_types::{LpByte, LpStr};
     use winscard::winscard::{Protocol, ReaderAction, ShareMode, WinScard};
 
     use super::SystemScard;
@@ -534,6 +572,59 @@ mod fake_api_tests {
     ) -> ScardStatus {
         // SAFETY: `SystemScard::reconnect` provides a pointer to a local variable.
         unsafe { active_protocol.write(0x2) };
+        0
+    }
+
+    /// Establishes `SCARD_PROTOCOL_RAW` (0x4) and rejects every other request.
+    unsafe extern "system" fn reconnect_with_raw(
+        _: ScardHandle,
+        _: Dword,
+        preferred_protocols: Dword,
+        _: Dword,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        if preferred_protocols != 0x4 {
+            return 0x8010_0011; // SCARD_E_INVALID_VALUE
+        }
+
+        // SAFETY: `SystemScard::reconnect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(preferred_protocols) };
+        0
+    }
+
+    /// Reports `SCARD_PROTOCOL_T15` (0x8), which has no Windows counterpart.
+    unsafe extern "system" fn reconnect_with_t15(
+        _: ScardHandle,
+        _: Dword,
+        _: Dword,
+        _: Dword,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        // SAFETY: `SystemScard::reconnect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(0x8) };
+        0
+    }
+
+    /// Reports `SCARD_PROTOCOL_RAW` (0x4) with an empty reader name and an empty ATR.
+    unsafe extern "system" fn status_with_raw(
+        _: ScardHandle,
+        _: LpStr,
+        reader_name_len: LpDword,
+        state: LpDword,
+        protocol: LpDword,
+        _: LpByte,
+        atr_len: LpDword,
+    ) -> ScardStatus {
+        // SAFETY: `SystemScard::status` provides a pointer to a local variable.
+        unsafe { reader_name_len.write(0) };
+        // SAFETY: `SystemScard::status` provides a pointer to a local variable.
+        unsafe {
+            state.write(0x40 /* SCARD_SPECIFIC */)
+        };
+        // SAFETY: `SystemScard::status` provides a pointer to a local variable.
+        unsafe { protocol.write(0x4) };
+        // SAFETY: `SystemScard::status` provides a pointer to a local variable.
+        unsafe { atr_len.write(0) };
         0
     }
 
@@ -586,5 +677,43 @@ mod fake_api_tests {
 
         // oracle: regression Devolutions/sspi-rs#810: only a successful reconnect updates the active protocol.
         assert_eq!(card.active_protocol, Protocol::T0);
+    }
+
+    #[test]
+    fn reconnect_translates_the_raw_protocol() {
+        let mut card = card_connected_with_t0(reconnect_with_raw);
+
+        let protocol = card
+            .reconnect(ShareMode::Direct, Some(Protocol::Raw), ReaderAction::LeaveCard)
+            .unwrap();
+
+        // oracle: regression Devolutions/sspi-rs#812
+        assert_eq!(protocol, Protocol::Raw);
+        assert_eq!(card.active_protocol, Protocol::Raw);
+    }
+
+    #[test]
+    fn reconnect_with_an_unknown_protocol_clears_the_active_protocol() {
+        let mut card = card_connected_with_t0(reconnect_with_t15);
+
+        // oracle: regression Devolutions/sspi-rs#812
+        assert!(
+            card.reconnect(ShareMode::Shared, Some(Protocol::T1), ReaderAction::LeaveCard)
+                .is_err()
+        );
+        // oracle: spec pcsc-lite API §SCardReconnect: the established protocol replaces the previous one.
+        assert_eq!(card.active_protocol, Protocol::UNDEFINED);
+    }
+
+    #[test]
+    fn status_translates_the_raw_protocol() {
+        let api = PcscLiteApiFunctionTable {
+            SCardStatus: status_with_raw,
+            ..fake_api()
+        };
+        let card = SystemScard::new(1, Protocol::Raw, 1, api).unwrap();
+
+        // oracle: regression Devolutions/sspi-rs#812
+        assert_eq!(card.status().unwrap().protocol, Protocol::Raw);
     }
 }

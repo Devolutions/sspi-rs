@@ -15,6 +15,7 @@ use winscard::winscard::{
 };
 use winscard::{Error, ErrorKind, WinScardResult};
 
+use super::card::{native_protocols, protocol_from_native};
 use super::{SystemScard, parse_multi_string_owned};
 #[cfg(not(target_os = "windows"))]
 use crate::winscard::cache;
@@ -101,6 +102,7 @@ impl WinScardContext for SystemScardContext {
     ) -> WinScardResult<ScardConnectData> {
         let c_string = CString::new(reader_name)?;
 
+        let preferred_protocols = native_protocols(share_mode, protocol);
         let mut scard: ScardHandle = 0;
         let mut active_protocol = 0;
 
@@ -111,8 +113,7 @@ impl WinScardContext for SystemScardContext {
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
                 // - `c_string` is a valid, null-terminated C String due to the `CString` type.
                 // - `share_mode.into()` is a valid `u32` value corresponding to a share mode flag.
-                // - `protocol.unwrap_or_default.bits()` is a valid `u32` value corresponding to a
-                //   bitmask of acceptable protocols.
+                // - `preferred_protocols` is a bitmask of acceptable protocols in the native encoding.
                 // - `&mut scard` is a properly-aligned, writable pointer to a local variable.
                 // - `&mut active_protocol` is a properly-aligned, writable pointer to a local variable.
                 unsafe {
@@ -120,7 +121,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         c_string.as_ptr().cast(),
                         share_mode.into(),
-                        protocol.unwrap_or_default().bits().into(),
+                        preferred_protocols,
                         &mut scard,
                         &mut active_protocol,
                     )
@@ -135,8 +136,7 @@ impl WinScardContext for SystemScardContext {
                 // - `h_context` is set by a previous call to `SCardEstablishContext`.
                 // - `c_string` is a valid, null-terminated C String due to the `CString` type.
                 // - `share_mode.into()` is a valid `u32` value corresponding to a share mode flag.
-                // - `protocol.unwrap_or_default.bits()` is a valid `u32` value corresponding to a
-                //   bitmask of acceptable protocols.
+                // - `preferred_protocols` is a bitmask of acceptable protocols in the native encoding.
                 // - `&mut scard` is a properly-aligned, writable pointer to a local variable.
                 // - `&mut active_protocol` is a properly-aligned, writable pointer to a local variable.
                 unsafe {
@@ -144,7 +144,7 @@ impl WinScardContext for SystemScardContext {
                         self.h_context,
                         c_string.as_ptr().cast(),
                         share_mode.into(),
-                        protocol.unwrap_or_default().bits(),
+                        preferred_protocols,
                         &mut scard,
                         &mut active_protocol,
                     )
@@ -153,14 +153,19 @@ impl WinScardContext for SystemScardContext {
             )?;
         }
 
-        // `DWORD` is aliased to `c_ulong` for Linux targets. In turn, `c_ulong` is aliased to `u64` on some targets.
-        // Thus, depending on the compilation target, *sometimes* we need to convert `u64` to `u32`.
-        #[allow(clippy::useless_conversion)]
-        let active_protocol = active_protocol.try_into()?;
-        let protocol = Protocol::from_bits(active_protocol).unwrap_or_default();
-        let handle = Box::new(SystemScard::new(scard, protocol, self.h_context, self.api.clone())?);
+        let protocol = protocol_from_native(active_protocol);
+        // `SystemScard` disconnects the card on drop, so it takes the handle over before the protocol error is returned.
+        let handle = Box::new(SystemScard::new(
+            scard,
+            protocol.as_ref().copied().unwrap_or_default(),
+            self.h_context,
+            self.api.clone(),
+        )?);
 
-        Ok(ScardConnectData { handle, protocol })
+        Ok(ScardConnectData {
+            handle,
+            protocol: protocol?,
+        })
     }
 
     fn list_readers(&self) -> WinScardResult<Vec<Cow<'_, str>>> {
@@ -780,13 +785,17 @@ impl WinScardContext for SystemScardContext {
 
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
+    use std::cell::RefCell;
     use std::ffi::{CStr, c_char, c_void};
 
-    use winscard::winscard::{CurrentState, ReaderState, WinScardContext};
+    use ffi_types::LpCStr;
+    use winscard::winscard::{CurrentState, Protocol, ReaderState, ShareMode, WinScardContext};
 
     use super::SystemScardContext;
-    use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
-    use crate::winscard::pcsc_lite::{Dword, ScardContext, ScardReaderState, ScardStatus};
+    use crate::winscard::pcsc_lite::functions::{PcscLiteApiFunctionTable, SCardConnectFn};
+    use crate::winscard::pcsc_lite::{
+        Dword, LpDword, LpScardHandle, ScardContext, ScardHandle, ScardReaderState, ScardStatus,
+    };
     use crate::winscard::system_scard::test_support::fake_api;
 
     #[cfg(target_os = "macos")]
@@ -880,5 +889,87 @@ mod tests {
         assert_eq!(&states[0].atr[33..], &[0; 3]);
         assert_eq!(states[1].event_state.bits(), 0x02);
         assert_eq!(states[1].atr_len, 0);
+    }
+
+    thread_local! {
+        /// Card handles that [disconnect] received on the current test's thread.
+        static DISCONNECTED: RefCell<Vec<ScardHandle>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn disconnect(card: ScardHandle, _: Dword) -> ScardStatus {
+        DISCONNECTED.with_borrow_mut(|cards| cards.push(card));
+        0
+    }
+
+    /// Establishes `SCARD_PROTOCOL_RAW` (0x4) and rejects every other request.
+    unsafe extern "system" fn connect_with_raw(
+        _: ScardContext,
+        _: LpCStr,
+        _: Dword,
+        preferred_protocols: Dword,
+        card: LpScardHandle,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        if preferred_protocols != 0x4 {
+            return 0x8010_0011; // SCARD_E_INVALID_VALUE
+        }
+
+        // SAFETY: `SystemScardContext::connect` provides a pointer to a local variable.
+        unsafe { card.write(7) };
+        // SAFETY: `SystemScardContext::connect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(preferred_protocols) };
+        0
+    }
+
+    /// Reports `SCARD_PROTOCOL_T15` (0x8), which has no Windows counterpart.
+    unsafe extern "system" fn connect_with_t15(
+        _: ScardContext,
+        _: LpCStr,
+        _: Dword,
+        _: Dword,
+        card: LpScardHandle,
+        active_protocol: LpDword,
+    ) -> ScardStatus {
+        // SAFETY: `SystemScardContext::connect` provides a pointer to a local variable.
+        unsafe { card.write(7) };
+        // SAFETY: `SystemScardContext::connect` provides a pointer to a local variable.
+        unsafe { active_protocol.write(0x8) };
+        0
+    }
+
+    fn context_connecting_with(connect: SCardConnectFn) -> SystemScardContext {
+        SystemScardContext {
+            h_context: 1,
+            api: PcscLiteApiFunctionTable {
+                SCardConnect: connect,
+                SCardDisconnect: disconnect,
+                ..fake_api()
+            },
+        }
+    }
+
+    #[test]
+    fn connect_translates_the_raw_protocol() {
+        let context = context_connecting_with(connect_with_raw);
+
+        let connected = context
+            .connect("Reader 0", ShareMode::Shared, Some(Protocol::Raw))
+            .unwrap();
+
+        // oracle: regression Devolutions/sspi-rs#812
+        assert_eq!(connected.protocol, Protocol::Raw);
+    }
+
+    #[test]
+    fn connect_with_an_unknown_protocol_disconnects_the_card() {
+        let context = context_connecting_with(connect_with_t15);
+
+        let result = context.connect("Reader 0", ShareMode::Shared, Some(Protocol::T1));
+
+        // oracle: regression Devolutions/sspi-rs#812
+        assert!(result.is_err());
+        // oracle: spec pcsc-lite API §SCardDisconnect: terminates a connection made through `SCardConnect`. The caller
+        // never received the handle, so nobody else can terminate it.
+        assert_eq!(DISCONNECTED.take(), [7]);
     }
 }
