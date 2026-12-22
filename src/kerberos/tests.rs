@@ -76,6 +76,7 @@ fn secbuffer_readonly_with_checksum() {
         client_principal: None,
         server: Some(Box::new(test_data::fake_server_properties())),
         remote_seq_number: 0,
+        acceptor_subkey_flag: true,
         clock_offset: time::Duration::ZERO,
         iakerb_cookie: None,
         iakerb_gss_transcript: Vec::new(),
@@ -260,6 +261,7 @@ fn integrity_only_wrap_decryption() {
         client_principal: None,
         server: None,
         remote_seq_number: 0,
+        acceptor_subkey_flag: true,
         clock_offset: time::Duration::ZERO,
         iakerb_cookie: None,
         iakerb_gss_transcript: Vec::new(),
@@ -339,7 +341,8 @@ fn initiator_accepts_mic_token_with_invalid_seq_number() {
 
     let data = b"SPNEGO mechTypes";
     let sub_session_key = client.encryption_params.sub_session_key.clone().unwrap();
-    let mic_token = utils::generate_mic_token(false, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+    let mic_token =
+        utils::generate_mic_token(false, true, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
 
     client
         .verify_mic_token(&mic_token, data, crate::private::Sealed)
@@ -353,7 +356,8 @@ fn acceptor_rejects_mic_token_with_invalid_seq_number() {
 
     let data = b"SPNEGO mechTypes";
     let sub_session_key = server.encryption_params.sub_session_key.clone().unwrap();
-    let mic_token = utils::generate_mic_token(true, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+    let mic_token =
+        utils::generate_mic_token(true, true, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
 
     assert_eq!(
         server
@@ -362,6 +366,29 @@ fn acceptor_rejects_mic_token_with_invalid_seq_number() {
             .error_type,
         ErrorKind::InvalidToken
     );
+}
+
+/// AcceptorSubkey (bit 2, `0x04`) is set only when the token is protected with the acceptor subkey.
+///
+/// See [RFC 4121, section 4.2.2: "Flags Field"][flags].
+///
+/// [flags]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.2
+// oracle: spec RFC 4121 §4.2.2
+#[rstest::rstest]
+#[case::with_acceptor_subkey(true, 0x04)]
+#[case::without_acceptor_subkey(false, 0)]
+fn mic_token_sets_acceptor_subkey_only_with_an_acceptor_subkey(
+    #[case] acceptor_subkey: bool,
+    #[case] expected_acceptor_subkey: u8,
+) {
+    let mut client = test_data::fake_client();
+    client.acceptor_subkey_flag = acceptor_subkey;
+
+    let mic_token = client
+        .generate_mic_token(b"SPNEGO mechTypes", crate::private::Sealed)
+        .unwrap();
+
+    assert_eq!(mic_token[2 /* Flags */] & 0x04, expected_acceptor_subkey);
 }
 
 mod sealed_wrap_rotation {
