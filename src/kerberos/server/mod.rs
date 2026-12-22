@@ -30,7 +30,7 @@ use self::extractors::{decrypt_ap_req_authenticator, decrypt_ap_req_ticket};
 use self::generators::generate_ap_rep;
 use crate::builders::FilledAcceptSecurityContext;
 use crate::generator::YieldPointLocal;
-use crate::kerberos::KERBEROS_VERSION;
+use crate::kerberos::{EC, KERBEROS_VERSION};
 use crate::kerberos::client::extractors::{decrypt_ap_rep, extract_seq_number_from_ap_rep};
 use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
@@ -783,6 +783,10 @@ pub async fn accept_security_context(
 
                 let (status, encoded_ap_rep) =
                     if builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE) {
+                        // RPC signs a trailer after the encrypted data.
+                        // Windows refuses such a message when its `EC` field is zero.
+                        server.encryption_params.ec = EC;
+
                         let encoded_ap_rep = picky_asn1_der::to_vec(&ap_rep)?;
                         server.state = KerberosState::Server(KerberosServerState::ApExchange);
 

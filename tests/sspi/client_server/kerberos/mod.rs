@@ -1170,7 +1170,7 @@ fn spnego_kerberos_dce_style() {
         | ServerRequestFlags::CONFIDENTIALITY;
     let package_list = Some(String::from("kerberos,ntlm"));
 
-    let (client, _server) = run_spnego(
+    let (mut client, mut server) = run_spnego(
         client_flags,
         server_flags,
         4,
@@ -1179,6 +1179,10 @@ fn spnego_kerberos_dce_style() {
         package_list,
         SpnegoKerberosContextValidator,
     );
+
+    // oracle: MS-KILE 3.4.5.4.1, the filler (EC) is one block of 16 bytes, which makes 76 with the 60 of RFC 4121.
+    assert_eq!(client.query_context_sizes().unwrap().security_trailer, 76);
+    assert_eq!(server.query_context_sizes().unwrap().security_trailer, 76);
 
     let SspiContext::Negotiate(negotiate) = client else {
         panic!("client must be a Negotiate context");
