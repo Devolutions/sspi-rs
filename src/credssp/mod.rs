@@ -1665,7 +1665,9 @@ impl CredSspContext {
 
     fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
         let mut input = input.to_vec();
-        let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
+        let (signature, data) = input
+            .split_at_mut_checked(SIGNATURE_SIZE)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "encrypted CredSSP message is too short"))?;
         let mut buffers = vec![
             SecurityBufferRef::data_buf(data),
             SecurityBufferRef::token_buf(signature),
@@ -1712,7 +1714,24 @@ fn construct_error(e: &Error) -> NStatusCode {
 mod tests {
     use static_assertions::assert_impl_one;
 
-    use super::CredSspClient;
+    use super::{CredSspClient, CredSspContext, SspiContext};
+    use crate::{ErrorKind, Ntlm};
+
+    #[test]
+    fn a_short_encrypted_message_is_an_error() {
+        for (len, expected) in [
+            (0, ErrorKind::InvalidToken),
+            (15, ErrorKind::InvalidToken),
+            // Long enough to be read, and refused because this context is not authenticated.
+            (16, ErrorKind::OutOfSequence),
+        ] {
+            let mut context = CredSspContext::new(SspiContext::Ntlm(Ntlm::new()));
+
+            let error = context.decrypt_message(&vec![0; len]).unwrap_err();
+
+            assert_eq!(error.error_type, expected, "{len} bytes");
+        }
+    }
 
     #[test]
     fn cred_sspi_client_is_send() {
