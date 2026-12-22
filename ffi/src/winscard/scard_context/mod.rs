@@ -279,7 +279,9 @@ unsafe fn guids_to_uuids(guids: LpCGuid, len: u32) -> WinScardResult<Option<Vec<
 }
 
 /// Maximum length of an ATR, including TS.
-const MAX_ATR_LEN: usize = 33;
+///
+/// ISO/IEC 7816-3:2006 section 8.2 "Answer-to-Reset" allows at most 32 characters after TS.
+pub(super) const MAX_ATR_LEN: usize = 33;
 
 /// Returns the ATR that starts at `pb_atr`, with the length the ATR itself encodes.
 ///

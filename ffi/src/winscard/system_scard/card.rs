@@ -17,6 +17,7 @@ use super::parse_multi_string_owned;
 use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
 #[cfg(not(target_os = "windows"))]
 use crate::winscard::pcsc_lite::{ScardContext, ScardHandle};
+use crate::winscard::scard_context::MAX_ATR_LEN;
 
 /// Represents a state of the current `SystemScard`.
 #[derive(Copy, Clone, Debug)]
@@ -186,13 +187,10 @@ impl WinScard for SystemScard {
         let mut protocol = 0;
         // https://learn.microsoft.com/en-us/windows/win32/api/winscard/nf-winscard-scardstatusw
         //
-        // `pbAtr`: Pointer to a 32-byte buffer that receives the ATR string from the currently
-        // inserted card, if available.
-        //
-        // PCSC-lite docs do not specify that ATR buf should be 32 bytes long, but actually,
-        // the ATR string can not be longer than 32 bytes.
-        let mut atr = vec![0; 32];
-        let mut atr_len = 32;
+        // Microsoft describes `pbAtr` as a 32-byte buffer, but an ATR can be one byte longer.
+        // pcsc-lite and the macOS PC/SC framework fail the whole call when the buffer is too small.
+        let mut atr = [0; MAX_ATR_LEN];
+        let mut atr_len = MAX_ATR_LEN.try_into()?;
 
         #[cfg(not(target_os = "windows"))]
         {
@@ -204,7 +202,7 @@ impl WinScard for SystemScard {
                 // - `&mut reader_name_len` is a valid length for the `reader_name` buffer.
                 // - `&mut state` is a properly-aligned, writable pointer to a local variable.
                 // - `&mut protocol` is a properly-aligned, writable pointer to a local variable.
-                // - `atr.as_mut_ptr()` is a valid pointer to a locally allocated `Vec` with size of 32 bytes.
+                // - `atr.as_mut_ptr()` is a valid pointer to a local array with size `atr_len`.
                 // - `&mut atr_len` is a properly-aligned, both readable and writable pointer to a local variable.
                 unsafe {
                     (self.api.SCardStatus)(
@@ -230,7 +228,7 @@ impl WinScard for SystemScard {
                 // - `&mut reader_name_len` is a valid length for the `reader_name` buffer.
                 // - `&mut state` is a properly-aligned, writable pointer to a local variable.
                 // - `&mut protocol` is a properly-aligned, writable pointer to a local variable.
-                // - `atr.as_mut_ptr()` is a valid pointer to a locally allocated `Vec` with size of 32 bytes.
+                // - `atr.as_mut_ptr()` is a valid pointer to a local array with size `atr_len`.
                 // - `&mut atr_len` is a properly-aligned, both readable and writable pointer to a local variable.
                 unsafe {
                     (self.api.SCardStatusA)(
@@ -263,7 +261,12 @@ impl WinScard for SystemScard {
             ));
         };
 
-        atr.truncate(atr_len.try_into()?);
+        let Some(atr) = atr.get(0..atr_len.try_into()?) else {
+            return Err(Error::new(
+                ErrorKind::InternalError,
+                "ATR length returned by SCardStatus is out of bounds",
+            ));
+        };
 
         let protocol = protocol_from_native(protocol)?;
         let status = Status {
@@ -273,7 +276,7 @@ impl WinScard for SystemScard {
             #[cfg(target_os = "windows")]
             state: state.try_into()?,
             protocol,
-            atr: atr.into(),
+            atr: atr.to_vec().into(),
         };
 
         Ok(status)
@@ -555,6 +558,7 @@ mod tests {
 mod fake_api_tests {
     use ffi_types::{LpByte, LpStr};
     use rstest::rstest;
+    use winscard::ErrorKind;
     use winscard::winscard::{Protocol, ReaderAction, ShareMode, State, WinScard};
 
     use super::SystemScard;
@@ -605,8 +609,8 @@ mod fake_api_tests {
         0
     }
 
-    /// Reports `STATE` and `PROTOCOL` with an empty reader name and an empty ATR.
-    unsafe extern "system" fn status_reporting<const STATE: Dword, const PROTOCOL: Dword>(
+    /// Reports `STATE`, `PROTOCOL` and the ATR length `ATR_LEN` with an empty reader name, and writes no ATR.
+    unsafe extern "system" fn status_reporting<const STATE: Dword, const PROTOCOL: Dword, const ATR_LEN: Dword>(
         _: ScardHandle,
         _: LpStr,
         reader_name_len: LpDword,
@@ -622,8 +626,43 @@ mod fake_api_tests {
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
         unsafe { protocol.write(PROTOCOL) };
         // SAFETY: `SystemScard::status` provides a pointer to a local variable.
-        unsafe { atr_len.write(0) };
+        unsafe { atr_len.write(ATR_LEN) };
         0
+    }
+
+    /// Reports a T=1 card with an ATR of 33 bytes, numbered from 0.
+    ///
+    /// Like pcsc-lite, copies the part of the ATR that fits, and fails if the buffer is smaller than the ATR.
+    unsafe extern "system" fn status_with_33_byte_atr(
+        handle: ScardHandle,
+        reader_name: LpStr,
+        reader_name_len: LpDword,
+        state: LpDword,
+        protocol: LpDword,
+        atr: LpByte,
+        atr_len: LpDword,
+    ) -> ScardStatus {
+        const ATR_LEN: Dword = 33;
+
+        // SAFETY: `SystemScard::status` provides a pointer to a local variable.
+        let buffer_len = unsafe { atr_len.read() };
+
+        for (index, byte) in (0..buffer_len.min(ATR_LEN)).zip(0..) {
+            let index = usize::try_from(index).expect("ATR length fits in usize");
+            // SAFETY: `index` is less than the length of the buffer that `SystemScard::status` provides.
+            let destination = unsafe { atr.add(index) };
+            // SAFETY: `destination` points into that buffer.
+            unsafe { destination.write(byte) };
+        }
+
+        if buffer_len < ATR_LEN {
+            return 0x8010_0008; // SCARD_E_INSUFFICIENT_BUFFER
+        }
+
+        // SAFETY: The arguments are the ones that `SystemScard::status` provides.
+        unsafe {
+            status_reporting::<0x34, 0x2, ATR_LEN>(handle, reader_name, reader_name_len, state, protocol, atr, atr_len)
+        }
     }
 
     /// Writes `SCARD_PROTOCOL_T1` (0x2) before failing, so a caller that ignores the status picks it up.
@@ -714,7 +753,7 @@ mod fake_api_tests {
 
     #[test]
     fn status_translates_the_raw_protocol() {
-        let card = card_with_status(status_reporting::<0x40 /* SCARD_SPECIFIC */, 0x4>);
+        let card = card_with_status(status_reporting::<0x40 /* SCARD_SPECIFIC */, 0x4, 0>);
 
         // oracle: regression Devolutions/sspi-rs#812
         assert_eq!(card.status().unwrap().protocol, Protocol::Raw);
@@ -722,9 +761,32 @@ mod fake_api_tests {
 
     // oracle: regression Devolutions/sspi-rs#811
     #[rstest]
-    #[case::absent_after_one_event(status_reporting::<0x0001_0002, 0x0>, State::Absent)]
-    #[case::negotiable_with_t1(status_reporting::<0x34, 0x2>, State::Specific)]
+    #[case::absent_after_one_event(status_reporting::<0x0001_0002, 0x0, 0>, State::Absent)]
+    #[case::negotiable_with_t1(status_reporting::<0x34, 0x2, 0>, State::Specific)]
     fn status_translates_the_card_state(#[case] status: SCardStatusFn, #[case] expected: State) {
         assert_eq!(card_with_status(status).status().unwrap().state, expected);
+    }
+
+    #[test]
+    fn status_returns_the_longest_atr_whole() {
+        let card = card_with_status(status_with_33_byte_atr);
+
+        let status = card.status().unwrap();
+
+        // oracle: spec ISO/IEC 7816-3 §8.2: at most 32 characters follow TS, so an ATR is at most 33 bytes long.
+        assert_eq!(
+            status.atr.as_ref(),
+            core::array::from_fn::<u8, 33, _>(|i| i.try_into().unwrap())
+        );
+    }
+
+    #[test]
+    fn status_rejects_an_atr_length_out_of_bounds() {
+        let card = card_with_status(status_reporting::<0x34, 0x2, 34>);
+
+        let error = card.status().unwrap_err();
+
+        // oracle: regression Devolutions/sspi-rs#809
+        assert_eq!(error.error_kind, ErrorKind::InternalError);
     }
 }
