@@ -30,11 +30,11 @@ use self::extractors::{decrypt_ap_req_authenticator, decrypt_ap_req_ticket};
 use self::generators::generate_ap_rep;
 use crate::builders::FilledAcceptSecurityContext;
 use crate::generator::YieldPointLocal;
-use crate::kerberos::{EC, KERBEROS_VERSION};
 use crate::kerberos::client::extractors::{decrypt_ap_rep, extract_seq_number_from_ap_rep};
 use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
+use crate::kerberos::{EC, KERBEROS_VERSION};
 use secrecy::{ExposeSecret as _, SecretSlice};
 
 use crate::channel_bindings::ChannelBindings;
