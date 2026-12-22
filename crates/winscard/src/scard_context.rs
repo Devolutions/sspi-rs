@@ -207,7 +207,8 @@ pub struct ScardContext<'a> {
     /// The emulated smart card reports it in the CHUID, and all the cache items of this card are
     /// scoped by it.
     card_id: Uuid,
-    cache: Box<dyn Cache>,
+    /// It is `Send`, so that the context can be used and released on any thread.
+    cache: Box<dyn Cache + Send>,
     /// How the smart card of this context presents itself.
     identity: CardIdentity,
 }
@@ -217,7 +218,11 @@ impl<'a> ScardContext<'a> {
     ///
     /// On the first call, the provided [Cache] is filled with the items that describe the emulated
     /// smart card. The subsequent calls leave the cache as is: see [CARD_CACHE_INITIALIZED].
-    pub fn new(smart_card_info: SmartCardInfo<'a>, card_id: Uuid, mut cache: Box<dyn Cache>) -> WinScardResult<Self> {
+    pub fn new(
+        smart_card_info: SmartCardInfo<'a>,
+        card_id: Uuid,
+        mut cache: Box<dyn Cache + Send>,
+    ) -> WinScardResult<Self> {
         let identity = card_identity(smart_card_info.auth_pk.expose_secret())?;
         let container = encode_container_name(smart_card_info.container_name.as_ref())?;
 
@@ -706,28 +711,30 @@ impl WinScardContext for ScardContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::collections::BTreeMap;
-    use alloc::rc::Rc;
-    use core::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::test_keys::{EC_P256_PRIVATE_KEY, EC_P256_PUBLIC_POINT, EC_P384_PRIVATE_KEY, RSA_2048_PRIVATE_KEY};
 
     /// The cache that can be inspected after it is moved into the context.
     #[derive(Debug, Clone, Default)]
-    struct SharedCache(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
+    struct SharedCache(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
     impl Cache for SharedCache {
         fn read(&self, _card_id: Uuid, _freshness_counter: u32, key: &str) -> WinScardResult<Vec<u8>> {
             self.0
-                .borrow()
+                .lock()
+                .unwrap()
                 .get(key)
                 .cloned()
                 .ok_or_else(|| Error::new(ErrorKind::CacheItemNotFound, format!("item {key} not found")))
         }
 
         fn write(&mut self, _card_id: Uuid, _freshness_counter: u32, key: String, value: Vec<u8>) {
-            self.0.borrow_mut().insert(key, value);
+            self.0.lock().unwrap().insert(key, value);
         }
     }
 
@@ -753,7 +760,8 @@ mod tests {
     fn item_data(cache: &SharedCache, key: &str) -> (u32, Vec<u8>) {
         let item = cache
             .0
-            .borrow()
+            .lock()
+            .unwrap()
             .get(key)
             .cloned()
             .unwrap_or_else(|| panic!("item {key} is missing"));

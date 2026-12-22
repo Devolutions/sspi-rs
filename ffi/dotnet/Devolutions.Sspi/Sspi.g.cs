@@ -656,7 +656,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  The `context` must be a valid pointer to a memory region that is allocated by [`SCardEstablishContext`] function.
+        ///  Any `context` value is accepted: zero fails with `SCARD_E_INVALID_HANDLE`, and a released or never issued handle fails with `ERROR_INVALID_HANDLE`.
+        ///  `context` and its card handles must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardReleaseContext", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardReleaseContext(nuint context);
@@ -668,7 +669,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  The `context` must be a valid raw scard context handle.
+        ///  Any `context` value is accepted: zero, a released, or a never issued handle fails with `ERROR_INVALID_HANDLE`.
+        ///  `context` and its card handles must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardIsValidContext", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardIsValidContext(nuint context);
@@ -686,7 +688,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `context` must be a valid raw scard context handle.
+        ///  - Any `context` value is accepted: zero, a released, or a never issued handle fails with `SCARD_E_INVALID_HANDLE`.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `msz_readers` must be valid for both reads and writes for `*pcch_readers` many bytes, and it must be properly aligned.
         ///  - `pcch_readers` must be a properly-aligned pointer valid for both reads and writes.
         /// </summary>
@@ -701,6 +704,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `msz_readers` must be valid for both reads and writes for `*pcch_readers` many bytes, and it must be properly aligned.
         ///  - `pcch_readers` must be a properly-aligned pointer valid for both reads and writes.
         /// </summary>
@@ -716,6 +720,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
         ///  - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
@@ -734,6 +739,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `pb_atr` can be null. Else, it must point to a valid ATR, readable for its whole length.
         ///  - `rgquid_interfaces` must be valid for both reads and writes for `cguid_interface_count` many elements, and it must be properly aligned.
         ///  - `msz_cards` can be null to query the required length. Else, it must be valid for both reads and writes for
@@ -764,6 +770,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_card_name` must be a non-null pointer to a valid, null-terminated C string representing the card name.
         ///  - `szProvider` must be valid for both reads and writes for `*pcch_provider` elements, and it must be properly aligned.
         ///  - `pcch_provider` must be a properly-aligned pointer valid for both reads and writes.
@@ -780,6 +787,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_card_name` must be a non-null pointer to a valid, null-terminated C string representing the card name.
         ///     Must be properly aligned for `u16`.
         ///  - `szProvider` must be valid for both reads and writes for `*pcch_provider` elements, and it must be properly aligned.
@@ -851,6 +859,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  The `context` must be a valid raw scard context handle.
+        ///  `context` and its card handles must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardFreeMemory", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardFreeMemory(nuint context, void* pv_mem);
@@ -894,6 +903,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `rg_reader_state` must point to an array of valid [`ScardReaderStateA`](ffi_types::winscard::ScardReaderStateA) structures.
         ///    Also, it must be valid for both reads and writes for `c_readers` many bytes, and it must be properly aligned.
         ///    Each [`ScardReaderStateA`](ffi_types::winscard::ScardReaderStateA)'s `sz_reader` field must be a non-null pointer
@@ -911,6 +921,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `rg_reader_state` must point to an array of valid [`ScardReaderStateW`](ffi_types::winscard::ScardReaderStateW) structures.
         ///    Also, it must be valid for both reads and writes for `c_readers` many bytes, and it must be properly aligned.
         ///    Each [`ScardReaderStateW`](ffi_types::winscard::ScardReaderStateW)'s `sz_reader` field must be a non-null pointer
@@ -927,6 +938,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  The `context` must be a valid raw scard context handle.
+        ///  `context` and its card handles must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardCancel", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardCancel(nuint context);
@@ -940,6 +952,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
         ///  - `lookup_name` must be a non-null pointer to a valid, null-terminated C string.
         ///  - `data` must be valid for both reads and writes for `*data_len` elements, and it must be properly aligned.
@@ -957,6 +970,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
         ///  - `lookup_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
         ///  - `data` must be valid for both reads and writes for `*data_len` elements, and it must be properly aligned.
@@ -974,6 +988,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
         ///  - `lookup_name` must be a non-null pointer to a valid, null-terminated C string.
         ///  - `data` must be valid for reads for `data_len` elements, and it must be properly aligned.
@@ -990,6 +1005,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `card_identifier` must be a pointer to a valid [`Uuid`](ffi_types::Uuid) structure, and it must be properly-aligned.
         ///  - `lookup_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
         ///  - `data` must be valid for reads for `data_len` elements, and it must be properly aligned.
@@ -1005,6 +1021,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string.
         ///  - `pb_icon` can be null. Else, it must be valid for reads for `*pb_icon` elements, and it must be properly aligned.
         ///  - `data_len` must be valid for both reads and writes, and it must be properly aligned.
@@ -1020,6 +1037,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
         ///  - `pb_icon` can be null. Else, it must be valid for reads for `*pb_icon` elements, and it must be properly aligned.
         ///  - `data_len` must be valid for both reads and writes, and it must be properly aligned.
@@ -1035,6 +1053,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string.
         ///  - `pdw_device_type_id` must be a properly-aligned pointer, that points to a memory region valid for both reads and writes.
         /// </summary>
@@ -1049,6 +1068,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader_name` must be a non-null pointer to a valid, null-terminated C string, and be properly aligned for `u16`.
         ///  - `pdw_device_type_id` must be a properly-aligned pointer, that points to a memory region valid for both reads and writes.
         /// </summary>
@@ -1080,6 +1100,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader` must be a non-null pointer to a valid, null-terminated C string.
         ///  - `ph_card` must be a properly-aligned pointer, valid for writes.
         ///  - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
@@ -1097,6 +1118,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `context` must be a valid raw scard context handle.
+        ///  - `context` and its card handles must not be released by another thread during this call.
         ///  - `sz_reader` must be a properly-aligned, non-null pointer to a valid, null-terminated wide character string (UTF-16).
         ///  - `ph_card` must be a properly-aligned pointer, valid for writes.
         ///  - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
@@ -1112,7 +1134,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  - `context` must be a valid raw scard context handle.
+        ///  - `handle` must be a valid raw scard handle.
+        ///  - `handle` must not be released by another thread during this call.
         ///  - `pdw_active_protocol` must be a properly-aligned pointer, valid for writes.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardReconnect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -1126,7 +1149,8 @@ namespace Devolutions.Sspi
         ///
         ///  # Safety
         ///
-        ///  The `handle` must be a valid raw scard context handle.
+        ///  Any `handle` value is accepted: zero, a released, or a never issued handle fails with `SCARD_E_INVALID_HANDLE`.
+        ///  `handle` and its context must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardDisconnect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardDisconnect(nuint handle, uint dw_disposition);
@@ -1139,6 +1163,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  The `handle` must be a valid raw scard context handle.
+        ///  `handle` and its context must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardBeginTransaction", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardBeginTransaction(nuint handle);
@@ -1152,6 +1177,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  The `handle` must be a valid raw scard context handle.
+        ///  `handle` and its context must not be released by another thread during this call.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardEndTransaction", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         public static extern uint SCardEndTransaction(nuint handle, uint dw_disposition);
@@ -1170,6 +1196,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `msz_reader_names` must be properly-aligned pointer, valid for both reads and writes for `*pcch_reader_len` many bytes.
         ///  - `pcch_reader_len` must be a properly-aligned pointer valid for both reads and writes.
         ///  - `pdw_state` must be valid for writes.
@@ -1189,6 +1216,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `msz_reader_names` must be properly-aligned pointer, valid for both reads and writes for `*pcch_reader_len` many bytes.
         ///  - `pcch_reader_len` must be a properly-aligned pointer valid for both reads and writes.
         ///  - `pdw_state` must be valid for writes.
@@ -1209,6 +1237,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `pio_send_pci` must be a pointer to a valid `ScardIoRequest` structure.
         ///  - `pb_send_buffer` must be valid for reads for `cb_send_length` many bytes, and it must be properly-aligned.
         ///  - `pio_recv_pci` can be null. Else, it must point to a valid `ScardIoRequest` structure, and the structure together
@@ -1230,6 +1259,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `lp_in_buffer` must be valid for reads for `cb_in_buffer_size` many bytes, and it must be properly-aligned.
         ///  - `lp_out_buffer` must be valid for reads for `cb_out_buffer_size` many bytes, and it must be properly-aligned.
         ///  - `lp_bytes_returned` must be valid for writes.
@@ -1245,6 +1275,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `pb_attr` can be null. If it's non-null, then it must be valid for both reads and writes for `*pcb_attr_len` many bytes,
         ///    and it must be properly-aligned.
         ///  - `pcb_attr_len` must be valid for writes.
@@ -1260,6 +1291,7 @@ namespace Devolutions.Sspi
         ///  # Safety
         ///
         ///  - `handle` must be a valid raw scard context handle.
+        ///  - `handle` and its context must not be released by another thread during this call.
         ///  - `pb_atter` must be valid for reads for `cb_attr_len` many bytes, and it must be properly-aligned.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SCardSetAttrib", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
