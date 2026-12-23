@@ -170,17 +170,17 @@ impl ServerProperties {
     /// The keys of the configured service principals that `sname` names, the primary one first.
     ///
     /// A principal can have several, one for each encryption type and key version.
-    /// ASCII case is ignored: a ticket has the name as the client wrote it, and Active Directory ignores the case.
+    /// Case is ignored: a ticket has the name as the client wrote it, and names have no case (MS-KILE 3.1.5.7).
+    /// Accents are not, although Active Directory ignores them too: such a name needs a key of its own.
     fn service_keys_for<'a>(&'a self, sname: &PrincipalName) -> impl Iterator<Item = &'a SecretSlice<u8>> {
         self.service_keys()
             .filter(|(principal, _)| {
                 let configured = &principal.name_string.0.0;
                 let named = &sname.name_string.0.0;
                 configured.len() == named.len()
-                    && configured
-                        .iter()
-                        .zip(named)
-                        .all(|(configured, named)| configured.as_bytes().eq_ignore_ascii_case(named.as_bytes()))
+                    && configured.iter().zip(named).all(|(configured, named)| {
+                        configured.to_string().to_lowercase() == named.to_string().to_lowercase()
+                    })
             })
             .map(|(_, key)| key)
     }
@@ -210,7 +210,7 @@ impl ServerProperties {
     /// the primary [`service_name`](Self::service_name) and any
     /// [`additional_service_keys`](Self::additional_service_keys), comparing
     /// name components only (ignoring the PrincipalName `name-type`, per
-    /// RFC 4120 §6.2) and ignoring ASCII case. Returns the first matching key,
+    /// RFC 4120 §6.2) and ignoring case. Returns the first matching key,
     /// or `None` if no configured service principal matches.
     pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&SecretSlice<u8>> {
         self.service_keys_for(ticket_sname).next()
@@ -1224,6 +1224,9 @@ mod tests {
             .add_service_key(&["WSMAN", "vm1.example.com"], key(1))
             .unwrap();
         properties.add_service_key(&["WSMAN", "vm1"], key(3)).unwrap();
+        properties
+            .add_service_key(&["HTTP", "s\u{e9}rver.example.com"], key(4))
+            .unwrap();
         let name = |components: &[&str]| {
             ServerProperties::new(components, None, Duration::ZERO, None, Arc::default())
                 .unwrap()
@@ -1238,6 +1241,16 @@ mod tests {
 
         assert_eq!(keys(&["http", "VM1.example.com"]), [1, 2]);
         assert_eq!(keys(&["WSMAN", "vm1.example.com"]), [1]);
+        assert_eq!(keys(&["HTTP", "s\u{e9}rver.example.com"]), [4]);
+        assert_eq!(keys(&["http", "S\u{c9}RVER.example.com"]), [4]);
+        // Active Directory finds the account of these too, and gives a ticket with the name as the client wrote it.
+        for other in [
+            "server.example.com",
+            "s\u{e8}rver.example.com",
+            "se\u{301}rver.example.com",
+        ] {
+            assert!(keys(&["HTTP", other]).is_empty(), "{other}");
+        }
         assert!(keys(&["HTTP", "vm1"]).is_empty());
         assert!(keys(&["HTTP"]).is_empty());
         assert!(keys(&["HTTP", "vm1.example.com", "x"]).is_empty());

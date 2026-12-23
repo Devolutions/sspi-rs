@@ -111,7 +111,7 @@ pub unsafe fn extract_kerberos_service_key(
     let service_principal_name = unsafe { copy_optional_string(*service_principal_name) }?
         .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "the service principal name cannot be null"))?;
     let service_name: Vec<String> = service_principal_name.split('/').map(str::to_owned).collect();
-    if service_name.iter().any(String::is_empty) || !service_principal_name.is_ascii() {
+    if service_name.iter().any(String::is_empty) {
         return Err(Error::new(
             ErrorKind::InvalidParameter,
             "the service principal name is not valid",

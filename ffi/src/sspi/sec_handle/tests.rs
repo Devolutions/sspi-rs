@@ -1755,8 +1755,12 @@ mod kerberos_acceptor {
             ticket_decryption_key: Some(SERVICE_KEY.to_vec().into()),
             service_user: None,
         };
-        let reply =
-            kdc::handle_kdc_proxy_message_for_services(request, &config, &[&["HTTP", "server.example.com"]]).unwrap();
+        let reply = kdc::handle_kdc_proxy_message_for_services(
+            request,
+            &config,
+            &[&["HTTP", "server.example.com"], &["HTTP", "s\u{e9}rver.example.com"]],
+        )
+        .unwrap();
         let reply = picky_asn1_der::to_vec(&reply).unwrap();
         // SAFETY: `write` and `response_ctx` come from the caller and the slice is valid.
         unsafe { write(response_ctx, reply.as_ptr(), reply.len()) };
@@ -1891,7 +1895,7 @@ mod kerberos_acceptor {
 
     // oracle: the ticket the KDC issued to alice is encrypted with the last of the keys, and the client asked for
     // integrity and confidentiality, without channel bindings.
-    fn authenticate(package: &str) {
+    fn authenticate(package: &str, target: &str, service: &str) {
         let _guard = CALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `serve_kdc_proxy` follows the callback contract and has no user data.
         unsafe { RustSspiSetHttpCallback(Some(serve_kdc_proxy), null_mut()) };
@@ -1912,22 +1916,14 @@ mod kerberos_acceptor {
 
         let mut server_credentials = acquire(package, "", "", "");
         for key in [&[1_u8; 16][..], &[2; 32], &SERVICE_KEY] {
-            assert_eq!(
-                add_service_key(&mut server_credentials, "HTTP/server.example.com", key),
-                0
-            );
+            assert_eq!(add_service_key(&mut server_credentials, service, key), 0);
         }
 
         let (mut client, mut server) = (empty_handle(), empty_handle());
         let mut token = Vec::new();
         for round in 0.. {
             assert!(round < 4, "the exchange does not end");
-            let (client_status, output) = step(
-                &mut client_credentials,
-                &mut client,
-                Some("HTTP/server.example.com"),
-                &token,
-            );
+            let (client_status, output) = step(&mut client_credentials, &mut client, Some(target), &token);
             assert!(is_handshake_status(client_status), "client: {client_status:#x}");
             if output.is_empty() {
                 break;
@@ -1987,12 +1983,19 @@ mod kerberos_acceptor {
 
     #[test]
     fn accepts_a_kerberos_client_with_a_service_key() {
-        authenticate("Kerberos");
+        authenticate("Kerberos", "HTTP/server.example.com", "HTTP/server.example.com");
     }
 
     #[test]
     fn accepts_a_negotiate_client_with_a_service_key() {
-        authenticate("Negotiate");
+        authenticate("Negotiate", "HTTP/server.example.com", "HTTP/server.example.com");
+    }
+
+    #[test]
+    fn accepts_a_client_of_a_service_whose_name_is_outside_ascii() {
+        for service in ["HTTP/s\u{e9}rver.example.com", "http/S\u{c9}RVER.example.com"] {
+            authenticate("Kerberos", "HTTP/s\u{e9}rver.example.com", service);
+        }
     }
 
     #[test]
@@ -2004,7 +2007,6 @@ mod kerberos_acceptor {
             ("HTTP/server.example.com", &[0; 24]),
             ("", &[0; 32]),
             ("HTTP/", &[0; 32]),
-            ("HTTP/s\u{e9}rveur", &[0; 32]),
         ] {
             assert_ne!(
                 add_service_key(&mut credentials, name, key),
