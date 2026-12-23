@@ -15,7 +15,7 @@ use std::time::Duration;
 use kdc::config::{DomainUser, KerberosServer};
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
-use picky_asn1::restricted_string::IA5String;
+use picky_asn1::restricted_string::Utf8String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag8,
@@ -81,7 +81,7 @@ pub fn kdc_config() -> KerberosServer {
 }
 
 pub fn kstr(s: &str) -> KerberosStringAsn1 {
-    KerberosStringAsn1::from(IA5String::from_string(s.to_owned()).unwrap())
+    KerberosStringAsn1::from(Utf8String::from_string(s.to_owned()).unwrap())
 }
 
 pub fn realm(s: &str) -> Realm {

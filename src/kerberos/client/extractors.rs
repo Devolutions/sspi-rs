@@ -606,7 +606,7 @@ pub(crate) mod as_rep_regressions {
     use picky_asn1::wrapper::{
         ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3, ExplicitContextTag4,
         ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag9, ExplicitContextTag10,
-        ExplicitContextTag12, IntegerAsn1, OctetStringAsn1, Optional,
+        ExplicitContextTag11, ExplicitContextTag12, IntegerAsn1, OctetStringAsn1, Optional,
     };
     use picky_krb::data_types::{
         EncryptedData, EncryptionKey, EtypeInfo2Entry, KerberosFlags, KerberosTime, LastReq, Microseconds, TicketInner,
@@ -1210,5 +1210,44 @@ pub(crate) mod as_rep_regressions {
         let error = extract_checked_tgs_session_key(&reply, &tgt_session_key, &nonce(0x0102_0304)).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::InvalidToken);
+    }
+
+    #[test]
+    fn preauth_salt_keeps_characters_outside_ascii() {
+        let salt = "EXAMPLE.COM\u{e9}lise";
+        // The ASCII name has as many bytes as the accented one in UTF-8.
+        let hint = picky_asn1_der::to_vec(&hint(Some(Some("EXAMPLE.COM??lise")))).unwrap();
+        let hint = with_bytes(hint, b"??", "\u{e9}".as_bytes());
+        let mut error = preauth_error(None);
+        error.0.e_data = Optional::from(Some(ExplicitContextTag12::from(OctetStringAsn1::from(hint))));
+
+        assert_eq!(extract_salt_from_krb_error(&error).unwrap().as_deref(), Some(salt));
+    }
+
+    fn with_bytes(mut message: Vec<u8>, old: &[u8], new: &[u8]) -> Vec<u8> {
+        let position = message.windows(old.len()).position(|bytes| bytes == old).unwrap();
+        message[position..position + old.len()].copy_from_slice(new);
+        message
+    }
+
+    #[test]
+    fn names_of_an_old_encoding_are_refused() {
+        let mut error = preauth_error(None);
+        error.0.sname = ExplicitContextTag10::from(principal(&["krbtgt", "KDC.EXAMPL?"]));
+        let error = with_bytes(picky_asn1_der::to_vec(&error).unwrap(), b"?", b"\xe9");
+
+        picky_asn1_der::from_bytes::<KrbError>(&error).unwrap_err();
+    }
+
+    #[test]
+    fn error_text_of_an_old_encoding_does_not_hide_the_error() {
+        let mut error = preauth_error(Some(hint(Some(Some("custom")))));
+        error.0.e_text = Optional::from(Some(ExplicitContextTag11::from(krb_string("Cl? inconnue"))));
+        let error = with_bytes(picky_asn1_der::to_vec(&error).unwrap(), b"?", b"\xe9");
+
+        let error = picky_asn1_der::from_bytes::<KrbError>(&error).unwrap();
+        assert_eq!(error.0.error_code.0, KDC_ERR_PREAUTH_REQUIRED);
+        assert_eq!(error.0.e_text, Optional::from(None));
+        assert_eq!(extract_salt_from_krb_error(&error).unwrap().as_deref(), Some("custom"));
     }
 }

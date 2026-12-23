@@ -248,3 +248,6 @@ opt-level = 3
 opt-level = 3
 [profile.ffi-production.package.hmac]
 opt-level = 3
+
+[patch.crates-io]
+picky-asn1 = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }

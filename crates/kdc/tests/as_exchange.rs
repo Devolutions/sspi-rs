@@ -351,3 +351,27 @@ fn error_reply_carries_valid_microseconds_and_preauth_hints() {
     assert!(types.contains(&PA_ENC_TIMESTAMP.as_slice()), "{types:?}");
     assert!(types.contains(&PA_ETYPE_INFO2_TYPE.as_slice()), "{types:?}");
 }
+
+#[test]
+fn names_outside_ascii_get_their_salt_and_their_ticket() {
+    let mut config = kdc_config();
+    config.users[0].username = "\u{e9}lise@example.com".to_owned();
+    config.users[0].salt = "EXAMPLE.COM\u{e9}lise".to_owned();
+    // oracle: spec MS-KILE 3.1.5.7 - names are UTF-8 and have no case.
+    for name in ["\u{e9}lise", "\u{c9}LISE"] {
+        let mut body = as_req_body();
+        body.cname = Optional::from(Some(ExplicitContextTag1::from(principal(NT_PRINCIPAL, &[name]))));
+
+        let code = send_as(&as_req(None, body.clone()), &config).unwrap_err_code();
+        assert_eq!(code, picky_krb::constants::error_codes::KDC_ERR_PREAUTH_REQUIRED);
+
+        let etype = CipherSuite::Aes256CtsHmacSha196;
+        let key = etype
+            .cipher()
+            .generate_key_from_password(common::PASSWORD.as_bytes(), config.users[0].salt.as_bytes())
+            .unwrap();
+        let timestamp = enc_timestamp(&etype, &key, OffsetDateTime::now_utc());
+        let rep = send_as(&as_req(Some(vec![timestamp]), body), &config).unwrap_ok();
+        assert_eq!(rep.0.cname.0, principal(NT_PRINCIPAL, &[name]));
+    }
+}

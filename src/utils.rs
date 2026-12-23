@@ -452,6 +452,7 @@ fn reduce_vartime(n: &BoxedUint, p: &BoxedMontyParams) -> BoxedMontyForm {
 
 #[cfg(test)]
 mod tests {
+    use super::kerberos_string;
     use proptest::prelude::*;
     use rstest::rstest;
 
@@ -514,5 +515,13 @@ mod tests {
         assert!(parse_target_name("/p10").is_err());
         assert!(parse_target_name("/").is_err());
         assert!(parse_target_name("").is_err());
+    }
+
+    #[test]
+    fn kerberos_strings_keep_their_characters() {
+        // The second name has the accent as a character of its own.
+        for name in ["\u{e9}lise", "e\u{301}lise", "\u{c9}LISE", "alice"] {
+            assert_eq!(kerberos_string(name).unwrap().as_bytes(), name.as_bytes());
+        }
     }
 }

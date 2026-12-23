@@ -2097,9 +2097,8 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9e56b8955035e2593f7f7e7f8d30c9c7a0ce5a5e31cc529f8f087a9e0437526"
+version = "0.10.3"
+source = "git+https://github.com/Devolutions/picky-rs.git?rev=77ab005f988cc576bc72c7efdcefe678e3567ab6#77ab005f988cc576bc72c7efdcefe678e3567ab6"
 dependencies = [
  "oid",
  "serde",
