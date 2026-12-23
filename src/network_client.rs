@@ -57,6 +57,8 @@ pub mod reqwest_network_client {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
     use std::time::{Duration, Instant};
 
+    use picky_krb::constants::error_codes::KRB_ERR_RESPONSE_TOO_BIG;
+    use picky_krb::messages::KrbError;
     use url::Url;
 
     use super::{NetworkClient, NetworkProtocol};
@@ -85,40 +87,32 @@ pub mod reqwest_network_client {
             .map_err(no_authority)
     }
 
+    /// Returns the time that is left before `deadline`, or an error when there is none.
+    fn remaining(deadline: Instant) -> io::Result<Duration> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+
+        Ok(remaining)
+    }
+
     /// A TCP stream on which everything has to be done before a deadline.
     struct DeadlineStream {
         stream: TcpStream,
         deadline: Instant,
     }
 
-    impl DeadlineStream {
-        fn new(stream: TcpStream, timeout: Duration) -> Self {
-            Self {
-                stream,
-                deadline: Instant::now() + timeout,
-            }
-        }
-
-        fn remaining(&self) -> io::Result<Duration> {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-
-            Ok(remaining)
-        }
-    }
-
     impl Read for DeadlineStream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.stream.set_read_timeout(Some(self.remaining()?))?;
+            self.stream.set_read_timeout(Some(remaining(self.deadline)?))?;
             self.stream.read(buf)
         }
     }
 
     impl Write for DeadlineStream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.stream.set_write_timeout(Some(self.remaining()?))?;
+            self.stream.set_write_timeout(Some(remaining(self.deadline)?))?;
             self.stream.write(buf)
         }
 
@@ -185,6 +179,46 @@ pub mod reqwest_network_client {
         Ok(socket)
     }
 
+    /// Whether the KDC answers that its reply does not fit in a datagram.
+    fn is_response_too_big(reply: &[u8]) -> bool {
+        picky_asn1_der::from_bytes::<KrbError>(reply)
+            .is_ok_and(|error| error.0.error_code.0 == KRB_ERR_RESPONSE_TOO_BIG)
+    }
+
+    /// Exchanges datagrams with the KDC, then does it again over TCP when the reply is too large for a datagram, as
+    /// [RFC 4120 7.2.1](https://www.rfc-editor.org/rfc/rfc4120#section-7.2.1) asks. Both are done before `deadline`.
+    fn exchange_udp(socket: &UdpSocket, data: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+        let timeout = remaining(deadline).map_err(no_authority)?.min(KDC_CONNECT_TIMEOUT);
+        socket.set_read_timeout(Some(timeout)).map_err(no_authority)?;
+        socket.send(data).map_err(no_authority)?;
+
+        // No datagram is larger.
+        let mut buf = vec![0; usize::from(u16::MAX)];
+        let n = socket.recv(&mut buf).map_err(no_authority)?;
+        let reply = &buf[..n];
+
+        if is_response_too_big(reply) {
+            // The same KDC, on the same port.
+            let addr = socket.peer_addr().map_err(no_authority)?;
+            debug!(%addr, "the KDC reply is too big for UDP, retrying over TCP");
+            let timeout = remaining(deadline).map_err(no_authority)?.min(KDC_CONNECT_TIMEOUT);
+            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(no_authority)?;
+
+            return exchange(&mut DeadlineStream { stream, deadline }, &with_len(data)?);
+        }
+
+        with_len(reply)
+    }
+
+    /// Returns the message with its length, as TCP carries it.
+    fn with_len(message: &[u8]) -> Result<Vec<u8>> {
+        let mut framed = Vec::with_capacity(4 + message.len());
+        framed.extend_from_slice(&u32::try_from(message.len())?.to_be_bytes());
+        framed.extend_from_slice(message);
+
+        Ok(framed)
+    }
+
     #[derive(Debug, Clone, Default)]
     pub struct ReqwestNetworkClient;
 
@@ -212,7 +246,8 @@ pub mod reqwest_network_client {
             }
             let stream = connected.ok_or(last_err)?;
 
-            exchange(&mut DeadlineStream::new(stream, KDC_EXCHANGE_TIMEOUT), data)
+            let deadline = Instant::now() + KDC_EXCHANGE_TIMEOUT;
+            exchange(&mut DeadlineStream { stream, deadline }, data)
         }
 
         fn send_udp(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
@@ -230,22 +265,9 @@ pub mod reqwest_network_client {
                     Err(e) => last_err = no_authority(e),
                 }
             }
-            let udp_socket = connected.ok_or(last_err)?;
+            let socket = connected.ok_or(last_err)?;
 
-            udp_socket
-                .set_read_timeout(Some(KDC_CONNECT_TIMEOUT))
-                .map_err(no_authority)?;
-            udp_socket.send(data).map_err(no_authority)?;
-
-            // No datagram is larger.
-            let mut buf = vec![0; usize::from(u16::MAX)];
-            let n = udp_socket.recv(&mut buf).map_err(no_authority)?;
-
-            let mut reply_buf = Vec::with_capacity(n + 4);
-            reply_buf.extend_from_slice(&(u32::try_from(n)?).to_be_bytes());
-            reply_buf.extend_from_slice(&buf[0..n]);
-
-            Ok(reply_buf)
+            exchange_udp(&socket, data, Instant::now() + KDC_EXCHANGE_TIMEOUT)
         }
 
         fn send_http(&self, url: &Url, data: &[u8]) -> Result<Vec<u8>> {
@@ -300,6 +322,17 @@ pub mod reqwest_network_client {
         use std::io::Cursor;
         use std::net::TcpListener;
         use std::thread;
+
+        use picky_asn1::date::GeneralizedTime;
+        use picky_asn1::restricted_string::IA5String;
+        use picky_asn1::wrapper::{
+            Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag4, ExplicitContextTag5,
+            ExplicitContextTag6, ExplicitContextTag9, ExplicitContextTag10, IntegerAsn1, Optional,
+        };
+        use picky_krb::constants::error_codes::KDC_ERR_PREAUTH_REQUIRED;
+        use picky_krb::data_types::{KerberosStringAsn1, KerberosTime, Microseconds, PrincipalName};
+        use picky_krb::messages::KrbErrorInner;
+        use time::OffsetDateTime;
 
         use super::*;
 
@@ -382,9 +415,117 @@ pub mod reqwest_network_client {
                 }
             });
 
-            let mut stream = DeadlineStream::new(stream, Duration::from_millis(300));
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut stream = DeadlineStream { stream, deadline };
             let error = exchange(&mut stream, b"request").unwrap_err();
             assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+        }
+
+        fn krb_error(error_code: u32) -> Vec<u8> {
+            let string = |value: &str| KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap());
+            picky_asn1_der::to_vec(&KrbError::from(KrbErrorInner {
+                pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+                msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![30])),
+                ctime: Optional::from(None),
+                cusec: Optional::from(None),
+                stime: ExplicitContextTag4::from(KerberosTime::from(GeneralizedTime::from(OffsetDateTime::now_utc()))),
+                susec: ExplicitContextTag5::from(Microseconds::from(vec![0])),
+                error_code: ExplicitContextTag6::from(error_code),
+                crealm: Optional::from(None),
+                cname: Optional::from(None),
+                realm: ExplicitContextTag9::from(string("EXAMPLE.COM")),
+                sname: ExplicitContextTag10::from(PrincipalName {
+                    name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![2])),
+                    name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
+                        string("krbtgt"),
+                        string("EXAMPLE.COM"),
+                    ])),
+                }),
+                e_text: Optional::from(None),
+                e_data: Optional::from(None),
+            }))
+            .unwrap()
+        }
+
+        /// A KDC on one port for both transports.
+        fn bind_kdc() -> (UdpSocket, TcpListener) {
+            // The port that UDP gets may be taken for TCP.
+            for _ in 0..50 {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()) {
+                    return (udp, tcp);
+                }
+            }
+            panic!("no port is free for both UDP and TCP");
+        }
+
+        /// Answers one datagram after `delay`, and returns it.
+        fn answer_datagram(kdc: &UdpSocket, reply: &[u8], delay: Duration) -> Vec<u8> {
+            let mut request = [0; 64];
+            let (len, client) = kdc.recv_from(&mut request).unwrap();
+            thread::sleep(delay);
+            kdc.send_to(reply, client).unwrap();
+            request[..len].to_vec()
+        }
+
+        #[test]
+        fn a_reply_too_big_for_udp_is_asked_for_over_tcp() {
+            let (udp, tcp) = bind_kdc();
+            let url = Url::parse(&format!("udp://{}", udp.local_addr().unwrap())).unwrap();
+            // Larger than any datagram.
+            let large = framed(100_000);
+            let reply = large.clone();
+            let server = thread::spawn(move || {
+                let datagram = answer_datagram(&udp, &krb_error(KRB_ERR_RESPONSE_TOO_BIG), Duration::ZERO);
+                let (mut stream, _) = tcp.accept().unwrap();
+                let mut request = [0; 11];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(&reply).unwrap();
+                (datagram, request)
+            });
+
+            assert_eq!(ReqwestNetworkClient.send_udp(&url, b"request").unwrap(), large);
+            let (datagram, request) = server.join().unwrap();
+            assert_eq!(datagram, b"request");
+            assert_eq!(&request, b"\0\0\0\x07request");
+        }
+
+        #[test]
+        fn other_errors_are_not_asked_for_over_tcp() {
+            let (udp, tcp) = bind_kdc();
+            let url = Url::parse(&format!("udp://{}", udp.local_addr().unwrap())).unwrap();
+            let error = krb_error(KDC_ERR_PREAUTH_REQUIRED);
+            let reply = error.clone();
+            let server = thread::spawn(move || answer_datagram(&udp, &reply, Duration::ZERO));
+
+            assert_eq!(
+                ReqwestNetworkClient.send_udp(&url, b"request").unwrap(),
+                with_len(&error).unwrap()
+            );
+            server.join().unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            assert_eq!(tcp.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+
+        #[test]
+        fn one_deadline_covers_udp_and_tcp() {
+            const TIMEOUT: Duration = Duration::from_millis(1500);
+            const DELAY: Duration = Duration::from_millis(1000);
+
+            let (udp, tcp) = bind_kdc();
+            let socket = connect_udp(udp.local_addr().unwrap()).unwrap();
+            // Each reply comes in less than the timeout, but not both.
+            let server = thread::spawn(move || {
+                answer_datagram(&udp, &krb_error(KRB_ERR_RESPONSE_TOO_BIG), DELAY);
+                let (mut stream, _) = tcp.accept().unwrap();
+                thread::sleep(DELAY);
+                // The client may have closed the connection.
+                let _ = stream.write_all(&framed(5));
+            });
+
+            let error = exchange_udp(&socket, b"request", Instant::now() + TIMEOUT).unwrap_err();
+            assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+            server.join().unwrap();
         }
 
         #[test]
