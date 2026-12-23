@@ -1295,7 +1295,6 @@ impl Pku2u {
                     .cipher()
                     .as_ref(),
                 )?;
-                trace!(?session_key, "Session key generated from DH components");
 
                 let (session_key, response_nonce) =
                     extract_session_key_and_nonce_from_as_rep(&as_rep, &session_key, &self.encryption_params)?;
@@ -1580,6 +1579,7 @@ mod tests {
         decode_nego_message, validate_peer_p2p_certificate,
     };
     use crate::kerberos::EncryptionParams;
+    use crate::log_capture::LogCapture;
     use crate::{
         AuthIdentityBuffers, BufferType, CertTrustErrorStatus, ClientRequestFlags, DataRepresentation, EncryptionFlags,
         ErrorKind, Negotiate, NegotiateConfig, PackageCapabilities, Pku2u, Pku2uConfig, Pku2uState, Result,
@@ -2143,6 +2143,8 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
     /// (`generate_mic_token`/`verify_mic_token`) in both directions over the negotiated session.
     #[test]
     fn full_handshake_then_wrap_and_mic() {
+        let capture = LogCapture::start(tracing::Level::TRACE);
+
         let (server_certificate, private_key) = test_p2p_identity();
         let mut client_certificate = server_certificate.clone();
         client_certificate.tbs_certificate.issuer = client_certificate.tbs_certificate.subject.clone();
@@ -2176,7 +2178,10 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         let (status, msg) = server_step(&mut server, msg).unwrap();
         assert_eq!(status, SecurityStatus::ContinueNeeded);
         assert!(matches!(server.state, Pku2uState::ApExchange));
-        assert!(server.encryption_params.session_key.is_some());
+        LogCapture::record_secret(
+            "ticket session key",
+            server.encryption_params.session_key.as_ref().unwrap().expose_secret(),
+        );
         assert!(server.ticket_encryption_key.is_some());
 
         // Leg 5 (initiator -> acceptor): AP-REQ + NEGOEX Verify (INITIATOR_SIGN).
@@ -2192,6 +2197,10 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         let (status, msg) = server_step(&mut server, msg).unwrap();
         assert_eq!(status, SecurityStatus::Ok);
         assert!(matches!(server.state, Pku2uState::PubKeyAuth));
+        LogCapture::record_secret(
+            "session key",
+            server.query_context_session_key().unwrap().session_key.expose_secret(),
+        );
         assert_eq!(
             server_step(&mut replay_server, replay_msg).unwrap_err().error_type,
             ErrorKind::InvalidToken
@@ -2285,6 +2294,8 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         client
             .verify_mic_token(&mic, mic_payload, crate::private::Sealed)
             .unwrap();
+
+        capture.assert_no_secrets();
     }
 
     #[test]

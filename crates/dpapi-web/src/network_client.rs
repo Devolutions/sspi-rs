@@ -7,13 +7,18 @@ use dpapi::sspi::{Error, ErrorKind, NetworkProtocol, NetworkRequest, Result};
 #[derive(Debug)]
 pub(crate) struct WasmNetworkClient;
 
+/// Prints an error without the URL of the request, which the browser can quote and which can hold a credential.
+fn without_url(error: &gloo_net::Error, request: &NetworkRequest) -> String {
+    error.to_string().replace(request.url.as_str(), "the KDC proxy URL")
+}
+
 impl AsyncNetworkClient for WasmNetworkClient {
     fn send<'a>(
         &'a mut self,
         network_request: &'a NetworkRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + 'a>> {
         Box::pin(async move {
-            debug!(?network_request.protocol, ?network_request.url);
+            debug!(?network_request);
 
             match &network_request.protocol {
                 NetworkProtocol::Http | NetworkProtocol::Https => {
@@ -25,7 +30,7 @@ impl AsyncNetworkClient for WasmNetworkClient {
                         .map_err(|e| {
                             Error::new(
                                 ErrorKind::NoAuthenticatingAuthority,
-                                format!("failed to send KDC request: {e}"),
+                                format!("failed to send KDC request: {}", without_url(&e, network_request)),
                             )
                         })?
                         .send()
@@ -33,11 +38,14 @@ impl AsyncNetworkClient for WasmNetworkClient {
                         .map_err(|err| match err {
                             err if err.to_string().to_lowercase().contains("certificate") => Error::new(
                                 ErrorKind::CertificateUnknown,
-                                format!("Invalid certificate data: {:?}", err),
+                                format!("Invalid certificate data: {}", without_url(&err, network_request)),
                             ),
                             _ => Error::new(
                                 ErrorKind::NoAuthenticatingAuthority,
-                                format!("Unable to send the data to the KDC Proxy: {:?}", err),
+                                format!(
+                                    "Unable to send the data to the KDC Proxy: {}",
+                                    without_url(&err, network_request)
+                                ),
                             ),
                         })?;
 
@@ -55,7 +63,10 @@ impl AsyncNetworkClient for WasmNetworkClient {
                     let body = response.binary().await.map_err(|err| {
                         Error::new(
                             ErrorKind::NoAuthenticatingAuthority,
-                            format!("Unable to read the response data from the KDC Proxy: {:?}", err),
+                            format!(
+                                "Unable to read the response data from the KDC Proxy: {}",
+                                without_url(&err, network_request)
+                            ),
                         )
                     })?;
 

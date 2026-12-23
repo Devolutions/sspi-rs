@@ -44,7 +44,7 @@ fn test_readonly_buffers_encryption(client: &mut SspiContext, server: &mut SspiC
 }
 
 fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, password: &str) {
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    let capture = LogCapture::start(tracing::Level::TRACE);
     if !password.is_empty() {
         LogCapture::record_secret("password", password.as_bytes());
     }

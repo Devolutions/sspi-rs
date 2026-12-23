@@ -1,3 +1,4 @@
+use std::fmt;
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::slice::from_raw_parts;
@@ -14,14 +15,22 @@ use sspi::{Error, ErrorKind, Result, U16CString};
 
 use super::utils::hostname;
 
-#[derive(Debug, Clone)]
+/// The `Debug` output leaves the proxy server out, because its URL can hold a credential.
+#[derive(Clone)]
 pub struct KdcProxySettings {
     pub proxy_server: String,
     #[allow(dead_code)]
     pub client_tls_cred: Option<SecretString>,
 }
 
-#[derive(Default, Debug, Clone)]
+impl fmt::Debug for KdcProxySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KdcProxySettings").finish_non_exhaustive()
+    }
+}
+
+/// The `Debug` output tells only whether there is a KDC URL, because the URL can hold a credential.
+#[derive(Default, Clone)]
 pub struct CredentialsAttributes {
     pub package_list: Option<String>,
     pub kdc_url: Option<String>,
@@ -30,6 +39,19 @@ pub struct CredentialsAttributes {
     pub ntlm_names: NtlmNames,
     /// The keys an acceptor decrypts service tickets with, in the order they were added.
     pub kerberos_service_keys: Vec<KerberosServiceKey>,
+}
+
+impl fmt::Debug for CredentialsAttributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialsAttributes")
+            .field("package_list", &self.package_list)
+            .field("has_kdc_url", &self.kdc_url.is_some())
+            .field("kdc_proxy_settings", &self.kdc_proxy_settings)
+            .field("workstation", &self.workstation)
+            .field("ntlm_names", &self.ntlm_names)
+            .field("kerberos_service_keys", &self.kerberos_service_keys)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

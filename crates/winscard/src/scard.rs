@@ -352,8 +352,8 @@ impl SmartCard<'_> {
     /// This functions handles one APDU command.
     #[instrument(level = "debug", fields(state = ?self.state, data_len = data.len()), skip_all, err)]
     pub fn handle_command(&mut self, data: &[u8]) -> WinScardResult<Response> {
-        // The command data of a VERIFY command is the PIN, so the raw bytes are traced only.
-        trace!(?data, "APDU command");
+        // The command data of a VERIFY command is the PIN, so only the header is logged.
+        trace!(header = ?data.get(..4), "APDU command");
 
         let cmd = Command::<1024>::try_from(data).map_err(|error| {
             error!(?error, "APDU command parsing error");
@@ -416,9 +416,8 @@ impl SmartCard<'_> {
             }
         }?;
 
-        // The response data can be a signature or other card data, so only its length is logged.
+        // The response data can be a signature or an ECDH shared secret, so only its length is logged.
         debug!(?instruction, status = ?response.status, data_len = response.data.as_ref().map(Vec::len), "APDU command handled");
-        trace!(data = ?response.data, "APDU response data");
 
         Ok(response)
     }

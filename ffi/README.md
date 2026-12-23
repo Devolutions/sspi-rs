@@ -30,6 +30,7 @@ Two environmental variables control logging:
 
 Logs at `DEBUG` level and above do not contain credentials, PINs, session keys, or message contents, so `DEBUG` is safe to enable in production.
 `TRACE` logs can contain them, so do not enable `TRACE` in production.
+At every level, the URL of a KDC proxy is logged as its scheme, host and port only, because the rest can hold a credential.
 
 [tracing-doc]: https://docs.rs/tracing-subscriber/latest/tracing_subscriber/
 

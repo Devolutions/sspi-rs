@@ -72,7 +72,7 @@ pub struct NativeTransport;
 
 impl NativeTransport {
     /// Connects to the RPC server via the Devolutions Gateway tunneled connection.
-    #[instrument(err)]
+    #[instrument(skip(proxy, session_token), fields(proxy = proxy.host_str()), err)]
     async fn ws_connect(
         mut proxy: Url,
         session_id: Uuid,

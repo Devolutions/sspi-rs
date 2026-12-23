@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::fmt;
 use std::str::FromStr;
 
 use url::Url;
@@ -6,10 +6,13 @@ use url::Url;
 use crate::kdc::detect_kdc_url;
 use crate::kerberos::ServerProperties;
 use crate::negotiate::{NegotiatedProtocol, ProtocolConfig};
+use crate::utils::UrlHost;
 use crate::{Kerberos, Result};
 
 /// Strategy for resolving the KDC to use for Kerberos authentication.
-#[derive(Clone, Debug)]
+///
+/// The `Debug` output has only the scheme, host and port of the URL, because the rest can hold a credential.
+#[derive(Clone)]
 pub enum KdcResolution {
     /// Use IAKerb extension to proxy KDC communication through the server to the LocalKDC.
     IAKerb,
@@ -26,6 +29,15 @@ pub enum KdcResolution {
     ///
     /// [KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/5bcebb8d-b747-4ee5-9453-428aec1c5c38
     KdcUrl(Option<Url>),
+}
+
+impl fmt::Debug for KdcResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IAKerb => f.write_str("IAKerb"),
+            Self::KdcUrl(kdc_url) => f.debug_tuple("KdcUrl").field(&kdc_url.as_ref().map(UrlHost)).finish(),
+        }
+    }
 }
 
 /// Kerberos client configuration.

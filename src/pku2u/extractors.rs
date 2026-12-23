@@ -29,7 +29,7 @@ pub(super) fn extract_krb_result<T: DeserializeOwned>(data: &[u8]) -> Result<Krb
     Ok(<KrbResult<T> as ResultExt<T>>::deserialize(&mut deserializer)?)
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn extract_pa_pk_as_rep(as_rep: &AsRep) -> Result<PaPkAsRep> {
     Ok(picky_asn1_der::from_bytes(
         &as_rep
@@ -75,7 +75,7 @@ pub fn extract_server_nonce(dh_rep_info: &DhRepInfo) -> Result<[u8; DH_NONCE_LEN
     Ok(nonce.try_into().unwrap())
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip(as_rep, key))]
 pub fn extract_session_key_from_as_rep(
     as_rep: &AsRep,
     key: &[u8],
@@ -233,6 +233,7 @@ mod as_rep_regressions {
     use time::OffsetDateTime;
 
     use super::{AsRep, EncryptionParams, ErrorKind, extract_session_key_and_nonce_from_as_rep};
+    use crate::log_capture::LogCapture;
     use crate::pku2u::extract_session_key_from_as_rep;
 
     const LONG_TERM_KEY: [u8; 32] = [0x29; 32];
@@ -305,6 +306,10 @@ mod as_rep_regressions {
 
     #[test]
     fn pku2u_public_key_extractor_returns_expected_session_key_for_both_application_tags() {
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("reply key", &LONG_TERM_KEY);
+        LogCapture::record_secret("session key", &SESSION_KEY);
+
         for tag in [25, 26] {
             let reply = encrypted_as_rep(tag, &[1, 2, 3, 4]);
             assert_eq!(
@@ -315,6 +320,8 @@ mod as_rep_regressions {
                 &SESSION_KEY
             );
         }
+
+        capture.assert_no_secrets();
     }
 
     #[test]

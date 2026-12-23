@@ -274,7 +274,7 @@ pub fn generate_authenticator_extension(
     })
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", skip_all)]
 pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Result<Authenticator> {
     let GenerateAuthenticatorOptions {
         kdc_rep,

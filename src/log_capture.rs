@@ -6,10 +6,10 @@
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use tracing::Level;
-use tracing::subscriber::DefaultGuard;
+use tracing::subscriber::{DefaultGuard, NoSubscriber};
+use tracing::{Dispatch, Level};
 use tracing_subscriber::fmt::format::FmtSpan;
 
 /// Named secrets: the name goes into the failure message.
@@ -19,6 +19,12 @@ thread_local! {
     /// The secrets of the capture running on this thread, or `None` when no capture is running.
     static SECRETS: RefCell<Option<NamedSecrets>> = const { RefCell::new(None) };
 }
+
+/// Keeps a second subscriber registered next to the one of a capture.
+///
+/// With a single one, `tracing` asks only the thread that reaches a log statement first whether the statement is
+/// enabled, for all threads. A thread without a capture would then disable it for the capture of another thread.
+static SECOND_SUBSCRIBER: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::default()));
 
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -48,6 +54,8 @@ impl LogCapture {
     ///
     /// A thread runs one capture at a time.
     pub fn start(max_level: Level) -> Self {
+        LazyLock::force(&SECOND_SUBSCRIBER);
+
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(max_level)

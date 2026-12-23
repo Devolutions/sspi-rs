@@ -1,3 +1,4 @@
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,7 @@ use url::Url;
 
 use crate::credssp::ServerError;
 use crate::network_client::{AsyncNetworkClient, NetworkClient, NetworkProtocol};
+use crate::utils::UrlHost;
 use crate::{AcceptSecurityContextResult, Error, InitializeSecurityContextResult};
 
 pub struct Interrupt<YieldTy, ResumeTy> {
@@ -172,19 +174,32 @@ where
     }
 }
 
-#[derive(Debug, Clone)]
+/// A message for a KDC.
+///
+/// The `Debug` output has only the scheme, host and port of the URL, and the length of the data.
+#[derive(Clone)]
 pub struct NetworkRequest {
     pub protocol: NetworkProtocol,
     pub url: Url,
     pub data: Vec<u8>, // avoid life time problem, suspend requires 'static life time
 }
 
-impl<YieldTy, ResumeTy, OutTy> std::fmt::Debug for Generator<'_, YieldTy, ResumeTy, OutTy>
+impl fmt::Debug for NetworkRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkRequest")
+            .field("protocol", &self.protocol)
+            .field("url", &UrlHost(&self.url))
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+impl<YieldTy, ResumeTy, OutTy> fmt::Debug for Generator<'_, YieldTy, ResumeTy, OutTy>
 where
-    YieldTy: std::fmt::Debug,
-    ResumeTy: std::fmt::Debug,
+    YieldTy: fmt::Debug,
+    ResumeTy: fmt::Debug,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Generator")
             .field("yielded_value", &self.yielded_value)
             .field("resumed_value", &self.resumed_value)

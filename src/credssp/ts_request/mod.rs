@@ -311,7 +311,7 @@ fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -
     Ok(SecretBox::new(Box::new(picky_asn1_der::to_vec(&smart_card_creds)?)))
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace")]
 pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: CredSspMode) -> Result<Vec<u8>> {
     if cred_ssp_mode == CredSspMode::RemoteGuard {
         // Never fall back to delegating the user's credentials.

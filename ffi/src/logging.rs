@@ -2,7 +2,9 @@ use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::Once;
 
+use tracing::Level;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::prelude::*;
 
 static SETUP: Once = Once::new();
@@ -35,6 +37,10 @@ pub fn setup_logger() {
         tracing_subscriber::registry()
             .with(fmt_layer)
             .with(EnvFilter::from_env("SSPI_LOG_LEVEL"))
+            // `tungstenite` logs the whole URL of the gateway, which holds the session token.
+            .with(filter_fn(|metadata| {
+                *metadata.level() <= Level::INFO || !metadata.target().starts_with("tungstenite")
+            }))
             .init();
 
         std::panic::set_hook(Box::new(move |panic| {

@@ -723,7 +723,7 @@ fn encode_ts_credentials_remote_guard_rejects_smart_card_credentials() {
 
 /// The encoded credentials contain the password or the PIN, so logging the encoder's return value leaks it.
 #[test]
-fn encode_ts_credentials_does_not_log_secrets_at_debug_level() {
+fn encode_ts_credentials_does_not_log_secrets() {
     let password_credentials = CredentialsBuffers::AuthIdentity(
         AuthIdentity {
             username: Username::new("user", Some("domain")).unwrap(),
@@ -748,7 +748,7 @@ fn encode_ts_credentials_does_not_log_secrets_at_debug_level() {
     ]);
 
     for (name, secret, credentials) in cases {
-        let capture = LogCapture::start(tracing::Level::DEBUG);
+        let capture = LogCapture::start(tracing::Level::TRACE);
         LogCapture::record_secret(name, secret.as_bytes());
 
         write_ts_credentials(&credentials, CredSspMode::WithCredentials).unwrap();

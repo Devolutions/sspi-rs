@@ -160,7 +160,7 @@ pub(crate) fn decrypt_as_rep(as_rep: &AsRep, key: &[u8], enc_params: &Encryption
 }
 
 /// Extracts a session from the [AsRep].
-#[instrument(level = "trace", ret, skip(password))]
+#[instrument(level = "trace", ret, skip(as_rep, password))]
 pub fn extract_session_key_from_as_rep(
     as_rep: &AsRep,
     salt: &str,
@@ -196,7 +196,7 @@ pub(crate) fn password_key(password: &str, salt: &str, enc_params: &EncryptionPa
 
 /// Extracts a session key from the [AsRep] using a pre-derived long-term key
 /// (keytab-based client authentication).
-#[instrument(level = "trace", ret, skip(key))]
+#[instrument(level = "trace", ret, skip(as_rep, key))]
 pub fn extract_session_key_from_as_rep_with_key(
     as_rep: &AsRep,
     key: &[u8],
@@ -285,7 +285,7 @@ pub(crate) fn extract_checked_tgs_session_key(
 }
 
 /// Extracts a session from the [TgsRep].
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip(tgs_rep))]
 pub fn extract_session_key_from_tgs_rep(
     tgs_rep: &TgsRep,
     session_key: &SecretSlice<u8>,
@@ -308,8 +308,6 @@ fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>) -> Result<En
         )
         .map_err(|e| Error::new(ErrorKind::DecryptFailure, format!("{e:?}")))?;
 
-    trace!(?enc_data, "Plain TgsRep::EncData");
-
     let enc_tgs_rep_part: EncTgsRepPart = picky_asn1_der::from_bytes(&enc_data)?;
 
     Ok(enc_tgs_rep_part.0)
@@ -320,7 +318,7 @@ fn decrypt_tgs_rep(tgs_rep: &TgsRep, session_key: &SecretSlice<u8>) -> Result<En
 /// More info in [RFC 4120 Receipt of KRB_AS_REP Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.1.5):
 ///
 /// > If any padata fields are present, they may be used to derive the proper secret key to decrypt the message.
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn extract_encryption_params_from_as_rep(as_rep: &AsRep) -> Result<(u8, String)> {
     extract_encryption_params_from_as_rep_with_salt(as_rep, "")
 }
@@ -426,7 +424,7 @@ pub fn extract_status_code_from_krb_priv_response(
 }
 
 /// Decrypt and decodes the encrypted part of the encoded [ApRep] message.
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", skip(ap_rep))]
 pub fn decrypt_ap_rep(
     ap_rep: &ApRep,
     session_key: &SecretSlice<u8>,
@@ -451,7 +449,7 @@ pub fn decrypt_ap_rep(
 }
 
 /// Extracts a sub-session key from the [EncApRepPart].
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn extract_sub_session_key_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Result<SecretSlice<u8>> {
     Ok(ap_rep_enc_part
         .0
@@ -469,7 +467,7 @@ pub fn extract_sub_session_key_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Re
 /// Extracts the encryption type of the sub-session key from the [EncApRepPart].
 ///
 /// The acceptor chooses its subkey, so the type can differ from the one of the session key.
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub(crate) fn extract_sub_session_key_type_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Result<CipherSuite> {
     let subkey = ap_rep_enc_part
         .0
@@ -482,7 +480,7 @@ pub(crate) fn extract_sub_session_key_type_from_ap_rep(ap_rep_enc_part: &EncApRe
 }
 
 /// Extracts a sequence number from the [EncApRepPart].
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn extract_seq_number_from_ap_rep(ap_rep_enc_part: &EncApRepPart) -> Result<u32> {
     let seq_number_bytes = ap_rep_enc_part
         .0
@@ -525,7 +523,7 @@ fn seq_number_from_integer_bytes(bytes: &[u8]) -> Option<u32> {
 /// * [3.2.1. Syntax](https://datatracker.ietf.org/doc/html/rfc2478#section-3.2.1): `responseToken` field;
 ///
 /// We use this oid to choose between the regular Kerberos 5 and Kerberos 5 User-to-User authentication.
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", skip_all)]
 pub fn extract_tgt_ticket_with_oid(mut resp_token: &[u8]) -> Result<Option<(Ticket, ObjectIdentifierAsn1)>> {
     if resp_token.is_empty() {
         return Ok(None);

@@ -273,8 +273,8 @@ fn initialize_negotiate_security_context_success() {
 #[cfg(not(miri))]
 #[test]
 fn initialize_security_context_w() {
-    const PASSWORD: &str = "password";
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    const PASSWORD: &str = "p4ssw0rd-9f2c";
+    let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret("password", PASSWORD.as_bytes());
 
     let mut pkg_name = "NTLM\0".encode_utf16().collect::<Vec<_>>();
@@ -506,8 +506,8 @@ fn initialize_security_context_w() {
 #[cfg(not(miri))]
 #[test]
 fn initialize_security_context_a() {
-    const PASSWORD: &str = "password";
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    const PASSWORD: &str = "p4ssw0rd-9f2c";
+    let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret("password", PASSWORD.as_bytes());
 
     let pkg_name = "NTLM\0";
@@ -1727,6 +1727,7 @@ mod kerberos_acceptor {
     };
 
     const SERVICE_KEY: [u8; 32] = [0x5a; 32];
+    const KDC_PROXY_TOKEN: &str = "made-up-kdc-proxy-token";
     const ISC_REQ_MUTUAL_AUTH: u32 = 0x2;
     const ISC_REQ_CONFIDENTIALITY: u32 = 0x10;
     const ISC_REQ_INTEGRITY: u32 = 0x1_0000;
@@ -1895,8 +1896,12 @@ mod kerberos_acceptor {
         // SAFETY: `serve_kdc_proxy` follows the callback contract and has no user data.
         unsafe { RustSspiSetHttpCallback(Some(serve_kdc_proxy), null_mut()) };
 
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("KDC proxy token", KDC_PROXY_TOKEN.as_bytes());
+        LogCapture::record_secret("service key", &SERVICE_KEY);
+
         let mut client_credentials = acquire(package, "alice", "EXAMPLE.COM", "password");
-        let mut kdc_url = wide("https://kdc.test/KdcProxy");
+        let mut kdc_url = wide(&format!("https://kdc.test/KdcProxy?token={KDC_PROXY_TOKEN}"));
         let kdc_url = SecPkgCredentialsKdcUrlW {
             kdc_url: kdc_url.as_mut_ptr(),
         };
@@ -1976,6 +1981,8 @@ mod kerberos_acceptor {
         }
         free_credentials_handle(&mut client_credentials);
         free_credentials_handle(&mut server_credentials);
+
+        capture.assert_no_secrets();
     }
 
     #[test]

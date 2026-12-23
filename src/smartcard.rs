@@ -503,6 +503,7 @@ mod tests {
     use secrecy::SecretSlice;
 
     use super::{SmartCard, ecdsa_signature_to_der};
+    use crate::log_capture::LogCapture;
     use crate::pk_init::SigningScheme;
 
     const EC_P256_PRIVATE_KEY: &str = include_str!("../test_assets/ec_p256.key");
@@ -544,6 +545,35 @@ mod tests {
         SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256)
             .verify(cert.public_key(), data, &signature)
             .expect("the signature must be valid");
+    }
+
+    // oracle: NIST SP 800-73-4 part 2, 3.2.1: the data of the VERIFY command is the padded PIN
+    #[test]
+    fn emulated_smart_card_does_not_trace_the_pin() {
+        const PIN: &[u8; 8] = b"86420975";
+
+        let certificate: Certificate = Cert::from_pem_str(EC_P256_CERTIFICATE).unwrap().into();
+        let mut scard = winscard::SmartCard::new(
+            "Reader 0".into(),
+            uuid::Uuid::new_v4(),
+            PIN.to_vec(),
+            picky_asn1_der::to_vec(&certificate).unwrap(),
+            PrivateKey::from_pem_str(EC_P256_PRIVATE_KEY).unwrap(),
+        )
+        .unwrap();
+
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("PIN", PIN);
+
+        let select = [
+            0x00, 0xA4, 0x04, 0x00, 0x09, 0xA0, 0x00, 0x00, 0x03, 0x08, 0x00, 0x00, 0x10, 0x00,
+        ];
+        scard.handle_command(&select).unwrap();
+        let verify = [&[0x00, 0x20, 0x00, 0x80, 0x08][..], PIN].concat();
+        let response = scard.handle_command(&verify).unwrap();
+        assert_eq!(Vec::from(response), [0x90, 0x00]);
+
+        capture.assert_no_secrets();
     }
 
     #[test]

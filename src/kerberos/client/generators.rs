@@ -402,7 +402,11 @@ pub struct GenerateTgsReqOptions<'a> {
     pub context_requirements: ClientRequestFlags,
 }
 
-#[instrument(level = "debug", ret)]
+#[instrument(
+    level = "debug",
+    skip_all,
+    fields(options.realm, options.service_principal, options.context_requirements),
+)]
 pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     let GenerateTgsReqOptions {
         realm,
@@ -671,7 +675,7 @@ pub struct GenerateAuthenticatorOptions<'a> {
 }
 
 /// Generated ApReq Authenticator.
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", skip_all)]
 pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Result<Authenticator> {
     generate_authenticator_at(options, OffsetDateTime::now_utc())
 }
@@ -816,11 +820,7 @@ pub fn generate_tgs_ap_req(
         ?encryption_type,
         "TGS AP_REQ authenticator encryption params",
     );
-    trace!(
-        plain = ?encoded_authenticator,
-        encrypted = ?encrypted_authenticator,
-        "TGS AP_REQ authenticator",
-    );
+    trace!(encrypted = ?encrypted_authenticator, "TGS AP_REQ authenticator");
 
     Ok(ApReq::from(ApReqInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -838,7 +838,7 @@ pub fn generate_tgs_ap_req(
     }))
 }
 
-#[instrument(level = "trace", ret, skip_all)]
+#[instrument(level = "trace", skip_all)]
 pub fn generate_ap_req(
     ticket: Ticket,
     session_key: &SecretSlice<u8>,
@@ -878,7 +878,7 @@ pub fn get_mech_list() -> MechTypeList {
     MechTypeList::from(vec![MechType::from(oids::ms_krb5()), MechType::from(oids::krb5())])
 }
 
-#[instrument(level = "trace", ret, skip_all)]
+#[instrument(level = "trace", skip_all)]
 pub fn generate_krb_priv_request(
     ticket: Ticket,
     session_key: &SecretSlice<u8>,
@@ -1175,23 +1175,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn krb_priv_request_does_not_trace_new_password_or_subkey() {
-        let new_password = b"hunter2-new-password";
-        let sub_key = vec![0xA5_u8; 32];
-        let session_key = SecretSlice::from(vec![0x5A_u8; 32]);
+    const TICKET_CIPHER: [u8; 16] = [0x11; 16];
 
-        let ticket = Ticket::from(TicketInner {
+    fn ticket() -> Ticket {
+        Ticket::from(TicketInner {
             tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
             realm: ExplicitContextTag1::from(krb_string("EXAMPLE.COM")),
             sname: ExplicitContextTag2::from(principal()),
             enc_part: ExplicitContextTag3::from(EncryptedData {
                 etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
                 kvno: Optional::from(None),
-                cipher: ExplicitContextTag2::from(OctetStringAsn1::from(vec![0x11; 16])),
+                cipher: ExplicitContextTag2::from(OctetStringAsn1::from(TICKET_CIPHER.to_vec())),
             }),
-        });
-        let authenticator = Authenticator::from(AuthenticatorInner {
+        })
+    }
+
+    fn authenticator(sub_key: &[u8]) -> Authenticator {
+        Authenticator::from(AuthenticatorInner {
             authenticator_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
             crealm: ExplicitContextTag1::from(krb_string("EXAMPLE.COM")),
             cname: ExplicitContextTag2::from(principal()),
@@ -1202,22 +1202,36 @@ mod tests {
             ))),
             subkey: Optional::from(Some(ExplicitContextTag6::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
-                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(sub_key.clone())),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(sub_key.to_vec())),
             }))),
             seq_number: Optional::from(None),
             authorization_data: Optional::from(None),
-        });
-        let enc_params = EncryptionParams {
+        })
+    }
+
+    fn aes256_params() -> EncryptionParams {
+        EncryptionParams {
             encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),
             ..EncryptionParams::default_for_client()
-        };
+        }
+    }
+
+    #[test]
+    fn krb_priv_request_does_not_trace_new_password_or_subkey() {
+        let new_password = b"hunter2-new-password";
+        let sub_key = vec![0xA5_u8; 32];
+        let session_key = SecretSlice::from(vec![0x5A_u8; 32]);
+
+        let authenticator = authenticator(&sub_key);
+        let enc_params = aes256_params();
 
         let capture = LogCapture::start(tracing::Level::TRACE);
         LogCapture::record_secret("new password", new_password);
         LogCapture::record_secret("sub-session key", &sub_key);
+        LogCapture::record_secret("ticket", &TICKET_CIPHER);
 
         generate_krb_priv_request(
-            ticket,
+            ticket(),
             &session_key,
             new_password,
             &authenticator,
@@ -1226,6 +1240,30 @@ mod tests {
             "HOST",
         )
         .expect("generate KRB_PRIV request");
+
+        capture.assert_no_secrets();
+    }
+
+    #[test]
+    fn tgs_req_does_not_trace_tickets_or_subkey() {
+        let sub_key = [0xA5; 32];
+        let mut authenticator = authenticator(&sub_key);
+
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("sub-session key", &sub_key);
+        LogCapture::record_secret("ticket", &TICKET_CIPHER);
+
+        generate_tgs_req(GenerateTgsReqOptions {
+            realm: "EXAMPLE.COM",
+            service_principal: "HOST/server.example.com",
+            session_key: &SecretSlice::from(vec![0x5A; 32]),
+            ticket: ticket(),
+            authenticator: &mut authenticator,
+            additional_tickets: Some(vec![ticket()]),
+            enc_params: &aes256_params(),
+            context_requirements: ClientRequestFlags::empty(),
+        })
+        .expect("generate TGS_REQ");
 
         capture.assert_no_secrets();
     }

@@ -4,6 +4,8 @@ mod acceptor_as_exchange;
 mod context_validator;
 mod iakerb;
 pub(super) mod kdc;
+#[cfg(feature = "network_client")]
+mod kdc_proxy_url;
 pub(super) mod network_client;
 pub(super) mod service_names;
 
@@ -311,7 +313,7 @@ fn kerberos_auth() {
         target_service_name,
     } = init_krb_environment();
 
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret(
         "password",
         credentials
@@ -424,7 +426,7 @@ fn kerberos_auth_with_environment_and_kdc(environment: KrbEnvironment, configure
         target_service_name,
     } = environment;
 
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret(
         "password",
         credentials

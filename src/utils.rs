@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd, Resize};
 use picky_krb::crypto::CipherSuite;
@@ -5,9 +7,34 @@ use rand::rngs::StdRng;
 use rand_core::Rng as _;
 
 use secrecy::SecretSlice;
+use url::Url;
 
 use crate::kerberos::EncryptionParams;
 use crate::{BufferType, Error, ErrorKind, Result, SecurityBufferFlags, SecurityBufferRef};
+
+/// The scheme, host and port of a URL.
+///
+/// The path and the query of a KDC proxy URL can hold a credential, and so can its user information.
+/// A log, an error or a `Debug` output must use this wrapper instead of the URL.
+pub(crate) struct UrlHost<'a>(pub(crate) &'a Url);
+
+impl fmt::Display for UrlHost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}", self.0.scheme(), self.0.host_str().unwrap_or_default())?;
+
+        if let Some(port) = self.0.port() {
+            write!(f, ":{port}")?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Debug for UrlHost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
 
 /// Writes an error and its full source chain to `w`, separated by `": "`.
 ///
@@ -15,7 +42,7 @@ use crate::{BufferType, Error, ErrorKind, Result, SecurityBufferFlags, SecurityB
 /// (tracking issue: <https://github.com/rust-lang/rust/issues/90272>), at which
 /// point callers can be migrated to `format!("{:#}", std::error::Report::new(e))`.
 #[cfg(feature = "network_client")]
-pub(crate) fn write_error_chain(w: &mut impl std::fmt::Write, e: &dyn std::error::Error) -> std::fmt::Result {
+pub(crate) fn write_error_chain(w: &mut impl fmt::Write, e: &dyn std::error::Error) -> fmt::Result {
     write!(w, "{e}")?;
     let mut source = e.source();
     while let Some(s) = source {

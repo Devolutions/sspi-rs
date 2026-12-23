@@ -14,7 +14,7 @@ use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryp
 const CLIENT_COMPUTER_NAME: &str = "DESKTOP-IHPPQ95.example.com";
 
 fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mic_expected: bool) {
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    let capture = LogCapture::start(tracing::Level::TRACE);
     if !password.is_empty() {
         LogCapture::record_secret("password", password.as_bytes());
     }

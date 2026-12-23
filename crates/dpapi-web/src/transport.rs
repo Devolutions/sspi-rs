@@ -77,12 +77,12 @@ impl WasmTransport {
     ) -> Result<FuturesStream<ErasedReadWrite>, Error> {
         proxy.path_segments_mut().unwrap().extend([session_id.to_string()]);
 
-        // The token goes only into the URL that opens the connection, so `proxy` is safe to log.
         let mut ws_url = proxy.clone();
         ws_url
             .query_pairs_mut()
             .append_pair("token", session_token.expose_secret());
 
+        let proxy_host = proxy.host_str().unwrap_or_default();
         let ws = WebSocket::open(ws_url.as_str()).map_err(Error::other)?;
 
         // NOTE: ideally, when the WebSocket can’t be opened, the above call should fail with details on why is that
@@ -98,11 +98,11 @@ impl WasmTransport {
                     ));
                 }
                 websocket::State::Connecting => {
-                    trace!("WebSocket is connecting to proxy at {proxy}...");
+                    trace!(proxy_host, "WebSocket is connecting");
                     gloo_timers::future::sleep(Duration::from_millis(50)).await;
                 }
                 websocket::State::Open => {
-                    debug!("WebSocket connected to {proxy} with success");
+                    debug!(proxy_host, "WebSocket connected");
                     break;
                 }
             }

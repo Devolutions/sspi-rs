@@ -12,8 +12,9 @@ mod tests;
 pub(crate) mod utils;
 
 use std::collections::{HashMap, HashSet};
-use std::mem;
+use std::ops::{Deref, DerefMut};
 use std::sync::LazyLock;
+use std::{fmt, mem};
 
 use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, OctetStringAsn1, Optional};
@@ -49,7 +50,7 @@ use crate::pk_init::KeyAgreement;
 #[doc(no_inline)]
 pub use crate::rcg as remote_guard;
 use crate::security_buffer::BufferSummaryExt as _;
-use crate::utils::{extract_encrypted_data, get_encryption_key, save_decrypted_data};
+use crate::utils::{UrlHost, extract_encrypted_data, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, BufferType, ContextNames, ContextSizes,
     CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind, PACKAGE_ID_NONE,
@@ -99,12 +100,50 @@ pub enum KerberosState {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+/// The KDC that last answered for each realm, keyed by the upper-cased realm name.
+#[derive(Clone, Default)]
+pub(crate) struct KdcCache(HashMap<String, Url>);
+
+impl Deref for KdcCache {
+    type Target = HashMap<String, Url>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for KdcCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for KdcCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(realm, url)| (realm, UrlHost(url))))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct DiscoveredKdcs {
     /// INVARIANT: The home realm starts as the discovery realm and changes only after a validated AS reply.
     realm: String,
     /// INVARIANT: Only untried candidates remain; an empty list permits fresh discovery.
     remaining_urls: Vec<Url>,
+}
+
+impl fmt::Debug for DiscoveredKdcs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredKdcs")
+            .field("realm", &self.realm)
+            .field(
+                "remaining_urls",
+                &self.remaining_urls.iter().map(UrlHost).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,10 +170,8 @@ pub struct Kerberos {
     pub(crate) iakerb_gss_transcript: Vec<u8>,
     /// Remote Credential Guard state. `None` unless Remote Credential Guard was explicitly enabled.
     pub(crate) remote_guard: Option<Box<rcg::RemoteGuardState>>,
-    /// KDC that last answered for a realm, keyed by the upper-cased realm name.
-    ///
     /// Reused for the following messages of the same authentication and re-resolved only when it stops answering.
-    pub(crate) kdc_cache: HashMap<String, Url>,
+    pub(crate) kdc_cache: KdcCache,
     discovered_kdcs: Option<DiscoveredKdcs>,
 }
 
@@ -182,7 +219,7 @@ impl Kerberos {
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
-            kdc_cache: HashMap::new(),
+            kdc_cache: KdcCache::default(),
             discovered_kdcs: None,
         })
     }
@@ -209,7 +246,7 @@ impl Kerberos {
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
-            kdc_cache: HashMap::new(),
+            kdc_cache: KdcCache::default(),
             discovered_kdcs: None,
         })
     }
@@ -269,7 +306,6 @@ impl Kerberos {
         self.seq_number
     }
 
-    #[instrument(level = "debug", ret, skip(self))]
     pub fn get_kdc(&self) -> Option<(String, Url)> {
         match &self.config.kdc_resolution {
             KdcResolution::IAKerb => None,
@@ -335,7 +371,7 @@ impl Kerberos {
             match self.send_to(yield_point, realm, pinned.clone(), data).await {
                 Ok(response) => return Ok(response),
                 Err(error) => {
-                    warn!(kdc = %pinned, %error, realm, "Pinned KDC failed; re-resolving candidates");
+                    warn!(kdc = %UrlHost(&pinned), %error, realm, "Pinned KDC failed; re-resolving candidates");
                     self.kdc_cache.remove(&cache_key);
                     failed.insert(pinned);
                     last_error = Some(error);
@@ -378,7 +414,7 @@ impl Kerberos {
                     }
                     Err(error) => {
                         warn!(
-                            kdc = %kdc_url,
+                            kdc = %UrlHost(&kdc_url),
                             %error,
                             candidate = index + 1,
                             candidate_count,
@@ -1148,7 +1184,6 @@ fn select_kdc_urls(
 
 #[cfg(any(feature = "__test-data", test))]
 pub mod test_data {
-    use std::collections::HashMap;
     use std::time::Duration;
 
     use picky_asn1::restricted_string::IA5String;
@@ -1161,7 +1196,7 @@ pub mod test_data {
 
     use secrecy::SecretBox;
 
-    use super::{EncryptionParams, KerberosConfig, KerberosState};
+    use super::{EncryptionParams, KdcCache, KerberosConfig, KerberosState};
     use crate::kerberos::ServerProperties;
     use crate::kerberos::config::KdcResolution;
     use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Utf16String, ZeroizedUtf16String};
@@ -1216,7 +1251,7 @@ pub mod test_data {
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
-            kdc_cache: HashMap::new(),
+            kdc_cache: KdcCache::default(),
             discovered_kdcs: None,
         }
     }
@@ -1267,7 +1302,7 @@ pub mod test_data {
             iakerb_cookie: None,
             iakerb_gss_transcript: Vec::new(),
             remote_guard: None,
-            kdc_cache: HashMap::new(),
+            kdc_cache: KdcCache::default(),
             discovered_kdcs: None,
         }
     }

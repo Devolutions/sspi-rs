@@ -64,7 +64,7 @@ fn run_credssp(
     auth_identity: &AuthIdentity,
     network_client: &mut dyn NetworkClient,
 ) {
-    let capture = LogCapture::start(tracing::Level::DEBUG);
+    let capture = LogCapture::start(tracing::Level::TRACE);
     LogCapture::record_secret("password", auth_identity.password.expose_secret().as_bytes());
 
     let mut ts_request = TsRequest::default();

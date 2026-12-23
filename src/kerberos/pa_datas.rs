@@ -144,7 +144,7 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
 }
 
 impl AsRepSessionKeyExtractor<'_> {
-    #[instrument(level = "trace", ret, skip(self))]
+    #[instrument(level = "trace", ret, skip_all)]
     pub(super) fn session_key(&mut self, as_rep: &AsRep) -> Result<(SessionKey, KerberosStringAsn1)> {
         match self {
             AsRepSessionKeyExtractor::AuthIdentity {

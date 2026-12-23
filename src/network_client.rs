@@ -290,6 +290,8 @@ pub mod reqwest_network_client {
                 .post(url.clone())
                 .body(data.to_vec())
                 .send()
+                // The URL can hold a credential, and the error prints all of it.
+                .map_err(reqwest::Error::without_url)
                 .map_err(|err| match err {
                     err if err.to_string().to_lowercase().contains("certificate") => Error::new(
                         ErrorKind::CertificateUnknown,
@@ -301,7 +303,12 @@ pub mod reqwest_network_client {
                     ),
                 })?
                 .error_for_status()
-                .map_err(|err| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("KDC Proxy: {err}")))?;
+                .map_err(|err| {
+                    Error::new(
+                        ErrorKind::NoAuthenticatingAuthority,
+                        format!("KDC Proxy: {}", err.without_url()),
+                    )
+                })?;
 
             read_proxy_reply(response)
         }
