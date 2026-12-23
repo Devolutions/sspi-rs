@@ -92,7 +92,7 @@ dpapi-native-transport = { version = "0.1.0", path = "crates/dpapi-native-transp
 default = ["aws-lc-rs"]
 
 # Enable reqwest for HTTP requests.
-network_client = ["dep:reqwest", "dep:portpicker", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "__rustls-used"]
+network_client = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "__rustls-used"]
 # KDC discovery by querying DNS records.
 dns_resolver = ["dep:hickory-resolver", "dep:hickory-proto","dep:tokio"]
 # TSSSP should be used only on Windows as a native CredSSP replacement.
@@ -150,7 +150,6 @@ oid = "0.2"
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 hickory-resolver = { version = "0.25", optional = true }
 hickory-proto = { version = "0.25", optional = true }
-portpicker = { version = "0.1", optional = true }
 rustls = { version = "0.23.48", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 async-recursion = "1.1"
