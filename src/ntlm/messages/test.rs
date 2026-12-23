@@ -130,6 +130,11 @@ pub(crate) static TEST_CREDENTIALS: LazyLock<AuthIdentityBuffers> = LazyLock::ne
     .into()
 });
 
+/// `NTLMv2_CLIENT_CHALLENGE` with a zero timestamp. `target_info` includes the four reserved bytes at the end.
+pub(crate) fn client_blob(target_info: &[u8], client_challenge: &[u8]) -> Vec<u8> {
+    [&[1, 1], [0; 14].as_slice(), client_challenge, &[0; 4], target_info].concat()
+}
+
 /// `NTProofStr` that the server recomputes for [`TEST_CREDENTIALS`] when the challenge message
 /// has an all-zero server challenge and the authenticate message carries a zero client blob timestamp.
 pub(crate) fn nt_proof_for_zeroed_challenge(target_info: &[u8], client_challenge: &[u8]) -> [u8; HASH_SIZE] {

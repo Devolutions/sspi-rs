@@ -43,9 +43,9 @@ use super::FILETIME_UNIX_EPOCH_OFFSET_SECONDS;
 use super::session::RemoteGuardSession;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 
-use super::wrap::constant_time_eq;
-use crate::crypto::{compute_hmac_md5, compute_md4};
+use crate::crypto::{compute_hmac_md5, compute_md4, constant_time_eq};
 use crate::ntlm::NTLM_HASH_PREFIX;
+use crate::ntlm::uppercase::uppercase_name;
 use crate::{CredentialsBuffers, Error, ErrorKind, Utf16String, Utf16StringExt};
 
 /// Name of the security package in the NTLM `TSRemoteGuardPackageCred` (MS-CSSP 2.2.1.2.3.1).
@@ -171,8 +171,8 @@ impl NtlmCredential {
 
         Self {
             nt_owf,
-            user: user.to_uppercase(),
-            domain: domain.to_uppercase(),
+            user: uppercase_name(user),
+            domain: uppercase_name(domain),
             handle,
         }
     }
@@ -210,7 +210,7 @@ impl NtlmCredential {
     }
 
     fn check_names(&self, user: &Utf16String, domain: &Utf16String) -> crate::Result<()> {
-        if user.to_uppercase() != self.user || domain.to_uppercase() != self.domain {
+        if uppercase_name(user) != self.user || uppercase_name(domain) != self.domain {
             return Err(Error::new(
                 ErrorKind::LogonDenied,
                 "the NTLM request names do not match the remote credential guard identity",
@@ -419,7 +419,7 @@ pub(super) fn compute_ntlm3_response(
     client_challenge: &[u8; CHALLENGE_LEN],
     time: u64,
 ) -> crate::Result<Ntlm3ChallengeResponse> {
-    let mut user_and_domain = Zeroizing::new(user.to_uppercase().to_bytes_le());
+    let mut user_and_domain = Zeroizing::new(uppercase_name(user).to_bytes_le());
     user_and_domain.extend_from_slice(domain.as_bytes_le());
     let response_key = Zeroizing::new(compute_hmac_md5(nt_owf, &user_and_domain)?);
 

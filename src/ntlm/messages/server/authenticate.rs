@@ -2,7 +2,7 @@ use std::io::{self, Read};
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use crate::crypto::compute_md5_channel_bindings_hash;
+use crate::crypto::{HASH_SIZE, compute_md5_channel_bindings_hash};
 use crate::ntlm::messages::av_pair::{AV_PAIR_CHANNEL_BINDINGS, AvPair, MsvAvFlags};
 use crate::ntlm::messages::computations::*;
 use crate::ntlm::messages::{MessageFields, MessageTypes, read_ntlm_header, try_read_version};
@@ -154,9 +154,8 @@ fn process_message_fields(
 
     let NtlmV2Response {
         nt_proof,
+        client_blob,
         target_info,
-        client_challenge,
-        timestamp,
     } = read_ntlm_v2_response(message_fields.nt_challenge_response.buffer.as_ref())?;
 
     let av_pairs = AvPair::buffer_to_av_pairs(target_info.as_ref())?;
@@ -180,9 +179,11 @@ fn process_message_fields(
         None
     };
 
+    // MS-NLMP 2.2.2.1: an all-zero hash is how a client says that it has no channel bindings.
     if let Some(AvPair::ChannelBindings(hash)) = av_pairs
         .iter()
         .find(|av_pair| av_pair.as_u16() == AV_PAIR_CHANNEL_BINDINGS)
+        && *hash != [0x00; HASH_SIZE]
         && let Some(channel_bindings) = channel_bindings.as_ref()
         && compute_md5_channel_bindings_hash(channel_bindings)? != *hash
     {
@@ -232,10 +233,8 @@ fn process_message_fields(
         AuthenticateMessage::new(
             authenticate_message,
             mic,
-            target_info,
-            client_challenge,
+            client_blob,
             nt_proof,
-            timestamp,
             encrypted_random_session_key,
         ),
         identity,

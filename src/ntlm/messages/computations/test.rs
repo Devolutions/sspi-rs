@@ -13,15 +13,25 @@ fn get_system_time_as_file_time_test_one_second_diff() {
     let expected = 1000 * 1000 * 10;
     let end_date = Date::from_calendar_date(1601, Month::January, 1)
         .unwrap()
-        .with_hms(0, 1, 2)
+        .with_hms(0, 0, 1)
         .unwrap()
         .assume_utc();
     assert_eq!(convert_to_file_time(end_date).unwrap(), expected);
 }
 
+// oracle: spec MS-NLMP §2.2.2.7 (TimeStamp counts from midnight of January 1, 1601),
+// and the well-known FILETIME of the Unix epoch
+#[test]
+fn file_time_of_the_unix_epoch() {
+    assert_eq!(
+        convert_to_file_time(OffsetDateTime::UNIX_EPOCH).unwrap(),
+        116_444_736_000_000_000
+    );
+}
+
 #[test]
 fn get_system_time_as_file_time_test_start_date_is_bigger_than_end_date() {
-    let end_date = Date::from_calendar_date(1601, Month::January, 1)
+    let end_date = Date::from_calendar_date(1600, Month::December, 31)
         .unwrap()
         .midnight()
         .assume_utc();
@@ -573,6 +583,36 @@ fn malformed_av_pairs_are_an_invalid_token() {
         let err = get_authenticate_target_info(list, None, None, false).unwrap_err();
         assert_eq!(err.error_type, crate::ErrorKind::InvalidToken);
         let err = get_challenge_timestamp_from_response(list).unwrap_err();
+        assert_eq!(err.error_type, crate::ErrorKind::InvalidToken);
+    }
+}
+
+// oracle: spec MS-NLMP §3.3.2 (NTOWFv2), with the capitals of `RtlUpcaseUnicodeChar` written out
+#[test]
+fn compute_ntlm_v2_hash_uses_the_capitals_of_windows() {
+    let nt_hash = compute_md4(&Utf16String::from("Password").to_bytes_le());
+
+    for (user, capitals) in [("straße", "STRAßE"), ("νίκος", "ΝΊΚΟς"), ("გა", "გა"), ("René", "RENÉ")]
+    {
+        let identity = AuthIdentityBuffers::new(user.into(), "Domain".into(), "Password".into());
+        let expected =
+            compute_hmac_md5(&nt_hash, &Utf16String::from(format!("{capitals}Domain")).to_bytes_le()).unwrap();
+
+        assert_eq!(compute_ntlm_v2_hash(&identity).unwrap(), expected, "{user}");
+    }
+}
+
+// oracle: spec MS-NLMP §2.2.2.7 (RespType and HiRespType MUST be 1)
+#[test]
+fn read_ntlm_v2_response_fails_with_another_version() {
+    let response = [[0; 16].as_slice(), &client_blob(&[0; 8], &CLIENT_CHALLENGE)].concat();
+    read_ntlm_v2_response(&response).unwrap();
+
+    for offset in [16, 17] {
+        let mut response = response.clone();
+        response[offset] = 2;
+
+        let err = read_ntlm_v2_response(&response).err().unwrap();
         assert_eq!(err.error_type, crate::ErrorKind::InvalidToken);
     }
 }

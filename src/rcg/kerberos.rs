@@ -40,7 +40,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use super::key_store::KeyRole;
 use super::session::RemoteGuardSession;
 use super::{FILETIME_UNIX_EPOCH_OFFSET_SECONDS, aes_cipher_suite, etype_of, integer_to_i32, wrap};
-use crate::crypto::compute_md5;
+use crate::crypto::{compute_md5, constant_time_eq};
 use crate::kerberos::{KERBEROS_VERSION, TGT_SERVICE_NAME};
 use secrecy::{ExposeSecret, SecretSlice};
 
@@ -241,7 +241,7 @@ impl ServerSubkeys {
     fn find(&self, cipher_suite: &CipherSuite, key: &[u8]) -> Option<&ServerSubkey> {
         let mut found = None;
         for entry in &self.entries {
-            if wrap::constant_time_eq(entry.key.expose_secret(), key) && found.is_none() {
+            if constant_time_eq(entry.key.expose_secret(), key) && found.is_none() {
                 found = Some(entry);
             }
         }

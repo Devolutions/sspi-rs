@@ -14,6 +14,17 @@ pub(crate) const HASH_SIZE: usize = 16;
 
 const SHA256_SIZE: usize = 32;
 
+/// Compares two byte strings without data-dependent early exits.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+
+    std::hint::black_box(diff) == 0
+}
+
 pub(crate) fn compute_md4(data: &[u8]) -> [u8; HASH_SIZE] {
     use md4::Digest as _;
 
@@ -91,4 +102,16 @@ pub(crate) fn compute_hmac_md5(key: &[u8], input: &[u8]) -> io::Result<[u8; HASH
     result.clone_from_slice(&mac.finalize().into_bytes());
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_compares_lengths_and_content() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+    }
 }

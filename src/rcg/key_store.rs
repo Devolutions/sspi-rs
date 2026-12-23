@@ -19,7 +19,8 @@ use picky_krb::crypto::CipherSuite;
 use rand::rngs::StdRng;
 use rand_core::Rng as _;
 
-use super::wrap::{aes_size, constant_time_eq};
+use super::wrap::aes_size;
+use crate::crypto::constant_time_eq;
 use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::{Error, ErrorKind};

@@ -14,6 +14,7 @@ use crate::crypto::{HASH_SIZE, compute_hmac_md5, compute_md4, compute_md5, compu
 use crate::ntlm::messages::av_pair::*;
 use secrecy::{ExposeSecret, SecretSlice};
 
+use crate::ntlm::uppercase::uppercase_name;
 use crate::ntlm::{
     AuthIdentityBuffers, CHALLENGE_SIZE, LM_CHALLENGE_RESPONSE_BUFFER_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE, NtlmNames,
 };
@@ -48,11 +49,11 @@ pub(super) static SINGLE_HOST_DATA: LazyLock<[u8; SINGLE_HOST_DATA_SIZE]> = Lazy
     result
 });
 
+/// Returns the number of 100-nanosecond intervals since January 1, 1601 (UTC).
 fn convert_to_file_time(end_date: OffsetDateTime) -> crate::Result<u64> {
     let start_date = time::Date::from_calendar_date(1601, time::Month::January, 1)
         .expect("hardcoded")
-        .with_hms(0, 1, 1)
-        .expect("hardcoded")
+        .midnight()
         .assume_utc();
 
     if start_date > end_date {
@@ -197,7 +198,7 @@ pub(super) fn compute_ntlm_v2_hash(identity: &AuthIdentityBuffers) -> crate::Res
             compute_md4(password_bytes)
         };
 
-        let mut user_uppercase_with_domain = identity.user.to_uppercase().to_bytes_le();
+        let mut user_uppercase_with_domain = uppercase_name(&identity.user).to_bytes_le();
         user_uppercase_with_domain.extend(identity.domain.as_bytes_le());
 
         Ok(compute_hmac_md5(&hmac_key, &user_uppercase_with_domain)?)
@@ -242,37 +243,52 @@ pub(super) fn compute_ntlm_v2_response(
     ntlm_v2_temp.write_u32::<LittleEndian>(0)?; // Reserved3 4 bytes
     ntlm_v2_temp.extend(target_info); // TargetInfo
 
-    let mut nt_proof_input = server_challenge.to_vec();
-    nt_proof_input.extend(ntlm_v2_temp.as_slice());
-    let nt_proof = compute_hmac_md5(ntlm_v2_hash, nt_proof_input.as_ref())?;
+    let (nt_proof, key_exchange_key) = compute_nt_proof(server_challenge, &ntlm_v2_temp, ntlm_v2_hash)?;
 
     let mut nt_challenge_response = nt_proof.to_vec();
     nt_challenge_response.append(ntlm_v2_temp.as_mut());
 
+    Ok((nt_challenge_response, key_exchange_key))
+}
+
+/// Computes `NTProofStr` and the key exchange key for the client blob (`temp` in MS-NLMP 3.3.2).
+pub(super) fn compute_nt_proof(
+    server_challenge: &[u8],
+    client_blob: &[u8],
+    ntlm_v2_hash: &[u8],
+) -> io::Result<([u8; HASH_SIZE], [u8; HASH_SIZE])> {
+    let nt_proof = compute_hmac_md5(ntlm_v2_hash, &[server_challenge, client_blob].concat())?;
     let key_exchange_key = compute_hmac_md5(ntlm_v2_hash, nt_proof.as_ref())?;
 
-    Ok((nt_challenge_response, key_exchange_key))
+    Ok((nt_proof, key_exchange_key))
 }
 
 /// Fields of a received NTLMv2 response that the server needs to verify it.
 pub(super) struct NtlmV2Response {
     pub(super) nt_proof: [u8; HASH_SIZE],
+    /// `NTLMv2_CLIENT_CHALLENGE` as the client sent it, which the proof covers.
+    pub(super) client_blob: Vec<u8>,
     pub(super) target_info: Vec<u8>,
-    pub(super) client_challenge: [u8; CHALLENGE_SIZE],
-    pub(super) timestamp: u64,
 }
 
-pub(super) fn read_ntlm_v2_response(mut challenge_response: &[u8]) -> io::Result<NtlmV2Response> {
+pub(super) fn read_ntlm_v2_response(mut challenge_response: &[u8]) -> crate::Result<NtlmV2Response> {
     let mut nt_proof = [0x00; HASH_SIZE];
     challenge_response.read_exact(nt_proof.as_mut())?;
-    let _resp_type = challenge_response.read_u8()?;
-    let _hi_resp_type = challenge_response.read_u8()?;
+    let client_blob = challenge_response.to_vec();
+    let resp_type = challenge_response.read_u8()?;
+    let hi_resp_type = challenge_response.read_u8()?;
+    if (resp_type, hi_resp_type) != (1, 1) {
+        return Err(crate::Error::new(
+            crate::ErrorKind::InvalidToken,
+            format!("unsupported version of the NTLMv2 response: {resp_type}, {hi_resp_type}"),
+        ));
+    }
+    // MS-NLMP 2.2.2.7: the reserved fields must be ignored on receipt.
     let _reserved1 = challenge_response.read_u16::<LittleEndian>()?;
     let _reserved2 = challenge_response.read_u32::<LittleEndian>()?;
-    let timestamp = challenge_response.read_u64::<LittleEndian>()?;
+    let _timestamp = challenge_response.read_u64::<LittleEndian>()?;
 
-    let mut client_challenge = [0x00; CHALLENGE_SIZE];
-    challenge_response.read_exact(client_challenge.as_mut())?;
+    let _client_challenge = challenge_response.read_u64::<LittleEndian>()?;
     let _reserved3 = challenge_response.read_u32::<LittleEndian>()?;
 
     let mut target_info = Vec::with_capacity(challenge_response.len());
@@ -280,9 +296,8 @@ pub(super) fn read_ntlm_v2_response(mut challenge_response: &[u8]) -> io::Result
 
     Ok(NtlmV2Response {
         nt_proof,
+        client_blob,
         target_info,
-        client_challenge,
-        timestamp,
     })
 }
 

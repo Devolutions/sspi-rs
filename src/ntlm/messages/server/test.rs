@@ -1,6 +1,8 @@
 use super::*;
 use crate::Utf16StringExt;
 use crate::auth_identity::AuthIdentityBuffers;
+use crate::crypto::compute_md5_channel_bindings_hash;
+use crate::ntlm::messages::computations::{compute_message_integrity_check, compute_nt_proof, compute_ntlm_v2_hash};
 use crate::ntlm::messages::test::*;
 use crate::ntlm::*;
 
@@ -631,10 +633,8 @@ fn complete_authenticate_does_not_fail_on_correct_mic() {
             ],
             64,
         )),
-        DOMAIN_TARGET_INFO.to_vec(),
-        DOMAIN_CLIENT_CHALLENGE,
+        client_blob(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
         nt_proof_for_zeroed_challenge(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
-        0,
         Some(DOMAIN_ENCRYPTED_SESSION_KEY),
     ));
 
@@ -664,10 +664,8 @@ fn complete_authenticate_fails_on_incorrect_challenge_message() {
             ],
             64,
         )),
-        DOMAIN_TARGET_INFO.to_vec(),
-        DOMAIN_CLIENT_CHALLENGE,
+        client_blob(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
         nt_proof_for_zeroed_challenge(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
-        0,
         Some(DOMAIN_ENCRYPTED_SESSION_KEY),
     ));
 
@@ -703,10 +701,8 @@ fn complete_authenticate_succeeds_with_correct_candidate_among_multiple() {
             ],
             64,
         )),
-        DOMAIN_TARGET_INFO.to_vec(),
-        DOMAIN_CLIENT_CHALLENGE,
+        client_blob(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
         nt_proof_for_zeroed_challenge(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
-        0,
         Some(DOMAIN_ENCRYPTED_SESSION_KEY),
     ));
 
@@ -747,10 +743,8 @@ fn complete_authenticate_fails_when_no_candidate_matches() {
             ],
             64,
         )),
-        DOMAIN_TARGET_INFO.to_vec(),
-        DOMAIN_CLIENT_CHALLENGE,
+        client_blob(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
         nt_proof_for_zeroed_challenge(&DOMAIN_TARGET_INFO, &DOMAIN_CLIENT_CHALLENGE),
-        0,
         Some(DOMAIN_ENCRYPTED_SESSION_KEY),
     ));
 
@@ -789,10 +783,8 @@ fn context_with_micless_authenticate(nt_proof: [u8; HASH_SIZE]) -> Ntlm {
     context.authenticate_message = Some(AuthenticateMessage::new(
         vec![0x07, 0x08, 0x09],
         None,
-        SPEC_TARGET_INFO.to_vec(),
-        SPEC_CLIENT_CHALLENGE,
+        client_blob(&SPEC_TARGET_INFO, &SPEC_CLIENT_CHALLENGE),
         nt_proof,
-        0,
         None,
     ));
 
@@ -856,7 +848,8 @@ fn complete_authenticate_accepts_client_blob_timestamp_that_differs_from_challen
 #[test]
 fn complete_authenticate_rejects_altered_client_blob_timestamp() {
     let mut context = context_with_micless_authenticate(SPEC_NT_PROOF);
-    context.authenticate_message.as_mut().unwrap().timestamp = 1;
+    // Time is at 8, after the versions and the first two reserved fields.
+    context.authenticate_message.as_mut().unwrap().client_blob[8] = 1;
 
     let err = complete_authenticate(&mut context).unwrap_err();
 
@@ -970,4 +963,113 @@ fn read_authenticate_fails_with_a_repeated_av_pair() {
     let err = read_authenticate(&mut server, authenticate.as_slice()).unwrap_err();
 
     assert_eq!(err.error_type, ErrorKind::InvalidToken);
+}
+
+/// Lets `alter` change the client blob in `authenticate`, then computes the proof and the MIC again, as a client that
+/// sent this blob would.
+fn authenticate_with_altered_blob(server: &Ntlm, authenticate: &mut [u8], alter: impl FnOnce(&mut [u8])) {
+    // NtChallengeResponseFields are at 20: length, maximum length and offset.
+    let length = usize::from(u16::from_le_bytes([authenticate[20], authenticate[21]]));
+    let start = usize::try_from(u32::from_le_bytes(authenticate[24..28].try_into().unwrap())).unwrap();
+    let blob = start + HASH_SIZE..start + length;
+    alter(&mut authenticate[blob.clone()]);
+
+    let challenge = server.challenge_message.as_ref().unwrap();
+    let hash = compute_ntlm_v2_hash(&TEST_CREDENTIALS).unwrap();
+    let old_key = compute_hmac_md5(&hash, &authenticate[start..start + HASH_SIZE]).unwrap();
+    let (nt_proof, new_key) = compute_nt_proof(&challenge.server_challenge, &authenticate[blob], &hash).unwrap();
+    authenticate[start..start + HASH_SIZE].copy_from_slice(&nt_proof);
+
+    // EncryptedRandomSessionKeyFields are at 52.
+    let key_start = usize::try_from(u32::from_le_bytes(authenticate[56..60].try_into().unwrap())).unwrap();
+    let key = key_start..key_start + 16;
+    let session_key = Rc4::new(&old_key).process(&authenticate[key.clone()]);
+    authenticate[key].copy_from_slice(&Rc4::new(&new_key).process(&session_key));
+
+    let mic = AUTHENTICATE_OFFSET;
+    authenticate[mic..mic + MESSAGE_INTEGRITY_CHECK_SIZE].fill(0);
+    let value = compute_message_integrity_check(
+        &server.negotiate_message.as_ref().unwrap().message,
+        &challenge.message,
+        authenticate,
+        &session_key,
+    )
+    .unwrap();
+    authenticate[mic..mic + MESSAGE_INTEGRITY_CHECK_SIZE].copy_from_slice(&value);
+}
+
+// oracle: spec MS-NLMP §2.2.2.7 (the reserved fields MUST be ignored on receipt) and §3.3.2 (the proof covers them)
+#[test]
+fn authentication_succeeds_with_reserved_fields_that_are_not_zero() {
+    for reserved in [2..4, 4..8, 24..28] {
+        let (mut server, mut authenticate) = server_context_and_authenticate_token_from_client();
+        authenticate_with_altered_blob(&server, &mut authenticate, |blob| blob[reserved].fill(0xa5));
+
+        read_authenticate(&mut server, authenticate.as_slice()).unwrap();
+        complete_authenticate(&mut server).unwrap();
+
+        assert_eq!(server.state, NtlmState::Final);
+    }
+}
+
+// oracle: spec MS-NLMP §3.3.2 (the proof covers every byte of the client blob)
+#[test]
+fn authentication_fails_when_a_reserved_field_is_altered() {
+    let (mut server, mut authenticate) = server_context_and_authenticate_token_from_client();
+    let start = usize::try_from(u32::from_le_bytes(authenticate[24..28].try_into().unwrap())).unwrap();
+    authenticate[start + HASH_SIZE + 2] = 1;
+
+    read_authenticate(&mut server, authenticate.as_slice()).unwrap();
+    let err = complete_authenticate(&mut server).unwrap_err();
+
+    assert_eq!(err.error_type, ErrorKind::LogonDenied);
+}
+
+/// Has a client that sends `hash` in `MsvAvChannelBindings` authenticate to a server that has channel bindings.
+fn authenticate_with_channel_bindings_hash(hash: impl FnOnce([u8; HASH_SIZE]) -> [u8; HASH_SIZE]) -> crate::Result<()> {
+    let bindings = ChannelBindings {
+        initiator_addr_type: 0,
+        initiator: Vec::new(),
+        acceptor_addr_type: 0,
+        acceptor: Vec::new(),
+        application_data: b"tls-server-end-point:made-up".to_vec(),
+    };
+    let hash = hash(compute_md5_channel_bindings_hash(&bindings)?);
+    let mut pair = vec![0x0a, 0x00, 0x10, 0x00];
+    pair.extend_from_slice(&hash);
+
+    let (mut server, mut authenticate) = server_context_and_authenticate_token_from_client();
+    server.channel_bindings = Some(bindings);
+    // The four empty names and the timestamp come first. The names give their place to a pair of the same length.
+    let names = [2, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0];
+    authenticate_with_altered_blob(&server, &mut authenticate, |blob| {
+        assert_eq!(blob[28..44], names);
+        // Without the 4 reserved bytes at the end: the pair is 4 bytes longer than the names.
+        let end = blob.len();
+        blob.copy_within(44..end - 4, 48);
+        blob[28..48].copy_from_slice(&pair);
+    });
+
+    read_authenticate(&mut server, authenticate.as_slice())?;
+    complete_authenticate(&mut server)?;
+
+    Ok(())
+}
+
+// oracle: spec MS-NLMP §2.2.2.1 (an all-zero hash indicates the absence of channel bindings)
+#[test]
+fn zero_channel_bindings_hash_means_that_there_are_none() {
+    authenticate_with_channel_bindings_hash(|_| [0; HASH_SIZE]).unwrap();
+}
+
+#[test]
+fn channel_bindings_hash_is_compared_with_that_of_the_server() {
+    authenticate_with_channel_bindings_hash(|hash| hash).unwrap();
+
+    let err = authenticate_with_channel_bindings_hash(|mut hash| {
+        hash[15] ^= 1;
+        hash
+    })
+    .unwrap_err();
+    assert_eq!(err.error_type, ErrorKind::BadBindings);
 }

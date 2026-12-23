@@ -13,6 +13,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::crypto::aes::{AES_BLOCK_SIZE, AES_MAC_SIZE, AesSize, checksum_sha_aes};
 use zeroize::Zeroizing;
 
+use crate::crypto::constant_time_eq;
 use crate::{Error, ErrorKind};
 
 const WRAP_TOKEN_ID: [u8; 2] = [0x05, 0x04];
@@ -113,17 +114,6 @@ fn check_sequence_number(seq_number: u64) -> crate::Result<()> {
     }
 
     Ok(())
-}
-
-/// Compares two byte strings without data-dependent early exits.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-
-    std::hint::black_box(diff) == 0
 }
 
 /// Produces a sealed wrap token (RFC 4121 [4.2.4 Encryption and Checksum Operations]).
@@ -538,12 +528,5 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_type, ErrorKind::MessageAltered);
-    }
-
-    #[test]
-    fn constant_time_eq_compares_lengths_and_content() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 }

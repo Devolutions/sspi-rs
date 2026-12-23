@@ -127,9 +127,9 @@ pub(crate) fn write_authenticate(
         ntlm_v2_hash.as_ref(),
         challenge_message.timestamp,
     )?;
-    let nt_proof = nt_challenge_response
-        .first_chunk::<HASH_SIZE>()
-        .copied()
+    let (nt_proof, client_blob) = nt_challenge_response
+        .split_first_chunk::<HASH_SIZE>()
+        .map(|(nt_proof, client_blob)| (*nt_proof, client_blob.to_vec()))
         .expect("NTLMv2 response starts with the NT proof");
     context.flags = get_flags(context, credentials);
 
@@ -189,10 +189,8 @@ pub(crate) fn write_authenticate(
     context.authenticate_message = Some(AuthenticateMessage::new(
         message,
         Some(mic),
-        target_info,
-        client_challenge,
+        client_blob,
         nt_proof,
-        challenge_message.timestamp,
         Some(encrypted_session_key),
     ));
     context.state = NtlmState::Final;

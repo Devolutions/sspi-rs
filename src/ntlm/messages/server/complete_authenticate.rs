@@ -3,7 +3,7 @@ use tracing::debug;
 
 use crate::SecurityStatus;
 use crate::auth_identity::AuthIdentityBuffers;
-use crate::crypto::{HASH_SIZE, Rc4};
+use crate::crypto::{HASH_SIZE, Rc4, constant_time_eq};
 use crate::ntlm::messages::computations::*;
 use crate::ntlm::messages::{CLIENT_SEAL_MAGIC, CLIENT_SIGN_MAGIC, SERVER_SEAL_MAGIC, SERVER_SIGN_MAGIC};
 use crate::ntlm::{MESSAGE_INTEGRITY_CHECK_SIZE, Mic, NegotiateFlags, Ntlm, NtlmState, SESSION_KEY_SIZE};
@@ -62,16 +62,14 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
                 continue;
             }
         };
-        let (nt_challenge_response, key_exchange_key) = match compute_ntlm_v2_response(
-            authenticate_message.client_challenge.as_ref(),
+        let (nt_proof, key_exchange_key) = match compute_nt_proof(
             challenge_message.server_challenge.as_ref(),
-            authenticate_message.target_info.as_ref(),
+            authenticate_message.client_blob.as_ref(),
             ntlm_v2_hash.as_ref(),
-            authenticate_message.timestamp,
         ) {
             Ok(result) => result,
             Err(e) => {
-                debug!(?e, "candidate skipped: compute_ntlm_v2_response failed");
+                debug!(?e, "candidate skipped: compute_nt_proof failed");
                 continue;
             }
         };
@@ -79,7 +77,7 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
         // The MIC is optional, so it cannot be the only proof of the password:
         // a client may omit it, and nothing else would then tie the exchange to the credentials.
         // The NT proof is an HMAC keyed with the password-derived hash, so it must match for the candidate.
-        if nt_challenge_response.first_chunk::<HASH_SIZE>() != Some(&authenticate_message.nt_proof) {
+        if !constant_time_eq(&nt_proof, &authenticate_message.nt_proof) {
             debug!("candidate skipped: NT proof mismatch");
             continue;
         }
@@ -162,7 +160,7 @@ fn check_mic_correctness(
             exported_session_key,
         )?;
 
-        if mic.value != calculated_mic {
+        if !constant_time_eq(&mic.value, &calculated_mic) {
             return Err(crate::Error::new(
                 crate::ErrorKind::MessageAltered,
                 String::from("Message Integrity Check (MIC) verification failed!"),

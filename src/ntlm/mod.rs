@@ -3,6 +3,7 @@ pub mod hash;
 mod messages;
 #[cfg(test)]
 mod test;
+pub(crate) mod uppercase;
 
 use std::fmt::Debug;
 use std::io;
@@ -15,7 +16,7 @@ use messages::{client, server};
 
 pub use self::config::{NtlmConfig, NtlmNames};
 use super::channel_bindings::ChannelBindings;
-use crate::crypto::{HASH_SIZE, Rc4, compute_hmac_md5};
+use crate::crypto::{HASH_SIZE, Rc4, compute_hmac_md5, constant_time_eq};
 use crate::generator::{GeneratorAcceptSecurityContext, GeneratorInitSecurityContext};
 use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};
@@ -132,13 +133,10 @@ struct ChallengeMessage {
 struct AuthenticateMessage {
     message: Vec<u8>,
     mic: Option<Mic>,
-    target_info: Vec<u8>,
-    client_challenge: [u8; CHALLENGE_SIZE],
+    /// `NTLMv2_CLIENT_CHALLENGE` of the NTLMv2 response, byte for byte: the proof covers all of it.
+    client_blob: Vec<u8>,
     /// `NTProofStr` the peer sent (or computed, on the client side) in the NTLMv2 response.
     nt_proof: [u8; HASH_SIZE],
-    /// `Time` field of the NTLMv2 client blob.
-    /// The proof covers it, and a client may fill it from its own clock instead of the challenge's `MsvAvTimestamp`.
-    timestamp: u64,
     encrypted_random_session_key: Option<[u8; ENCRYPTED_RANDOM_SESSION_KEY_SIZE]>,
 }
 
@@ -518,7 +516,7 @@ impl Ntlm {
 
         let expected_signature = compute_signature(&checksum, sequence_number);
 
-        if signature != expected_signature.as_ref() {
+        if !constant_time_eq(signature, &expected_signature) {
             return Err(Error::new(
                 ErrorKind::MessageAltered,
                 "signature verification failed, something nasty is going on",
@@ -838,19 +836,15 @@ impl AuthenticateMessage {
     fn new(
         message: Vec<u8>,
         mic: Option<Mic>,
-        target_info: Vec<u8>,
-        client_challenge: [u8; CHALLENGE_SIZE],
+        client_blob: Vec<u8>,
         nt_proof: [u8; HASH_SIZE],
-        timestamp: u64,
         encrypted_random_session_key: Option<[u8; ENCRYPTED_RANDOM_SESSION_KEY_SIZE]>,
     ) -> Self {
         Self {
             message,
             mic,
-            target_info,
-            client_challenge,
+            client_blob,
             nt_proof,
-            timestamp,
             encrypted_random_session_key,
         }
     }
