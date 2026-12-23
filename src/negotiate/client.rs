@@ -45,6 +45,8 @@ pub(crate) async fn initialize_security_context<'a>(
         <Negotiate as SspiImpl>::CredentialsHandle,
     >,
 ) -> Result<InitializeSecurityContextResult> {
+    crate::utils::check_target_name(builder.target_name)?;
+
     if let Some(target_name) = &builder.target_name {
         negotiate.check_target_name_for_ntlm_downgrade(target_name);
     }

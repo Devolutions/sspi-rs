@@ -650,3 +650,25 @@ mod message_signature {
         assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
     }
 }
+
+#[test]
+fn initialize_security_context_refuses_target_name_with_null() {
+    let mut client = test_data::fake_client();
+    let mut credentials = None;
+    let mut output = [crate::SecurityBuffer::new(Vec::new(), crate::BufferType::Token)];
+    let mut builder = client
+        .initialize_security_context()
+        .with_credentials_handle(&mut credentials)
+        .with_context_requirements(crate::ClientRequestFlags::empty())
+        .with_target_data_representation(crate::DataRepresentation::Native)
+        .with_target_name("HTTP/a\0b")
+        .with_output(&mut output);
+
+    let error = crate::SspiImpl::initialize_security_context_impl(&mut client, &mut builder)
+        .unwrap()
+        .resolve_to_result()
+        .unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::InvalidParameter);
+    assert_eq!(error.description, "the target name contains a NULL character");
+}

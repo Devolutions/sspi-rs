@@ -295,6 +295,15 @@ mod final_token_without_mech_list_mic {
         credentials: &mut Option<CredentialsBuffers>,
         server_token: Option<Vec<u8>>,
     ) -> Result<SecurityStatus> {
+        step_to("ldap/dc.lab.test", negotiate, credentials, server_token)
+    }
+
+    fn step_to(
+        target_name: &str,
+        negotiate: &mut Negotiate,
+        credentials: &mut Option<CredentialsBuffers>,
+        server_token: Option<Vec<u8>>,
+    ) -> Result<SecurityStatus> {
         let mut input: Vec<_> = server_token
             .map(|token| SecurityBuffer::new(token, BufferType::Token))
             .into_iter()
@@ -305,7 +314,7 @@ mod final_token_without_mech_list_mic {
             .with_credentials_handle(credentials)
             .with_context_requirements(ClientRequestFlags::MUTUAL_AUTH)
             .with_target_data_representation(DataRepresentation::Native)
-            .with_target_name("ldap/dc.lab.test")
+            .with_target_name(target_name)
             .with_input(&mut input)
             .with_output(&mut output);
 
@@ -361,5 +370,14 @@ mod final_token_without_mech_list_mic {
 
         assert_eq!(error.error_type, ErrorKind::DowngradeDetected);
         assert!(!matches!(negotiate.state, NegotiateState::Ok));
+    }
+
+    #[test]
+    fn refuses_target_name_with_null() {
+        let (mut negotiate, mut credentials) = ntlm_client();
+
+        let error = step_to("ldap/dc\0.lab.test", &mut negotiate, &mut credentials, None).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::InvalidParameter);
     }
 }

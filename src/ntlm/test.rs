@@ -1057,3 +1057,22 @@ fn authenticate_message_carries_spn_covered_by_mic() {
     );
     assert_eq!(verification.unwrap(), SecurityStatus::Ok);
 }
+
+#[test]
+fn initialize_security_context_refuses_target_name_with_null() {
+    let mut client = Ntlm::new();
+    let mut credentials = Some(TEST_CREDENTIALS.clone());
+    let mut output = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let mut builder = client
+        .initialize_security_context()
+        .with_credentials_handle(&mut credentials)
+        .with_context_requirements(ClientRequestFlags::empty())
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_target_name("HTTP/a\0b")
+        .with_output(&mut output);
+
+    let error = client.initialize_security_context_impl(&mut builder).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::InvalidParameter);
+    assert_eq!(client.state, NtlmState::Initial);
+}

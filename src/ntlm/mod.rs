@@ -392,6 +392,7 @@ impl Ntlm {
         builder: &mut FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<InitializeSecurityContextResult> {
         trace!(?builder);
+        crate::utils::check_target_name(builder.target_name)?;
 
         // Callers may pass the target name on every call or only on the first one.
         if let Some(target_name) = builder.target_name {

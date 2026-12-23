@@ -1049,6 +1049,7 @@ impl Pku2u {
         builder: &mut crate::builders::FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> Result<InitializeSecurityContextResult> {
         trace!(?builder);
+        crate::utils::check_target_name(builder.target_name)?;
         self.read_channel_bindings(builder.input.as_deref())?;
 
         let status = match self.state {

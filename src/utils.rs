@@ -361,6 +361,20 @@ pub(crate) fn extract_encrypted_data(buffers: &[SecurityBufferRef<'_>]) -> Resul
     Ok(encrypted)
 }
 
+/// Refuses a target name with a NULL character, which no service principal name has.
+///
+/// The Windows API takes a NULL-terminated string, so only callers of the Rust API can pass one.
+pub(crate) fn check_target_name(target_name: Option<&str>) -> Result<()> {
+    if target_name.is_some_and(|name| name.contains('\0')) {
+        return Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "the target name contains a NULL character",
+        ));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn parse_target_name(target_name: &str) -> Result<(&str, &str)> {
     let divider = target_name.find('/').ok_or_else(|| {
         Error::new(

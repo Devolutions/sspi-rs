@@ -494,6 +494,8 @@ impl SspiCredSsp {
         builder: &mut builders::FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> Result<InitializeSecurityContextResult> {
         trace!(?builder);
+        crate::utils::check_target_name(builder.target_name)?;
+
         if self.cred_ssp_mode == CredSspMode::WithCredentials {
             builder.context_requirements.insert(ClientRequestFlags::DELEGATE);
         } else if builder.context_requirements.contains(ClientRequestFlags::DELEGATE) {

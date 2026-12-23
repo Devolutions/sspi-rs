@@ -114,6 +114,7 @@ pub async fn initialize_security_context<'a>(
     >,
 ) -> Result<InitializeSecurityContextResult> {
     trace!(?builder);
+    crate::utils::check_target_name(builder.target_name)?;
 
     if client.is_remote_guard() && builder.context_requirements.contains(ClientRequestFlags::USE_DCE_STYLE) {
         return Err(Error::new(
