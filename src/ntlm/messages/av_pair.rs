@@ -39,6 +39,8 @@ pub(super) enum AvPair {
     SingleHost([u8; SINGLE_HOST_DATA_SIZE]),
     TargetName(Vec<u8>),
     ChannelBindings([u8; HASH_SIZE]),
+    /// A pair of a type that MS-NLMP 2.2.2.1 does not define.
+    Unknown(u16, Vec<u8>),
 }
 
 impl AvPair {
@@ -132,16 +134,27 @@ impl AvPair {
                     Ok(AvPair::ChannelBindings(value))
                 }
             }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid AvType: '{av_type}'"),
-            )),
+            _ => {
+                let mut value = vec![0x00; len];
+                buffer.read_exact(value.as_mut())?;
+
+                Ok(AvPair::Unknown(av_type, value))
+            }
         }
     }
-    pub(super) fn buffer_to_av_pairs(mut buffer: &[u8]) -> io::Result<Vec<Self>> {
+
+    /// Reads the pairs up to and including `MsvAvEOL`. What follows it is not part of the list.
+    pub(super) fn buffer_to_av_pairs(mut buffer: &[u8]) -> crate::Result<Vec<Self>> {
         let mut av_pairs = Vec::new();
         while !buffer.is_empty() {
-            av_pairs.push(AvPair::from_buffer(&mut buffer)?);
+            let av_pair = AvPair::from_buffer(&mut buffer)
+                .map_err(|e| crate::Error::new(crate::ErrorKind::InvalidToken, format!("Invalid AV pair: {e}")))?;
+            let is_last = matches!(av_pair, AvPair::EOL);
+            av_pairs.push(av_pair);
+
+            if is_last {
+                break;
+            }
         }
 
         Ok(av_pairs)
@@ -163,7 +176,8 @@ impl AvPair {
             | AvPair::DnsComputerName(value)
             | AvPair::DnsDomainName(value)
             | AvPair::DnsTreeName(value)
-            | AvPair::TargetName(value) => (value.len(), value.clone()),
+            | AvPair::TargetName(value)
+            | AvPair::Unknown(_, value) => (value.len(), value.clone()),
             AvPair::Flags(value) => (AV_PAIR_FLAGS_SIZE, value.to_le_bytes().to_vec()),
             AvPair::Timestamp(value) => (AV_PAIR_TIMESTAMP_SIZE, value.to_le_bytes().to_vec()),
             AvPair::SingleHost(value) => (SINGLE_HOST_DATA_SIZE, value.to_vec()),
@@ -190,6 +204,7 @@ impl AvPair {
             AvPair::Timestamp(_) => AV_PAIR_TIMESTAMP,
             AvPair::SingleHost(_) => AV_PAIR_SINGLE_HOST,
             AvPair::ChannelBindings(_) => AV_PAIR_CHANNEL_BINDINGS,
+            AvPair::Unknown(av_type, _) => *av_type,
         }
     }
 }

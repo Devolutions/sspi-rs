@@ -866,6 +866,11 @@ fn complete_authenticate_rejects_altered_client_blob_timestamp() {
 /// Runs a real client through the NEGOTIATE and CHALLENGE messages.
 /// Returns the server context waiting for the AUTHENTICATE message and the client's AUTHENTICATE message.
 fn server_context_and_authenticate_token_from_client() -> (Ntlm, Vec<u8>) {
+    server_context_and_authenticate_token_from_client_with(&[])
+}
+
+/// Does the same with a server that also puts `extra_av_pairs` before its own.
+fn server_context_and_authenticate_token_from_client_with(extra_av_pairs: &[u8]) -> (Ntlm, Vec<u8>) {
     use crate::ntlm::messages::client::{read_challenge, write_authenticate, write_negotiate};
 
     let mut client = Ntlm::new();
@@ -882,6 +887,19 @@ fn server_context_and_authenticate_token_from_client() -> (Ntlm, Vec<u8>) {
 
     let mut challenge = Vec::new();
     write_challenge(&mut server, &mut challenge).unwrap();
+    if !extra_av_pairs.is_empty() {
+        // The TargetInfoFields of CHALLENGE_MESSAGE are at 40: length, maximum length and offset.
+        let length = usize::from(u16::from_le_bytes([challenge[40], challenge[41]]));
+        let offset = usize::try_from(u32::from_le_bytes(challenge[44..48].try_into().unwrap())).unwrap();
+        let target_info = [extra_av_pairs, &challenge[offset..offset + length]].concat();
+        let new_length = u16::try_from(target_info.len()).unwrap().to_le_bytes();
+        let new_offset = u32::try_from(challenge.len()).unwrap().to_le_bytes();
+        challenge[40..42].copy_from_slice(&new_length);
+        challenge[42..44].copy_from_slice(&new_length);
+        challenge[44..48].copy_from_slice(&new_offset);
+        challenge.extend_from_slice(&target_info);
+        server.challenge_message.as_mut().unwrap().message = challenge.clone();
+    }
     read_challenge(&mut client, challenge.as_slice()).unwrap();
 
     let mut authenticate = Vec::new();
@@ -919,4 +937,37 @@ fn authentication_fails_when_target_info_flag_is_cleared_in_authenticate_message
 
     assert_eq!(err.error_type, ErrorKind::LogonDenied);
     assert_ne!(server.state, NtlmState::Final);
+}
+
+#[test]
+fn authentication_succeeds_when_the_challenge_has_more_pairs_than_usual() {
+    #[rustfmt::skip]
+    let extra_av_pairs = [
+        0x06, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, // MsvAvFlags
+        0x77, 0x00, 0x01, 0x00, 0xff, // not defined
+    ];
+    let (mut server, authenticate) = server_context_and_authenticate_token_from_client_with(&extra_av_pairs);
+
+    read_authenticate(&mut server, authenticate.as_slice()).unwrap();
+    assert!(server.authenticate_message.as_ref().unwrap().mic.is_some());
+    complete_authenticate(&mut server).unwrap();
+
+    assert_eq!(server.state, NtlmState::Final);
+}
+
+#[test]
+fn read_authenticate_fails_with_a_repeated_av_pair() {
+    let (mut server, mut authenticate) = server_context_and_authenticate_token_from_client();
+
+    // The four names of the test server, all empty.
+    let names = [2, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0];
+    let start = authenticate
+        .windows(names.len())
+        .position(|window| window == names)
+        .unwrap();
+    authenticate[start] = 1;
+
+    let err = read_authenticate(&mut server, authenticate.as_slice()).unwrap_err();
+
+    assert_eq!(err.error_type, ErrorKind::InvalidToken);
 }

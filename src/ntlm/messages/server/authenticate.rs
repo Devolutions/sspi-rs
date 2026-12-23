@@ -160,6 +160,14 @@ fn process_message_fields(
     } = read_ntlm_v2_response(message_fields.nt_challenge_response.buffer.as_ref())?;
 
     let av_pairs = AvPair::buffer_to_av_pairs(target_info.as_ref())?;
+    for (i, av_pair) in av_pairs.iter().enumerate() {
+        if av_pairs[..i].iter().any(|other| other.as_u16() == av_pair.as_u16()) {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidToken,
+                format!("AV pair {} is present more than once", av_pair.as_u16()),
+            ));
+        }
+    }
 
     let mic = if get_av_flags_from_response(&av_pairs)?.contains(MsvAvFlags::MESSAGE_INTEGRITY_CHECK) {
         Some(mic.ok_or_else(|| {

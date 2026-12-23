@@ -496,12 +496,83 @@ fn av_pair_from_buffer_fails_on_invalid_single_host_data_size() {
 
 #[test]
 fn av_pair_from_buffer_fails_on_invalid_channel_bindings_size() {
-    let buffer = [0xa0, 0x0, 0x1, 0x0, 0x0];
+    let buffer = [0xa, 0x0, 0x1, 0x0, 0x0];
     assert!(AvPair::from_buffer(buffer.as_ref()).is_err());
 }
 
 #[test]
-fn av_pair_from_buffer_fails_on_invalid_av_type() {
-    let buffer = [0xa1, 0x0, 0x1, 0x0, 0x0];
-    assert!(AvPair::from_buffer(buffer.as_ref()).is_err());
+fn av_pair_from_buffer_keeps_unknown_av_type() {
+    let buffer = [0xa1, 0x0, 0x1, 0x0, 0x5];
+    let av_pair = AvPair::from_buffer(buffer.as_ref()).unwrap();
+    assert_eq!(AvPair::list_to_buffer(&[av_pair]).unwrap(), buffer);
+}
+
+/// A list of AV pairs with an `MsvAvEOL` after it.
+fn av_pair_list(av_pairs: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (av_type, value) in av_pairs {
+        list.extend_from_slice(&av_type.to_le_bytes());
+        list.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+        list.extend_from_slice(value);
+    }
+    list.extend_from_slice(&[0x00; 4]);
+
+    list
+}
+
+// oracle: spec MS-NLMP 3.1.5.1.2 (which pairs the client adds itself)
+#[test]
+fn get_authenticate_target_info_takes_names_and_timestamp_from_the_server() {
+    let names_and_timestamp: [(u16, &[u8]); 6] = [
+        (AV_PAIR_NB_DOMAIN_NAME, b"D\0"),
+        (AV_PAIR_NB_COMPUTER_NAME, b"C\0"),
+        (AV_PAIR_DNS_DOMAIN_NAME, b"d\0"),
+        (AV_PAIR_DNS_COMPUTER_NAME, b"c\0"),
+        (AV_PAIR_DNS_TREE_NAME, b"t\0"),
+        (AV_PAIR_TIMESTAMP, &[0x01; 8]),
+    ];
+    let other_pairs: [(u16, &[u8]); 7] = [
+        (AV_PAIR_FLAGS, &[0x01, 0x00, 0x00, 0x00]),
+        (AV_PAIR_SINGLE_HOST, &[0x02; SINGLE_HOST_DATA_SIZE]),
+        (AV_PAIR_TARGET_NAME, b"x\0"),
+        (AV_PAIR_CHANNEL_BINDINGS, &[0x03; 16]),
+        (0x000b, b"unknown"),
+        (0x7777, b""),
+        (AV_PAIR_TIMESTAMP, &[0x04; 8]),
+    ];
+    let channel_bindings = channel_bindings_for_test();
+
+    for (channel_bindings, spn, single_host) in [(None, None, false), (Some(&channel_bindings), Some("HTTP/a"), true)] {
+        let expected =
+            get_authenticate_target_info(&av_pair_list(&names_and_timestamp), channel_bindings, spn, single_host)
+                .unwrap();
+
+        let mixed = av_pair_list(&[names_and_timestamp.as_slice(), other_pairs.as_slice()].concat());
+        assert_eq!(
+            get_authenticate_target_info(&mixed, channel_bindings, spn, single_host).unwrap(),
+            expected
+        );
+
+        let mut after_the_end = av_pair_list(&names_and_timestamp);
+        after_the_end.extend_from_slice(&av_pair_list(&other_pairs));
+        assert_eq!(
+            get_authenticate_target_info(&after_the_end, channel_bindings, spn, single_host).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn malformed_av_pairs_are_an_invalid_token() {
+    for list in [
+        &[0x07, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00][..],
+        &[0x01, 0x00, 0x04, 0x00, 0x00, 0x00][..],
+        &[0x77, 0x00, 0x01, 0x00][..],
+        &[0x01, 0x00, 0x00][..],
+    ] {
+        let err = get_authenticate_target_info(list, None, None, false).unwrap_err();
+        assert_eq!(err.error_type, crate::ErrorKind::InvalidToken);
+        let err = get_challenge_timestamp_from_response(list).unwrap_err();
+        assert_eq!(err.error_type, crate::ErrorKind::InvalidToken);
+    }
 }

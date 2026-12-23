@@ -95,10 +95,22 @@ pub(super) fn get_authenticate_target_info(
     target_name: Option<&str>,
     send_single_host_data: bool,
 ) -> crate::Result<Vec<u8>> {
-    let mut av_pairs = AvPair::buffer_to_av_pairs(target_info)?;
-
-    // The client supplies its own target name, so one from the server must not stay in the list.
-    av_pairs.retain(|av_pair| !matches!(av_pair.as_u16(), AV_PAIR_EOL | AV_PAIR_TARGET_NAME));
+    // MS-NLMP 3.1.5.1.2: the names and the timestamp come from the server, and the client supplies the other pairs itself.
+    let mut av_pairs = Vec::<AvPair>::new();
+    for av_pair in AvPair::buffer_to_av_pairs(target_info)? {
+        let is_from_server = matches!(
+            av_pair,
+            AvPair::NbComputerName(_)
+                | AvPair::NbDomainName(_)
+                | AvPair::DnsComputerName(_)
+                | AvPair::DnsDomainName(_)
+                | AvPair::DnsTreeName(_)
+                | AvPair::Timestamp(_)
+        );
+        if is_from_server && !av_pairs.iter().any(|other| other.as_u16() == av_pair.as_u16()) {
+            av_pairs.push(av_pair);
+        }
+    }
 
     // use_mic always true, when ntlm_v2 is true
     let flags_av_pair = AvPair::Flags(MsvAvFlags::MESSAGE_INTEGRITY_CHECK.bits());
