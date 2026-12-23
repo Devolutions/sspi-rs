@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use argon2::password_hash::rand_core::{OsRng, RngCore as _};
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, IntegerAsn1, OctetStringAsn1, Optional,
@@ -12,7 +11,7 @@ use picky_krb::constants::types::{
     PA_ETYPE_INFO2_TYPE,
 };
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::{EncryptedData, EtypeInfo2Entry, KerberosStringAsn1, PaData, PaEncTsEnc};
+use picky_krb::data_types::{EncryptedData, EtypeInfo2Entry, PaData, PaEncTsEnc};
 use picky_krb::messages::{AsRep, AsReq, KdcRep, KdcReq, KdcReqBody};
 use secrecy::ExposeSecret;
 use time::OffsetDateTime;
@@ -25,8 +24,8 @@ use crate::ticket::{
     ticket_flags,
 };
 use crate::{
-    KERBEROS_VERSION, TGT_SERVICE_NAME, find_user_credentials, supported_cipher_suite, validate_kdc_options,
-    validate_request_from_and_till, validate_request_sname,
+    KERBEROS_VERSION, TGT_SERVICE_NAME, find_user_credentials, kerberos_string, supported_cipher_suite,
+    validate_kdc_options, validate_request_from_and_till, validate_request_sname,
 };
 
 /// Derives the long-term key of the user for `etype` from the password.
@@ -216,9 +215,7 @@ pub(super) fn handle_as_req(as_req: &AsReq, kdc_config: &KerberosServer) -> Resu
             padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(picky_asn1_der::to_vec(
                 &Asn1SequenceOf::from(vec![EtypeInfo2Entry {
                     etype: ExplicitContextTag0::from(IntegerAsn1::from(etype_raw.to_vec())),
-                    salt: Optional::from(Some(ExplicitContextTag1::from(KerberosStringAsn1::from(
-                        IA5String::from_string(domain_user.salt.clone()).expect("salt to be a valid KerberosString"),
-                    )))),
+                    salt: Optional::from(Some(ExplicitContextTag1::from(kerberos_string(&domain_user.salt)))),
                     s2kparams: Optional::from(None),
                 }]),
             )?)),

@@ -2,7 +2,10 @@ use std::fmt;
 
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd, Resize};
+use picky_asn1::restricted_string::RestrictedString;
+use picky_asn1::wrapper::GeneralStringAsn1;
 use picky_krb::crypto::CipherSuite;
+use picky_krb::data_types::KerberosStringAsn1;
 use rand::rngs::StdRng;
 use rand_core::Rng as _;
 
@@ -386,6 +389,12 @@ pub(crate) fn extract_encrypted_data(buffers: &[SecurityBufferRef<'_>]) -> Resul
     );
 
     Ok(encrypted)
+}
+
+/// Makes the name of a principal or of a realm: UTF-8, without normalization (MS-KILE 3.1.5.7), as far as
+/// `picky-asn1` takes it.
+pub(crate) fn kerberos_string(value: &str) -> Result<KerberosStringAsn1> {
+    Ok(GeneralStringAsn1(RestrictedString::new(value)?))
 }
 
 /// Refuses a target name with a NULL character, which no service principal name has.

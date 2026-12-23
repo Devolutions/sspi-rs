@@ -109,10 +109,10 @@ fn start_time_within_skew_is_treated_as_now() {
 }
 
 // oracle: spec X.690 §8.6.2.2 - the number of unused bits is between 0 and 7, so 0xff is not a valid BIT STRING.
-// The bit lookup must still answer, and a panic here fails the test.
+// Recent versions of picky-asn1 refuse it. With the others, the bit lookup must still answer: a panic fails the test.
 #[test]
 fn bit_lookup_does_not_panic_on_an_unused_bits_count_above_the_payload() {
-    let flags: KerberosFlags = picky_asn1_der::from_bytes(&[0x03, 0x05, 0xff, 0x00, 0x00, 0x00, 0x00]).unwrap();
-
-    let _ = flags.is_bit_set(0);
+    if let Ok(flags) = picky_asn1_der::from_bytes::<KerberosFlags>(&[0x03, 0x05, 0xff, 0x00, 0x00, 0x00, 0x00]) {
+        let _ = flags.is_bit_set(0);
+    }
 }

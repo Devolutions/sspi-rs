@@ -16,11 +16,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::LazyLock;
 use std::{fmt, mem};
 
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, OctetStringAsn1, Optional};
 use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
-use picky_krb::data_types::KerberosStringAsn1;
 use picky_krb::gss_api::WrapToken;
 use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
@@ -50,7 +48,7 @@ use crate::pk_init::KeyAgreement;
 #[doc(no_inline)]
 pub use crate::rcg as remote_guard;
 use crate::security_buffer::BufferSummaryExt as _;
-use crate::utils::{UrlHost, extract_encrypted_data, get_encryption_key, save_decrypted_data};
+use crate::utils::{UrlHost, extract_encrypted_data, get_encryption_key, kerberos_string, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, BufferType, ContextNames, ContextSizes,
     CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind, PACKAGE_ID_NONE,
@@ -480,7 +478,7 @@ impl Kerberos {
             }
             NetworkProtocol::Http | NetworkProtocol::Https => {
                 let data = OctetStringAsn1::from(data.to_vec());
-                let domain = KerberosStringAsn1::from(IA5String::from_string(realm.to_owned())?);
+                let domain = kerberos_string(realm)?;
 
                 let kdc_proxy_message = KdcProxyMessage {
                     kerb_message: ExplicitContextTag0::from(data),

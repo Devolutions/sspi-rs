@@ -61,7 +61,6 @@ mod wrap;
 
 use std::fmt;
 
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::IntegerAsn1;
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncryptionKey, PrincipalName, Realm, Ticket};
@@ -86,6 +85,7 @@ pub use self::ntlm::{
 pub use self::session::RemoteGuardSession;
 pub use self::wrap::MAX_TOKEN_LEN as MAX_WRAP_TOKEN_LEN;
 use crate::kerberos::client::KerberosClientState;
+use crate::utils::kerberos_string;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};
 use crate::{
     BufferType, DecryptionFlags, Error, ErrorKind, Kerberos, KerberosState, SecurityBufferFlags, SecurityBufferRef,
@@ -141,7 +141,7 @@ pub(crate) struct ClientBinding {
 
 impl ClientBinding {
     pub(crate) fn realm_asn1(&self) -> crate::Result<Realm> {
-        Ok(Realm::from(IA5String::from_string(self.realm.clone())?))
+        kerberos_string(&self.realm)
     }
 }
 

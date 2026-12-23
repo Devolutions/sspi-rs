@@ -1,5 +1,4 @@
 use picky_asn1::date::GeneralizedTime;
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag4,
     ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag9, ExplicitContextTag10,
@@ -15,15 +14,13 @@ use picky_krb::constants::error_codes::{
 };
 use picky_krb::constants::types::{KRB_ERROR_MSG_TYPE, NT_SRV_INST, PA_ENC_TIMESTAMP, PA_ETYPE_INFO2_TYPE};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::{
-    EtypeInfo2Entry, KerberosStringAsn1, KerberosTime, Microseconds, PaData, PrincipalName, Realm,
-};
+use picky_krb::data_types::{EtypeInfo2Entry, KerberosTime, Microseconds, PaData, PrincipalName};
 use picky_krb::messages::{KdcReqBody, KrbError, KrbErrorInner};
 use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::config::KerberosServer;
-use crate::{KERBEROS_VERSION, TGT_SERVICE_NAME, find_user_credentials};
+use crate::{KERBEROS_VERSION, TGT_SERVICE_NAME, find_user_credentials, kerberos_string};
 
 #[derive(Error, Debug)]
 pub(super) enum KdcError {
@@ -99,8 +96,7 @@ pub(super) enum KdcError {
 
 impl KdcError {
     pub(super) fn invalid_raw_krb_message_error(kdc_realm: String) -> KrbError {
-        let realm =
-            Realm::from(IA5String::from_string(kdc_realm).expect("configured realm should be valid Kerberos string"));
+        let realm = kerberos_string(&kdc_realm);
 
         let current_date = OffsetDateTime::now_utc();
         // https://www.rfc-editor.org/rfc/rfc4120#section-5.2.4
@@ -121,16 +117,12 @@ impl KdcError {
             sname: ExplicitContextTag10::from(PrincipalName {
                 name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
                 name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
-                    KerberosStringAsn1::from(
-                        IA5String::from_string(TGT_SERVICE_NAME.to_owned())
-                            .expect("TGT_SERVICE_NAME is valid KerberosString"),
-                    ),
+                    kerberos_string(TGT_SERVICE_NAME),
                     realm,
                 ])),
             }),
-            e_text: Optional::from(Some(ExplicitContextTag11::from(KerberosStringAsn1::from(
-                IA5String::from_string("input message is not valid AS_REQ nor TGS_REQ".to_owned())
-                    .expect("valid Kerberos string"),
+            e_text: Optional::from(Some(ExplicitContextTag11::from(kerberos_string(
+                "input message is not valid AS_REQ nor TGS_REQ",
             )))),
             e_data: Optional::from(None),
         })
@@ -144,8 +136,7 @@ impl KdcError {
                 .map(|user| &user.salt)
                 .ok()
         });
-        let realm =
-            Realm::from(IA5String::from_string(realm).expect("configured realm should be valid Kerberos string"));
+        let realm = kerberos_string(&realm);
 
         let sname = kdc_body
             .sname
@@ -155,10 +146,7 @@ impl KdcError {
             .unwrap_or_else(|| PrincipalName {
                 name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
                 name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
-                    KerberosStringAsn1::from(
-                        IA5String::from_string(TGT_SERVICE_NAME.to_owned())
-                            .expect("TGT_SERVICE_NAME is valid KerberosString"),
-                    ),
+                    kerberos_string(TGT_SERVICE_NAME),
                     realm.clone(),
                 ])),
             });
@@ -203,9 +191,7 @@ impl KdcError {
                             etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![u8::from(
                                 CipherSuite::Aes256CtsHmacSha196,
                             )])),
-                            salt: Optional::from(Some(ExplicitContextTag1::from(KerberosStringAsn1::from(
-                                IA5String::from_string(salt.to_owned()).expect("salt to be valid KerberosString"),
-                            )))),
+                            salt: Optional::from(Some(ExplicitContextTag1::from(kerberos_string(salt)))),
                             s2kparams: Optional::from(None),
                         }]))
                         .unwrap_or_else(|_| Vec::new()),
@@ -233,9 +219,7 @@ impl KdcError {
             cname: Optional::from(None),
             realm: ExplicitContextTag9::from(realm),
             sname: ExplicitContextTag10::from(sname),
-            e_text: Optional::from(Some(ExplicitContextTag11::from(KerberosStringAsn1::from(
-                IA5String::from_string(self.to_string()).expect("error message to be valid KerberosString"),
-            )))),
+            e_text: Optional::from(Some(ExplicitContextTag11::from(kerberos_string(&self.to_string())))),
             e_data: Optional::from(Some(ExplicitContextTag12::from(OctetStringAsn1::from(e_data)))),
         })
     }

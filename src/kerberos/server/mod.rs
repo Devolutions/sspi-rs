@@ -10,7 +10,6 @@ use std::time::Duration;
 use cache::AuthenticatorCacheRecord;
 pub use cache::AuthenticatorsCache;
 use picky::oids;
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3, IntegerAsn1,
     Optional,
@@ -35,6 +34,7 @@ use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
 use crate::kerberos::{EC, KERBEROS_VERSION};
+use crate::utils::kerberos_string;
 use secrecy::{ExposeSecret as _, SecretSlice};
 
 use crate::channel_bindings::ChannelBindings;
@@ -122,7 +122,7 @@ impl ServerProperties {
     ) -> Result<Self> {
         let service_names = sname
             .iter()
-            .map(|sname| Ok(KerberosStringAsn1::from(IA5String::from_string((*sname).to_owned())?)))
+            .map(|sname| kerberos_string(sname))
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
@@ -147,7 +147,7 @@ impl ServerProperties {
     pub fn add_service_key(&mut self, sname: &[&str], key: SecretSlice<u8>) -> Result<()> {
         let service_names = sname
             .iter()
-            .map(|sname| Ok(KerberosStringAsn1::from(IA5String::from_string((*sname).to_owned())?)))
+            .map(|sname| kerberos_string(sname))
             .collect::<Result<Vec<_>>>()?;
         let principal = PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
@@ -959,6 +959,7 @@ fn cbt_option(entry: &picky_krb::data_types::AuthorizationDataInner) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use picky_asn1::restricted_string::IA5String;
     use picky_krb::constants::gss_api::TGT_REQ_TOKEN_ID;
     use picky_krb::constants::types::{NT_ENTERPRISE, NT_PRINCIPAL, NT_SRV_HST};
     use picky_krb::crypto::CipherSuite;

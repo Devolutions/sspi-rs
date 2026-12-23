@@ -6,11 +6,12 @@ mod ticket;
 
 use std::time::Duration;
 
-use picky_asn1::wrapper::{ExplicitContextTag0, GeneralizedTimeAsn1, OctetStringAsn1};
+use picky_asn1::restricted_string::RestrictedString;
+use picky_asn1::wrapper::{ExplicitContextTag0, GeneralStringAsn1, GeneralizedTimeAsn1, OctetStringAsn1};
 use picky_asn1_der::Asn1DerError;
 use picky_krb::constants::types::{NT_ENTERPRISE, NT_PRINCIPAL};
 use picky_krb::crypto::CipherSuite;
-use picky_krb::data_types::{KerberosFlags, PrincipalName};
+use picky_krb::data_types::{KerberosFlags, KerberosStringAsn1, PrincipalName};
 use picky_krb::messages::{AsReq, KdcProxyMessage, TgsReq};
 use time::OffsetDateTime;
 
@@ -35,6 +36,16 @@ const KERBEROS_VERSION: u8 = 0x05;
 const TGT_SERVICE_NAME: &str = "krbtgt";
 /// Service class of the Terminal Server, the only service [`handle_kdc_proxy_message`] issues tickets for.
 const TERMSRV_SERVICE_NAME: &str = "TERMSRV";
+
+/// Makes a Kerberos string from the configuration, or from a string that the KDC read or wrote itself.
+fn kerberos_string(value: &str) -> KerberosStringAsn1 {
+    GeneralStringAsn1(RestrictedString::new(value).expect("the string should be a valid Kerberos string"))
+}
+
+/// Whether two names are the same without their case, which names do not have (MS-KILE 3.1.5.7).
+fn is_same_name(name: &str, other: &str) -> bool {
+    name.to_lowercase() == other.to_lowercase()
+}
 
 /// Returns the username of the client principal in the `user@domain` form used by [`DomainUser`].
 fn client_username(cname: &PrincipalName, realm: &str) -> Result<String, KdcError> {
@@ -75,7 +86,7 @@ fn find_user_credentials<'a>(
     kdc_config
         .users
         .iter()
-        .find(|user| user.username.eq_ignore_ascii_case(&username))
+        .find(|user| is_same_name(&user.username, &username))
         .ok_or(KdcError::ClientPrincipalUnknown(format!(
             "the requested client principal name ({username}) is not found in KDC database",
         )))

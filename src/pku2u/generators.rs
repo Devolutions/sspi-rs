@@ -1,9 +1,7 @@
 use std::fmt::Debug;
-use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 
 use picky_asn1::date::GeneralizedTime;
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag8,
@@ -18,8 +16,8 @@ use picky_krb::crypto::diffie_hellman::generate_private_key;
 use picky_krb::crypto::{ChecksumSuite, CipherSuite};
 use picky_krb::data_types::{
     Authenticator, AuthenticatorInner, AuthorizationData, AuthorizationDataInner, Checksum, EncApRepPart,
-    EncApRepPartInner, EncryptedData, EncryptionKey, KerbAdRestrictionEntry, KerberosStringAsn1, KerberosTime,
-    LsapTokenInfoIntegrity, Microseconds, PrincipalName, Realm,
+    EncApRepPartInner, EncryptedData, EncryptionKey, KerbAdRestrictionEntry, KerberosTime, LsapTokenInfoIntegrity,
+    Microseconds, PrincipalName,
 };
 use picky_krb::gss_api::{
     ApplicationTag0, GssApiNegInit, KrbMessage, MechType, MechTypeList, NegTokenInit, NegTokenTarg,
@@ -37,6 +35,7 @@ use crate::kerberos::client::generators::{
     AuthenticatorChecksumExtension, ChecksumOptions, EncKey, GenerateAuthenticatorOptions, MAX_MICROSECONDS,
 };
 use crate::pk_init::DhParameters;
+use crate::utils::kerberos_string;
 use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::{Error, ErrorKind, KERBEROS_VERSION, Result};
@@ -83,7 +82,7 @@ pub(super) fn get_mech_list() -> MechTypeList {
 pub(super) fn generate_pku2u_nego_req(service_names: &[&str], config: &Pku2uConfig) -> Result<Pku2uNegoReq> {
     let mut snames = Vec::with_capacity(service_names.len());
     for sname in service_names {
-        snames.push(KerberosStringAsn1::from(IA5String::from_str(sname)?));
+        snames.push(kerberos_string(sname)?);
     }
 
     Ok(Pku2uNegoReq {
@@ -93,7 +92,7 @@ pub(super) fn generate_pku2u_nego_req(service_names: &[&str], config: &Pku2uConf
             )?)),
         }])),
         body: ExplicitContextTag1::from(Pku2uNegoBody {
-            realm: ExplicitContextTag0::from(Realm::from(IA5String::from_str(WELLKNOWN_REALM)?)),
+            realm: ExplicitContextTag0::from(kerberos_string(WELLKNOWN_REALM)?),
             sname: ExplicitContextTag1::from(PrincipalName {
                 name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
                 name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(snames)),

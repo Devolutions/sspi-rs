@@ -412,7 +412,7 @@ pub(super) fn handle_tgs_req(
             "user-to-user authentication requires a configured service user",
         ))?;
         let additional_client = client_username(&additional_tgt.cname.0, &additional_tgt.crealm.0.to_string())?;
-        if !additional_client.eq_ignore_ascii_case(&service_user.username) {
+        if !crate::is_same_name(&additional_client, &service_user.username) {
             return Err(KdcError::ServerNoMatch(
                 "the additional ticket is not the TGT of the user-to-user service",
             ));

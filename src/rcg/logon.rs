@@ -21,7 +21,6 @@
 
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag8,
@@ -40,8 +39,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::crypto::aes::checksum_sha_aes;
 use picky_krb::data_types::{
     ApOptions, Authenticator, AuthenticatorInner, Checksum, EncKrbCredPart, EncKrbCredPartInner, EncryptedData,
-    EncryptionKey, KerberosFlags, KerberosStringAsn1, KerberosTime, KrbCredInfo, KrbResult, PaData, PrincipalName,
-    Realm, ResultExt, Ticket,
+    EncryptionKey, KerberosFlags, KerberosTime, KrbCredInfo, KrbResult, PaData, PrincipalName, ResultExt, Ticket,
 };
 use picky_krb::messages::{
     ApReq, ApReqInner, EncAsRepPart, EncKdcRepPart, EncTgsRepPart, KdcReq, KdcReqBody, KrbCred, KrbCredInner, TgsRep,
@@ -58,6 +56,7 @@ use crate::kerberos::client::generators::{generate_nonce, nonce_to_asn1};
 use crate::kerberos::flags::KdcOptions;
 use crate::kerberos::utils::serialize_message;
 use crate::kerberos::{KERBEROS_VERSION, TGT_SERVICE_NAME};
+use crate::utils::kerberos_string;
 use crate::utils::parse_target_name;
 use secrecy::{ExposeSecret, SecretSlice};
 
@@ -92,10 +91,6 @@ const HMAC_SHA1_96_AES128: u8 = 15;
 ///
 /// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
 const HMAC_SHA1_96_AES256: u8 = 16;
-
-fn kerberos_string(value: &str) -> crate::Result<KerberosStringAsn1> {
-    Ok(KerberosStringAsn1::from(IA5String::from_string(value.to_owned())?))
-}
 
 fn principal_name(name_type: u8, names: &[&str]) -> crate::Result<PrincipalName> {
     Ok(PrincipalName {
@@ -171,7 +166,7 @@ pub(super) fn build_tgs_req(options: TgsRequestOptions<'_>) -> crate::Result<Tgs
             kdc_options.bits().to_be_bytes().to_vec(),
         ))),
         cname: Optional::from(None),
-        realm: ExplicitContextTag2::from(Realm::from(IA5String::from_string(tgt.realm.clone())?)),
+        realm: ExplicitContextTag2::from(kerberos_string(&tgt.realm)?),
         sname: Optional::from(Some(ExplicitContextTag3::from(sname))),
         from: Optional::from(None),
         till: ExplicitContextTag5::from(GeneralizedTimeAsn1::from(GeneralizedTime::from(till))),

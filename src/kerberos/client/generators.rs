@@ -1,9 +1,6 @@
-use std::str::FromStr;
-
 use bitflags;
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
-use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3,
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag8,
@@ -24,8 +21,7 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{
     ApOptions, Authenticator, AuthenticatorInner, AuthorizationData, AuthorizationDataInner, Checksum, EncApRepPart,
     EncApRepPartInner, EncKrbPrivPart, EncKrbPrivPartInner, EncryptedData, EncryptionKey, HostAddress,
-    KerbPaPacRequest, KerberosFlags, KerberosStringAsn1, KerberosTime, PaData, PaEncTsEnc, PaPacOptions, PrincipalName,
-    Realm, Ticket,
+    KerbPaPacRequest, KerberosFlags, KerberosTime, PaData, PaEncTsEnc, PaPacOptions, PrincipalName, Ticket,
 };
 use picky_krb::gss_api::{MechType, MechTypeList};
 use picky_krb::messages::{
@@ -40,6 +36,7 @@ use crate::channel_bindings::ChannelBindings;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::kerberos::flags::{ApOptions as ApOptionsFlags, KdcOptions};
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams, KERBEROS_VERSION};
+use crate::utils::kerberos_string;
 use crate::utils::{parse_target_name, trim_leading_zeros};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 
@@ -102,7 +99,7 @@ pub const AUTHENTICATOR_DEFAULT_CHECKSUM: [u8; 24] = [
 pub(super) fn generate_tgt_req(sname: &[&str]) -> Result<TgtReq> {
     let sname = sname
         .iter()
-        .map(|sname| Ok(KerberosStringAsn1::from(IA5String::from_string(sname.to_string())?)))
+        .map(|sname| kerberos_string(sname))
         .collect::<Result<Vec<_>>>()?;
 
     Ok(TgtReq {
@@ -326,7 +323,7 @@ pub fn generate_as_req_kdc_body(options: &GenerateAsReqOptions<'_>) -> Result<Kd
 
     let mut service_names = Vec::with_capacity(snames.len());
     for sname in *snames {
-        service_names.push(KerberosStringAsn1::from(IA5String::from_string((*sname).to_owned())?));
+        service_names.push(kerberos_string(sname)?);
     }
 
     let mut as_req_options = KdcOptions::from_bits(u32::from_be_bytes(DEFAULT_AS_REQ_OPTIONS)).unwrap();
@@ -344,13 +341,10 @@ pub fn generate_as_req_kdc_body(options: &GenerateAsReqOptions<'_>) -> Result<Kd
             // components (RFC 1964 §2.1.1). Service principals such as
             // `kafka/host` carry two components; user principals carry one.
             name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(
-                username
-                    .split('/')
-                    .map(|c| Ok(KerberosStringAsn1::from(IA5String::from_string(c.to_owned())?)))
-                    .collect::<Result<Vec<_>>>()?,
+                username.split('/').map(kerberos_string).collect::<Result<Vec<_>>>()?,
             )),
         }))),
-        realm: ExplicitContextTag2::from(Realm::from(IA5String::from_string((*realm).into())?)),
+        realm: ExplicitContextTag2::from(kerberos_string(realm)?),
         sname: Optional::from(Some(ExplicitContextTag3::from(PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
             name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(service_names)),
@@ -441,12 +435,12 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
             tgs_req_options.bits().to_be_bytes().to_vec(),
         ))),
         cname: Optional::from(None),
-        realm: ExplicitContextTag2::from(Realm::from(IA5String::from_str(realm)?)),
+        realm: ExplicitContextTag2::from(kerberos_string(realm)?),
         sname: Optional::from(Some(ExplicitContextTag3::from(PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_SRV_INST])),
             name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
-                KerberosStringAsn1::from(IA5String::from_string(service_name.into())?),
-                KerberosStringAsn1::from(IA5String::from_string(service_principal_name.into())?),
+                kerberos_string(service_name)?,
+                kerberos_string(service_principal_name)?,
             ])),
         }))),
         from: Optional::from(None),
@@ -933,7 +927,9 @@ pub fn generate_krb_priv_request(
 
 #[cfg(test)]
 mod tests {
+    use picky_asn1::restricted_string::IA5String;
     use picky_krb::constants::types::NT_PRINCIPAL;
+    use picky_krb::data_types::KerberosStringAsn1;
     use picky_krb::data_types::TicketInner;
 
     use super::*;
