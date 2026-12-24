@@ -7,7 +7,7 @@ use dpapi_pdu::rpc::{
 };
 use dpapi_transport::{ConnectOptions, ResolveDpapiConnectionUrlFn, Transport};
 use picky_asn1_x509::enveloped_data::{ContentEncryptionAlgorithmIdentifier, KeyEncryptionAlgorithmIdentifier};
-use picky_asn1_x509::{AesMode, AesParameters};
+use picky_asn1_x509::{AesAuthEncParams, AesMode, AesParameters};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use sspi::credssp::SspiContext;
 use sspi::negotiate::ProtocolConfig;
@@ -157,6 +157,9 @@ fn decrypt_blob(blob: &DpapiBlob, key: &GroupKeyEnvelope) -> Result<Vec<u8>> {
     )?)
 }
 
+/// Length of the authentication tag that ends the content that AES-GCM encrypts.
+const GCM_TAG_LENGTH: usize = 16;
+
 #[instrument(level = "debug", fields(data_len = data.len()), skip_all, err)]
 fn encrypt_blob(
     data: &[u8],
@@ -166,8 +169,11 @@ fn encrypt_blob(
     let enc_cek_algorithm_id = KeyEncryptionAlgorithmIdentifier::new_aes256_empty(AesMode::Wrap);
     let (cek, iv) = cek_generate(&enc_cek_algorithm_id)?;
 
-    let enc_content_algorithm_id =
-        ContentEncryptionAlgorithmIdentifier::new_aes256(AesMode::Gcm, AesParameters::InitializationVector(iv.into()));
+    // `GCMParameters` ([RFC 5084 3.2](https://www.rfc-editor.org/rfc/rfc5084#section-3.2)), which Windows needs.
+    let enc_content_algorithm_id = ContentEncryptionAlgorithmIdentifier::new_aes256(
+        AesMode::Gcm,
+        AesParameters::AuthenticatedEncryptionParameters(AesAuthEncParams::new(iv, GCM_TAG_LENGTH)),
+    );
 
     let enc_content = content_encrypt(&enc_content_algorithm_id, &cek, data)?;
 
@@ -463,4 +469,74 @@ pub async fn n_crypt_protect_secret<T: Transport>(
     debug!("Successfully requested root key");
 
     encrypt_blob(data.expose_secret(), &root_key, descriptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use picky_asn1_x509::AlgorithmIdentifierParameters;
+
+    use super::*;
+
+    fn group_key() -> GroupKeyEnvelope {
+        GroupKeyEnvelope {
+            flags: 2,
+            l0: 361,
+            l1: 17,
+            l2: 8,
+            root_key_identifier: Uuid::from_u128(1),
+            kdf_alg: "SP800_108_CTR_HMAC".into(),
+            // `KDFParameters` ([MS-GKDI] 2.2.1) with SHA512.
+            kdf_parameters: b"\0\0\0\0\x01\0\0\0\x0E\0\0\0\0\0\0\0S\0H\0A\x005\x001\x002\0\0\0".to_vec(),
+            secret_algorithm: "DH".into(),
+            secret_parameters: Vec::new(),
+            private_key_length: 512,
+            public_key_length: 2048,
+            domain_name: "example.com".into(),
+            forest_name: "example.com".into(),
+            l1_key: vec![1; 64].into(),
+            l2_key: vec![2; 64].into(),
+        }
+    }
+
+    fn encrypted() -> DpapiBlob {
+        let descriptor = SidProtectionDescriptor {
+            sid: "S-1-5-21-1-2-3-500".to_owned(),
+        };
+        DpapiBlob::decode(&encrypt_blob(b"secret", &group_key(), descriptor).unwrap()).unwrap()
+    }
+
+    // oracle: RFC 5084 3.2, and what NCryptProtectSecret writes
+    #[test]
+    fn encrypted_blob_has_gcm_parameters_with_the_tag_length() {
+        let blob = encrypted();
+        let AlgorithmIdentifierParameters::Aes(AesParameters::AuthenticatedEncryptionParameters(parameters)) =
+            blob.enc_content_algorithm_id.parameters()
+        else {
+            panic!("the parameters are not a sequence");
+        };
+        assert_eq!(parameters.nonce().len(), 12);
+        assert_eq!(parameters.icv_len(), [16]);
+        assert_eq!(decrypt_blob(&blob, &group_key()).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn blob_with_only_a_nonce_is_decrypted() {
+        let mut blob = encrypted();
+        let AlgorithmIdentifierParameters::Aes(AesParameters::AuthenticatedEncryptionParameters(parameters)) =
+            blob.enc_content_algorithm_id.parameters()
+        else {
+            panic!("the parameters are not a sequence");
+        };
+        let nonce = parameters.nonce().to_vec();
+        blob.enc_content_algorithm_id = ContentEncryptionAlgorithmIdentifier::new_aes256(
+            AesMode::Gcm,
+            AesParameters::InitializationVector(nonce.into()),
+        );
+        let mut encoded = Vec::new();
+        blob.encode(true, &mut encoded).unwrap();
+
+        let decoded = DpapiBlob::decode(&encoded).unwrap();
+        assert_eq!(decoded, blob);
+        assert_eq!(decrypt_blob(&decoded, &group_key()).unwrap(), b"secret");
+    }
 }
