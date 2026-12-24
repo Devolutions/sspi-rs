@@ -34,7 +34,7 @@ use time::OffsetDateTime;
 
 use secrecy::{ExposeSecret, SecretSlice};
 
-use crate::kerberos::client::generators::{MAX_MICROSECONDS, nonce_to_asn1};
+use crate::kerberos::client::generators::{MAX_MICROSECONDS, nonce_to_asn1, u32_to_asn1};
 use crate::{Error, ErrorKind, Result};
 
 /// [Generation of Client Request](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.1)
@@ -277,7 +277,7 @@ pub(crate) fn generate_pa_datas_for_as_req_at(
     let kdc_req_body_sha1_hash = sha1.finalize().to_vec();
 
     let pk_authenticator = ExplicitContextTag0::from(PkAuthenticator {
-        cusec: ExplicitContextTag0::from(IntegerAsn1::from(microseconds.to_be_bytes().to_vec())),
+        cusec: ExplicitContextTag0::from(u32_to_asn1(microseconds)),
         ctime: ExplicitContextTag1::from(KerberosTime::from(GeneralizedTime::from(current_date))),
         nonce: ExplicitContextTag2::from(nonce_to_asn1(*authenticator_nonce)),
         pa_checksum: Optional::from(Some(ExplicitContextTag3::from(OctetStringAsn1::from(
@@ -769,6 +769,7 @@ mod ecdh_tests {
     use picky_krb::pkinit::PaPkAsReq;
     use rand::SeedableRng as _;
     use rand::rngs::StdRng;
+    use rstest::rstest;
     use time::OffsetDateTime;
 
     use super::{EcdhParameters, GenerateAsPaDataOptions, KeyAgreement, Wrapper, generate_pa_datas_for_as_req_at};
@@ -887,6 +888,51 @@ mod ecdh_tests {
                 .expect("clientDHNonce is present")
                 .0
                 .0
+        );
+    }
+
+    // oracle: X.690 §8.3 (an INTEGER has the fewest octets that hold its value and its sign)
+    #[rstest]
+    #[case::zero(0, &[0x00])]
+    #[case::needs_a_sign_octet(200, &[0x00, 0xc8])]
+    #[case::largest(999_999, &[0x0f, 0x42, 0x3f])]
+    fn pk_authenticator_has_the_microseconds_in_der(#[case] microseconds: u32, #[case] expected: &[u8]) {
+        let certificate = load_certificate(include_str!("../test_assets/ec_p256.cer"));
+        let key_agreement = KeyAgreement::for_certificate(&certificate, &mut StdRng::seed_from_u64(7)).unwrap();
+        let kdc_req_body = generate_as_req_kdc_body(&GenerateAsReqOptions {
+            realm: "EXAMPLE.COM",
+            username: "user",
+            cname_type: 1,
+            snames: &["krbtgt", "EXAMPLE.COM"],
+            nonce: 1,
+            hostname: "host",
+            context_requirements: ClientRequestFlags::empty(),
+        })
+        .unwrap();
+
+        let pa_datas = generate_pa_datas_for_as_req_at(
+            &mut GenerateAsPaDataOptions {
+                p2p_cert: certificate,
+                kdc_req_body: &kdc_req_body,
+                key_agreement,
+                sign_data: Box::new(|_| Ok(Vec::new())),
+                with_pre_auth: true,
+                authenticator_nonce: 1,
+            },
+            now().replace_microsecond(microseconds).unwrap(),
+        )
+        .unwrap();
+
+        // PKAuthenticator ::= SEQUENCE { cusec [0] INTEGER, ctime [1] KerberosTime, ... }
+        let len = u8::try_from(expected.len()).unwrap();
+        let cusec_and_tag_of_ctime = [&[0xa0, len + 2, 0x02, len], expected, &[0xa1, 0x11, 0x18, 0x0f]].concat();
+        assert!(
+            pa_datas[0]
+                .padata_data
+                .0
+                .0
+                .windows(cusec_and_tag_of_ctime.len())
+                .any(|window| window == cusec_and_tag_of_ctime)
         );
     }
 

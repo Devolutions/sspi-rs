@@ -33,6 +33,7 @@ use super::Pku2uConfig;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::kerberos::client::generators::{
     AuthenticatorChecksumExtension, ChecksumOptions, EncKey, GenerateAuthenticatorOptions, MAX_MICROSECONDS,
+    u32_to_asn1,
 };
 use crate::pk_init::DhParameters;
 use crate::utils::kerberos_string;
@@ -360,7 +361,7 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
         crealm: ExplicitContextTag1::from(kdc_rep.crealm.0.clone()),
         cname: ExplicitContextTag2::from(kdc_rep.cname.0.clone()),
         cksum,
-        cusec: ExplicitContextTag4::from(IntegerAsn1::from(microseconds.to_be_bytes().to_vec())),
+        cusec: ExplicitContextTag4::from(u32_to_asn1(microseconds)),
         ctime: ExplicitContextTag5::from(KerberosTime::from(GeneralizedTime::from(current_date))),
         subkey: Optional::from(sub_key.map(|EncKey { key_type, key_value }| {
             ExplicitContextTag6::from(EncryptionKey {
@@ -470,7 +471,29 @@ mod tests {
     use picky_krb::crypto::ChecksumSuite;
     use picky_krb::pkinit::KrbFinished;
 
-    use super::{generate_authenticator_extension, generate_initial_neg_token_targ, per_boot_machine_id};
+    use super::{
+        generate_authenticator, generate_authenticator_extension, generate_initial_neg_token_targ, per_boot_machine_id,
+    };
+    use crate::kerberos::client::generators::GenerateAuthenticatorOptions;
+    use crate::pku2u::extractors::as_rep_regressions::encrypted_as_rep;
+
+    // oracle: X.690 §8.3.2 (the first nine bits of an INTEGER are not all the same)
+    #[test]
+    fn authenticator_has_the_microseconds_in_der() {
+        let authenticator = generate_authenticator(GenerateAuthenticatorOptions {
+            kdc_rep: &encrypted_as_rep(25, &[1]).0,
+            seq_num: None,
+            sub_key: None,
+            checksum: None,
+            channel_bindings: None,
+            extensions: Vec::new(),
+        })
+        .unwrap();
+
+        let cusec = &authenticator.0.cusec.0.0;
+
+        assert!(!matches!(cusec.as_slice(), [0, next, ..] if *next < 0x80), "{cusec:?}");
+    }
 
     #[test]
     fn authenticator_extension_uses_negotiated_checksum_suite() {

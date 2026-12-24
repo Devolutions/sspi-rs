@@ -214,7 +214,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod as_rep_regressions {
+pub(super) mod as_rep_regressions {
     use picky_asn1::bit_string::BitString;
     use picky_asn1::date::GeneralizedTime;
     use picky_asn1::restricted_string::IA5String;
@@ -239,7 +239,7 @@ mod as_rep_regressions {
     const LONG_TERM_KEY: [u8; 32] = [0x29; 32];
     const SESSION_KEY: [u8; 32] = [0xb6; 32];
 
-    fn encrypted_as_rep(tag: u8, nonce: &[u8]) -> AsRep {
+    pub(in crate::pku2u) fn encrypted_as_rep(tag: u8, nonce: &[u8]) -> AsRep {
         let realm = KerberosStringAsn1::from(IA5String::from_string("WELLKNOWN:PKU2U".to_owned()).unwrap());
         let name = PrincipalName {
             name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![1])),
