@@ -27,7 +27,7 @@ pub enum KdcResolution {
     /// Otherwise, the scheme must be either `tcp` or `udp`, and the KDC protocol will be used
     /// in order to communicate with the KDC server directly.
     ///
-    /// A configured proxy is scoped to the home realm, so referrals cannot trigger local KDC discovery.
+    /// A configured proxy also gets the requests for the realms of referrals: no KDC is looked up locally.
     ///
     /// [KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/5bcebb8d-b747-4ee5-9453-428aec1c5c38
     KdcUrl(Option<Url>),

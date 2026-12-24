@@ -349,6 +349,8 @@ impl Kerberos {
     /// re-resolved only if it stops answering.
     /// Remaining Negotiate candidates for the home realm are tried before resolving fresh candidates.
     /// When resolving, the candidates [`select_kdc_urls`] returns are tried in order.
+    /// A configured KDC proxy is the only candidate for every realm: it gets the realm with the message,
+    /// and decides whether it serves it.
     /// Failover advances on any error from [`send_to`](Self::send_to), which is mostly a transport failure
     /// (could not connect, no reply) but also covers errors such as an unsupported URL scheme.
     /// Any reply from a KDC, including a KRB-ERROR, is a valid answer and is returned as-is.
@@ -361,16 +363,23 @@ impl Kerberos {
     ) -> Result<Vec<u8>> {
         let home = self.realm.as_deref();
         if let Some(proxy) = self.config.enforced_kdc_proxy() {
-            if !home.is_some_and(|home| home.eq_ignore_ascii_case(realm)) {
-                return Err(Error::new(
-                    ErrorKind::TargetUnknown,
-                    "the configured KDC does not serve the referral realm",
-                ));
-            }
+            let is_home = home.is_some_and(|home| home.eq_ignore_ascii_case(realm));
             return self
                 .send_to(yield_point, realm, proxy.clone(), data)
                 .await
-                .inspect_err(|error| warn!(kdc = %UrlHost(proxy), %error, realm, "KDC proxy failed"));
+                .inspect_err(|error| warn!(kdc = %UrlHost(proxy), %error, realm, "KDC proxy failed"))
+                .map_err(|error| {
+                    if is_home {
+                        return error;
+                    }
+                    Error {
+                        description: format!(
+                            "the KDC proxy did not serve the realm `{realm}` of a referral: {}",
+                            error.description
+                        ),
+                        ..error
+                    }
+                });
         }
 
         let mut last_error = None;
@@ -1174,7 +1183,9 @@ impl SspiEx for Kerberos {
 /// For the client's home realm, the resolution strategy decides: a configured KDC URL (e.g. a KDC proxy) is the
 /// sole candidate, an unset one falls back to `detect`, and IAKerb yields no candidate because the KDC is reached
 /// through the application server instead.
-/// Configured proxies reject referrals before this lookup. Other routes use `detect` for the referral realm.
+/// Any other realm is a cross-realm referral hop and is always resolved via `detect`, which honors
+/// `SSPI_KDC_URL_<REALM>`, krb5.conf and DNS SRV records.
+/// This is not for a configured KDC proxy, which gets the messages for every realm.
 /// `detect` is injected so the routing decision can be unit-tested without a live resolver.
 fn select_kdc_urls(
     target_realm: &str,
@@ -1382,6 +1393,7 @@ mod select_kdc_urls_tests {
 
 #[cfg(test)]
 mod kdc_failover_tests {
+    use picky_krb::messages::KdcProxyMessage;
     use rstest::rstest;
     use url::Url;
 
@@ -1407,13 +1419,15 @@ mod kdc_failover_tests {
     struct FakeNetwork {
         unreachable: Vec<Url>,
         requests: Vec<Url>,
+        /// The target domains of the messages to KDC proxies.
+        proxied_realms: Vec<String>,
     }
 
     impl FakeNetwork {
         fn unreachable(kdcs: &[&str]) -> Self {
             Self {
                 unreachable: kdcs.iter().map(|kdc| url(kdc)).collect(),
-                requests: Vec::new(),
+                ..Self::default()
             }
         }
 
@@ -1425,6 +1439,9 @@ mod kdc_failover_tests {
                     format!("{} is unreachable", request.url),
                 ))
             } else if matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+                let message: KdcProxyMessage = picky_asn1_der::from_bytes(&request.data)?;
+                let realm = message.target_domain.0.expect("the message has a target domain");
+                self.proxied_realms.push(realm.0.to_string());
                 Ok(request.data.clone())
             } else {
                 Ok(request.url.as_str().as_bytes().to_vec())
@@ -1471,19 +1488,37 @@ mod kdc_failover_tests {
         kerberos.kdc_cache.get(REALM).map(Url::as_str)
     }
 
-    // oracle: mutant a scoped proxy rejects the home realm or discovers a KDC for a referral.
+    // oracle: MS-KKDCP 2.2.2, target-domain is the realm of the KDC that the message is for
     #[rstest]
     #[case::http("http://gw.example.test/kdc")]
     #[case::https("https://gw.example.test/kdc")]
-    fn configured_proxy_accepts_only_the_home_realm(#[case] proxy: &str) {
+    fn configured_proxy_gets_the_messages_for_every_realm(#[case] proxy: &str) {
         let mut client = fake_client();
         client.realm = Some(REALM.into());
         client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
         let mut network = FakeNetwork::default();
-        let reply = send_in_realm(&mut client, &mut network, "example.com", NO_DISCOVERY).unwrap();
-        assert_eq!(reply, REQUEST);
+        for realm in [REALM, "OTHER.EXAMPLE.COM"] {
+            let reply = send_in_realm(&mut client, &mut network, realm, NO_DISCOVERY).unwrap();
+            assert_eq!(reply, REQUEST);
+        }
+        assert_eq!(network.requests(), [proxy, proxy]);
+        assert_eq!(network.proxied_realms, [REALM, "OTHER.EXAMPLE.COM"]);
+    }
+
+    #[test]
+    fn refusal_of_a_referral_by_the_proxy_names_the_realm() {
+        let proxy = "https://gw.example.test/kdc";
+        let mut client = fake_client();
+        client.realm = Some(REALM.into());
+        client.config = KerberosConfig::new_with_kdc_url(proxy, "client".into());
+        let mut network = FakeNetwork::unreachable(&[proxy]);
         let error = send_in_realm(&mut client, &mut network, "OTHER.EXAMPLE.COM", NO_DISCOVERY).unwrap_err();
-        assert_eq!(error.error_type, ErrorKind::TargetUnknown);
+        assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+        assert!(
+            error
+                .description
+                .starts_with("the KDC proxy did not serve the realm `OTHER.EXAMPLE.COM` of a referral: ")
+        );
         assert_eq!(network.requests(), [proxy]);
     }
 
