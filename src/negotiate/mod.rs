@@ -21,7 +21,7 @@ use crate::generator::{
 use crate::kdc::{KdcCandidates, detect_kdc_candidates};
 use crate::kerberos::client::principal::{get_client_principal_name, get_client_principal_realm};
 use crate::kerberos::config::KdcResolution;
-use crate::kerberos::{ClientPrincipal, InitiatorRequest};
+use crate::kerberos::{ClientIdentity, ClientPrincipal, InitiatorRequest};
 use crate::ntlm::{NtlmConfig, NtlmNames};
 use crate::security_buffer::BufferSummaryExt as _;
 #[allow(unused)]
@@ -764,6 +764,21 @@ impl Negotiate {
         }
 
         kerberos.client_principal()
+    }
+
+    /// Who logged on and the groups of this account, available as [`Negotiate::client_principal`] is.
+    ///
+    /// See [`Kerberos::client_identity`](crate::Kerberos::client_identity) for the difference between a ticket without
+    /// a PAC, a PAC that failed a check and an identity.
+    /// It fails with [`ErrorKind::OutOfSequence`] for a client that did not authenticate with Kerberos.
+    pub fn client_identity(&self) -> Result<Option<&ClientIdentity>> {
+        match &self.protocol {
+            NegotiatedProtocol::Kerberos(kerberos) if self.client_principal().is_some() => kerberos.client_identity(),
+            _ => Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "the client is not authenticated with Kerberos",
+            )),
+        }
     }
 
     /// What the client authenticated by a Kerberos acceptor asked for, available as [`Negotiate::client_principal`] is.

@@ -2,6 +2,7 @@ pub(crate) mod as_exchange;
 mod cache;
 mod extractors;
 mod generators;
+mod pac;
 
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,6 +10,8 @@ use std::time::Duration;
 
 use cache::AuthenticatorCacheRecord;
 pub use cache::AuthenticatorsCache;
+pub(crate) use pac::TicketPac;
+pub use pac::{ClientIdentity, Sid};
 use picky::oids;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3, IntegerAsn1,
@@ -533,6 +536,11 @@ pub async fn accept_security_context(
             }
             let (ticket_enc_part, ticket_decryption_key) = decrypted?;
             let replay_name = server_data.replay_name(ticket_decryption_key).clone();
+            let ticket_pac = TicketPac::from_ticket(
+                &ticket_enc_part,
+                ticket_decryption_key,
+                &CipherSuite::try_from(ap_req.0.ticket.0.0.enc_part.0.etype.0.0.as_slice())?,
+            );
             let session_key = SecretSlice::from(ticket_enc_part.0.key.0.key_value.0.0.clone());
 
             // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
@@ -725,6 +733,8 @@ pub async fn accept_security_context(
                 &ticket_enc_part.0.cname.0,
                 &ticket_enc_part.0.crealm.0,
             ));
+
+            server.ticket_pac = ticket_pac;
 
             server.initiator_request = cksum
                 .0
@@ -1303,6 +1313,7 @@ mod tests {
         use super::*;
         use crate::kerberos::client::generators::generate_ap_req;
         use crate::kerberos::flags::ApOptions as ApOptionsFlags;
+        use crate::kerberos::server::pac::test_data::TestPac;
         use crate::kerberos::{EncryptionParams, KERBEROS_VERSION};
 
         const SERVICE_KEY: [u8; 32] = [0x11; 32];
@@ -1330,6 +1341,9 @@ mod tests {
             bnd: Option<[u8; 16]>,
             /// The `AD-AUTH-DATA-AP-OPTIONS` value in `AD-IF-RELEVANT`, if the authenticator has one.
             ap_options: Option<Vec<u8>>,
+            auth_time: OffsetDateTime,
+            /// The PACs of the ticket, in `AD-IF-RELEVANT`.
+            pacs: Vec<Vec<u8>>,
         }
 
         impl Default for Spec {
@@ -1347,6 +1361,8 @@ mod tests {
                     authenticator_cname: alice(),
                     bnd: None,
                     ap_options: None,
+                    auth_time: OffsetDateTime::now_utc() - TimeDuration::minutes(1),
+                    pacs: Vec::new(),
                 }
             }
         }
@@ -1406,12 +1422,26 @@ mod tests {
                     tr_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![0])),
                     contents: ExplicitContextTag1::from(OctetStringAsn1::from(Vec::new())),
                 }),
-                auth_time: ExplicitContextTag5::from(time(now - TimeDuration::minutes(1))),
+                auth_time: ExplicitContextTag5::from(time(spec.auth_time)),
                 starttime: Optional::from(None),
                 endtime: ExplicitContextTag7::from(time(now + TimeDuration::hours(1))),
                 renew_till: Optional::from(None),
                 caddr: Optional::from(None),
-                authorization_data: Optional::from(None),
+                authorization_data: Optional::from((!spec.pacs.is_empty()).then(|| {
+                    let entry = |ad_type: Vec<u8>, ad_data: Vec<u8>| picky_krb::data_types::AuthorizationDataInner {
+                        ad_type: ExplicitContextTag0::from(IntegerAsn1::from(ad_type)),
+                        ad_data: ExplicitContextTag1::from(OctetStringAsn1::from(ad_data)),
+                    };
+                    let pacs = spec
+                        .pacs
+                        .iter()
+                        .map(|pac| entry(vec![0, 128], pac.clone()))
+                        .collect::<Vec<_>>();
+                    let pacs = picky_krb::data_types::AuthorizationData::from(pacs);
+                    picky_asn1::wrapper::ExplicitContextTag10::from(picky_krb::data_types::AuthorizationData::from(
+                        vec![entry(vec![AD_IF_RELEVANT], picky_asn1_der::to_vec(&pacs).unwrap())],
+                    ))
+                })),
             });
             let ticket = Ticket::from(TicketInner {
                 tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![spec.ticket_vno])),
@@ -1555,6 +1585,74 @@ mod tests {
                 GeneratorState::Completed(result) => result,
                 GeneratorState::Suspended(_) => Err(Error::new(ErrorKind::InternalError, "unexpected KDC request")),
             }
+        }
+
+        /// The acceptor after a login with a ticket that has the PACs of `pacs`.
+        fn logged_on(cipher_suite: CipherSuite, pacs: impl FnOnce(&TestPac) -> Vec<Vec<u8>>) -> Kerberos {
+            let mut spec = Spec::default();
+            let pac = TestPac::new(
+                "alice",
+                spec.auth_time,
+                &key(&SERVICE_KEY, &cipher_suite),
+                &cipher_suite,
+            );
+            spec.pacs = pacs(&pac);
+            spec.cipher_suite = cipher_suite;
+            let mut kerberos = acceptor_for(&spec.cipher_suite);
+            accept_token(&mut kerberos, &picky_asn1_der::to_vec(&ap_req(&spec)).unwrap()).unwrap();
+            kerberos
+        }
+
+        #[rstest]
+        #[case(CipherSuite::Aes256CtsHmacSha196)]
+        #[case(CipherSuite::Aes128CtsHmacSha196)]
+        fn the_identity_of_the_client_comes_from_the_pac_of_the_ticket(#[case] cipher_suite: CipherSuite) {
+            let kerberos = logged_on(cipher_suite, |pac| vec![pac.build()]);
+
+            let identity = kerberos.client_identity().unwrap().unwrap();
+
+            assert_eq!(identity.account_name(), "alice");
+            assert_eq!(identity.user_sid().to_string(), "S-1-5-21-1-2-3-1105");
+        }
+
+        #[test]
+        fn a_ticket_without_a_pac_has_no_identity() {
+            let kerberos = logged_on(CipherSuite::Aes256CtsHmacSha196, |_| Vec::new());
+
+            assert!(kerberos.client_identity().unwrap().is_none());
+            assert!(kerberos.client_principal().is_some());
+        }
+
+        #[test]
+        fn a_bad_pac_is_an_error_and_not_a_missing_identity() {
+            let kerberos = logged_on(CipherSuite::Aes256CtsHmacSha196, |pac| {
+                let mut pac = pac.build();
+                *pac.last_mut().unwrap() ^= 1;
+                pac[60] ^= 1;
+                vec![pac]
+            });
+
+            let error = kerberos.client_identity().unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::InvalidToken);
+            assert!(kerberos.client_principal().is_some());
+        }
+
+        #[test]
+        fn a_ticket_with_two_pacs_is_refused() {
+            let kerberos = logged_on(CipherSuite::Aes256CtsHmacSha196, |pac| vec![pac.build(), pac.build()]);
+
+            let error = kerberos.client_identity().unwrap_err();
+
+            assert!(error.description.contains("more than one"), "{error}");
+        }
+
+        #[test]
+        fn there_is_no_identity_before_the_login() {
+            assert_eq!(
+                acceptor().client_identity().unwrap_err().error_type,
+                ErrorKind::OutOfSequence
+            );
         }
 
         const TLS_BINDINGS: &[u8] = b"tls-server-end-point:0123456789abcdef0123456789abcdef";

@@ -20,7 +20,7 @@ use crate::generator::{
     Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
-use crate::kerberos::{self, ClientPrincipal, InitiatorRequest, Kerberos};
+use crate::kerberos::{self, ClientIdentity, ClientPrincipal, InitiatorRequest, Kerberos};
 use crate::network_client::NetworkClient;
 use crate::ntlm::{self, Ntlm, NtlmConfig, SIGNATURE_SIZE};
 use crate::pku2u::{self, Pku2u, Pku2uConfig};
@@ -921,6 +921,21 @@ impl SspiContext {
             SspiContext::Negotiate(negotiate) => negotiate.client_principal(),
             SspiContext::Kerberos(kerberos) => kerberos.client_principal(),
             _ => None,
+        }
+    }
+
+    /// Returns who logged on and the groups of this account.
+    ///
+    /// See [`Negotiate::client_identity`] and [`Kerberos::client_identity`].
+    /// It fails with [`ErrorKind::OutOfSequence`] for a client that did not authenticate with Kerberos.
+    pub fn client_identity(&self) -> crate::Result<Option<&ClientIdentity>> {
+        match self {
+            SspiContext::Negotiate(negotiate) => negotiate.client_identity(),
+            SspiContext::Kerberos(kerberos) => kerberos.client_identity(),
+            _ => Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "the client is not authenticated with Kerberos",
+            )),
         }
     }
 

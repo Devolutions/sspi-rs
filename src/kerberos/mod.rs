@@ -30,8 +30,10 @@ use url::Url;
 pub use self::client::initialize_security_context;
 use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
+use self::server::TicketPac;
 pub use self::server::{
-    AuthenticatorsCache, ClientPrincipal, InitiatorRequest, ServerProperties, accept_security_context,
+    AuthenticatorsCache, ClientIdentity, ClientPrincipal, InitiatorRequest, ServerProperties, Sid,
+    accept_security_context,
 };
 use super::channel_bindings::ChannelBindings;
 use crate::builders::ChangePassword;
@@ -158,6 +160,7 @@ pub struct Kerberos {
     pub(crate) krb5_user_to_user: bool,
     pub(crate) client_principal: Option<ClientPrincipal>,
     pub(crate) initiator_request: Option<InitiatorRequest>,
+    pub(crate) ticket_pac: TicketPac,
     pub(crate) server: Option<Box<ServerProperties>>,
     pub(crate) remote_seq_number: u32,
     /// KDC time minus local time, learned from a clock-skew error during AS pre-authentication.
@@ -180,12 +183,32 @@ impl Kerberos {
     /// Behind SPNEGO, the context is established before `Negotiate` checks the `mechListMIC` and the identities of the acceptor,
     /// so read the principal through `Negotiate::client_principal` instead.
     /// Unlike the `Username` from [`Sspi::query_context_names`], the name components and the realm keep the ticket's case.
+    /// The name is there also when the PAC of the ticket is bad: see [`client_identity`](Self::client_identity).
     pub fn client_principal(&self) -> Option<&ClientPrincipal> {
         if matches!(self.state, KerberosState::Final) {
             self.client_principal.as_ref()
         } else {
             None
         }
+    }
+
+    /// Returns who logged on and the groups of this account, on the server side of this context.
+    ///
+    /// * `Ok(Some(_))`: from the PAC of the ticket, which passed the checks that [`ClientIdentity`] tells.
+    /// * `Ok(None)`: the ticket has no PAC, as those of some KDCs that are not Active Directory.
+    /// * [`ErrorKind::InvalidToken`]: the PAC failed a check. Do not go on as if there were none.
+    /// * [`ErrorKind::OutOfSequence`]: there is no [`client_principal`](Self::client_principal) yet.
+    ///
+    /// A bad PAC does not fail the context itself, as some acceptors use only the name.
+    /// No other method tells that the PAC is missing or bad.
+    pub fn client_identity(&self) -> Result<Option<&ClientIdentity>> {
+        if self.client_principal().is_none() {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "the client is not authenticated with Kerberos",
+            ));
+        }
+        self.ticket_pac.identity()
     }
 
     /// Returns what the client asked for in the GSS checksum of its authenticator, on the server side of this context.
@@ -211,6 +234,7 @@ impl Kerberos {
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
+            ticket_pac: Default::default(),
             server: None,
             remote_seq_number: 0,
             clock_offset: Duration::ZERO,
@@ -238,6 +262,7 @@ impl Kerberos {
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
+            ticket_pac: Default::default(),
             server: Some(Box::new(server_properties)),
             remote_seq_number: 0,
             clock_offset: Duration::ZERO,
@@ -1266,6 +1291,7 @@ pub mod test_data {
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
+            ticket_pac: Default::default(),
             server: None,
             remote_seq_number: 0,
             clock_offset: time::Duration::ZERO,
@@ -1317,6 +1343,7 @@ pub mod test_data {
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
+            ticket_pac: Default::default(),
             server: Some(Box::new(fake_server_properties())),
             remote_seq_number: 0,
             clock_offset: time::Duration::ZERO,
