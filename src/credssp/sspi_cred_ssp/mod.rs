@@ -189,23 +189,6 @@ impl SspiCredSsp {
         negotiate.take_remote_guard_session()
     }
 
-    fn raw_peer_public_key(&mut self) -> Result<Vec<u8>> {
-        let peer_certificate = self.query_context_remote_cert()?.cert;
-
-        let raw_public_key = match peer_certificate
-            .tbs_certificate
-            .subject_public_key_info
-            .subject_public_key
-        {
-            picky_asn1_x509::PublicKey::Rsa(rsa_pk) => picky_asn1_der::to_vec(&rsa_pk.0)?,
-            picky_asn1_x509::PublicKey::Ec(ec) => picky_asn1_der::to_vec(&ec)?,
-            picky_asn1_x509::PublicKey::Ed(ed) => picky_asn1_der::to_vec(&ed)?,
-            picky_asn1_x509::PublicKey::Mldsa(mldsa) => picky_asn1_der::to_vec(&mldsa)?,
-        };
-
-        Ok(raw_public_key)
-    }
-
     /// Decrypts and checks the TsRequest of the server.
     ///
     /// The result has the version of the client, which answers in it.
@@ -639,7 +622,7 @@ impl SspiCredSsp {
                 ts_request.nego_tokens = Some(output_token.remove(0).buffer);
 
                 if result.status == SecurityStatus::Ok {
-                    let public_key = self.raw_peer_public_key()?;
+                    let public_key = self.tls_connection()?.raw_peer_public_key()?;
                     ts_request.pub_key_auth = Some(self.cred_ssp_context.encrypt_public_key(
                         &public_key,
                         EndpointType::Client,
@@ -679,7 +662,7 @@ impl SspiCredSsp {
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "Expected an encrypted public key"))?;
 
-                let peer_public_key = self.raw_peer_public_key()?;
+                let peer_public_key = self.tls_connection()?.raw_peer_public_key()?;
                 self.cred_ssp_context.decrypt_public_key(
                     &peer_public_key,
                     pub_key_auth.as_ref(),

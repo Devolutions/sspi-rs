@@ -475,6 +475,11 @@ impl TlsConnection {
         }
     }
 
+    /// Returns the `subjectPublicKey` of the server's certificate, without the tag and the length of its encoding.
+    ///
+    /// [Processing Events and Sequencing Rules](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/385a7489-d46b-464c-b224-f7340e308a5c)
+    ///
+    /// It is an `RSAPublicKey` structure for RSA, and the bytes of the key as they are for the other algorithms.
     pub(super) fn raw_peer_public_key(&self) -> Result<Vec<u8>> {
         let certificates = self.peer_certificates()?;
         let peer_certificate = certificates
@@ -489,9 +494,9 @@ impl TlsConnection {
             .subject_public_key
         {
             picky_asn1_x509::PublicKey::Rsa(rsa_pk) => picky_asn1_der::to_vec(&rsa_pk.0)?,
-            picky_asn1_x509::PublicKey::Ec(ec) => picky_asn1_der::to_vec(&ec)?,
-            picky_asn1_x509::PublicKey::Ed(ed) => picky_asn1_der::to_vec(&ed)?,
-            picky_asn1_x509::PublicKey::Mldsa(mldsa) => picky_asn1_der::to_vec(&mldsa)?,
+            picky_asn1_x509::PublicKey::Ec(ec) => ec.0.payload_view().to_vec(),
+            picky_asn1_x509::PublicKey::Ed(ed) => ed.0.payload_view().to_vec(),
+            picky_asn1_x509::PublicKey::Mldsa(mldsa) => mldsa.0.payload_view().to_vec(),
         };
 
         Ok(raw_public_key)

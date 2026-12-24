@@ -1830,7 +1830,7 @@ mod sspi_exchange {
     use std::sync::LazyLock;
 
     use picky::hash::HashAlgorithm;
-    use picky::key::PrivateKey;
+    use picky::key::{EcCurve, PrivateKey};
     use picky::signature::SignatureAlgorithm;
     use picky::x509::certificate::CertificateBuilder;
     use picky::x509::date::UtcDate;
@@ -1998,8 +1998,12 @@ mod sspi_exchange {
             let status = result?;
             self.final_output = status == SecurityStatus::Ok;
             self.input.clear();
-            self.tls.read_tls(&mut output.as_slice()).unwrap();
-            let state = self.tls.process_new_packets().unwrap();
+            let mut output = output.as_slice();
+            let mut state = self.tls.process_new_packets().unwrap();
+            while !output.is_empty() {
+                self.tls.read_tls(&mut output).unwrap();
+                state = self.tls.process_new_packets().unwrap();
+            }
             if state.plaintext_bytes_to_read() != 0 {
                 let mut plaintext = vec![0; state.plaintext_bytes_to_read()];
                 self.tls.reader().read_exact(&mut plaintext).unwrap();
@@ -2108,6 +2112,50 @@ mod sspi_exchange {
         let error = result.unwrap_err();
         assert_eq!(error.error_type, ErrorKind::EncryptFailure);
         assert!(error.description.contains("BadSignature"), "{error}");
+    }
+
+    impl Exchange {
+        /// The server has an EC certificate, and sends it `count` times in a row as its chain.
+        fn with_ec_server(version: &'static rustls::SupportedProtocolVersion, count: usize) -> Self {
+            // SEC 1 §2.3.3: an uncompressed point of P-256 has 65 bytes.
+            const POINT_LEN: usize = 65;
+
+            let mut exchange = Self::new(CredSspMode::WithCredentials, true);
+            let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+            let certificate = CertificateBuilder::new()
+                .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2040, 1, 1).unwrap())
+                .self_signed(DirectoryName::new_common_name("synthetic.example.com"), &key)
+                .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
+                .build()
+                .unwrap()
+                .to_der()
+                .unwrap();
+            let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(certificate); count],
+                    PrivatePkcs8KeyDer::from(key.to_pkcs8().unwrap()).into(),
+                )
+                .unwrap();
+            exchange.tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let public_key_info = key.to_public_key().unwrap().to_der().unwrap();
+            exchange.peer.public_key = public_key_info[public_key_info.len() - POINT_LEN..].to_vec();
+            exchange
+        }
+    }
+
+    // oracle: MS-CSSP §3.1.5: the key is the `subjectPublicKey` without the tag and the length of its ASN.1 encoding
+    #[rstest]
+    #[case::tls_1_2(&rustls::version::TLS12)]
+    #[case::tls_1_3(&rustls::version::TLS13)]
+    fn credssp_sspi_authenticates_to_a_server_with_an_ec_key(
+        #[case] version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let mut exchange = Exchange::with_ec_server(version, 1);
+
+        exchange.finish(false);
+
+        assert!(exchange.peer.binding_verified);
     }
 
     // oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on
