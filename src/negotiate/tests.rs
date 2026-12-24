@@ -381,3 +381,22 @@ mod final_token_without_mech_list_mic {
         assert_eq!(error.error_type, ErrorKind::InvalidParameter);
     }
 }
+
+// oracle: mutant the name of the caller is not lost when Negotiate replaces NTLM
+#[test]
+fn kerberos_that_negotiate_creates_knows_the_kdc_host_name() {
+    let kdc_host_name = Some("kdc.example.com".to_owned());
+    let config = NegotiateConfig::new(
+        Box::new(NtlmConfig::new("client".to_owned())),
+        Some("kerberos,!ntlm".to_owned()),
+        "client".to_owned(),
+    )
+    .with_kdc_host_name(kdc_host_name.clone());
+
+    let negotiate = Negotiate::new_client(config).unwrap();
+
+    let NegotiatedProtocol::Kerberos(kerberos) = negotiate.negotiated_protocol() else {
+        panic!("expected Kerberos");
+    };
+    assert_eq!(kerberos.config().kdc_host_name, kdc_host_name);
+}

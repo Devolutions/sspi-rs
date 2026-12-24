@@ -155,6 +155,7 @@ mod tests {
             },
             auth_identity: None,
             client_computer_name: "acceptor".to_owned(),
+            kdc_host_name: None,
             mode: NegotiateMode::Server(Vec::new()),
             mech_types: Vec::new(),
             mic_verified: false,

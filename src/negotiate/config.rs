@@ -23,6 +23,12 @@ pub struct NegotiateConfig {
     ///
     /// See [`KerberosConfig::enforce_kdc_ca_cert`](crate::KerberosConfig::enforce_kdc_ca_cert).
     pub enforce_kdc_ca_cert: bool,
+    /// The host name of the KDC, for the Kerberos instances that Negotiate creates itself.
+    ///
+    /// Negotiate creates one, for example, when it switches from NTLM to Kerberos.
+    /// It does not change `protocol_config`, which has its own name.
+    /// See [`KerberosConfig::kdc_host_name`](crate::KerberosConfig::kdc_host_name).
+    pub kdc_host_name: Option<String>,
 }
 
 impl NegotiateConfig {
@@ -48,6 +54,7 @@ impl NegotiateConfig {
             package_list,
             client_computer_name,
             enforce_kdc_ca_cert: false,
+            kdc_host_name: None,
         }
     }
 
@@ -57,6 +64,7 @@ impl NegotiateConfig {
             package_list: None,
             client_computer_name,
             enforce_kdc_ca_cert: false,
+            kdc_host_name: None,
         }
     }
 
@@ -64,6 +72,13 @@ impl NegotiateConfig {
     #[must_use]
     pub fn with_enforce_kdc_ca_cert(mut self, enforce_kdc_ca_cert: bool) -> Self {
         self.enforce_kdc_ca_cert = enforce_kdc_ca_cert;
+        self
+    }
+
+    /// Sets [`NegotiateConfig::kdc_host_name`].
+    #[must_use]
+    pub fn with_kdc_host_name(mut self, kdc_host_name: Option<String>) -> Self {
+        self.kdc_host_name = kdc_host_name;
         self
     }
 }
@@ -75,6 +90,7 @@ impl Clone for NegotiateConfig {
             package_list: self.package_list.clone(),
             client_computer_name: self.client_computer_name.clone(),
             enforce_kdc_ca_cert: self.enforce_kdc_ca_cert,
+            kdc_host_name: self.kdc_host_name.clone(),
         }
     }
 }

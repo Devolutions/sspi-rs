@@ -75,7 +75,7 @@ use super::sec_buffer::{
     sec_buffer_desc_to_security_buffers,
 };
 use super::sec_pkg_info::{RawSecPkgInfoA, RawSecPkgInfoW, SecNegoInfoA, SecNegoInfoW, SecPkgInfoA, SecPkgInfoW};
-use super::sec_winnt_auth_identity::auth_data_to_identity_buffers;
+use super::sec_winnt_auth_identity::{auth_data_to_identity_buffers, kdc_host_name_from_env};
 use super::utils::{hostname, log_sec_handle};
 use crate::network_client::HostNetworkClient;
 use crate::utils::into_raw_ptr;
@@ -485,9 +485,11 @@ pub(crate) fn release_credentials(handle: c_ulonglong) -> Result<bool> {
 
 fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negotiate> {
     let client_computer_name = attributes.hostname()?;
+    let kdc_host_name = kdc_host_name_from_env()?;
 
     let negotiate_config = if let Some(kdc_url) = attributes.kdc_url() {
-        let kerberos_config = KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name.clone());
+        let kerberos_config = KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name.clone())
+            .with_kdc_host_name(kdc_host_name.clone());
 
         NegotiateConfig::new(
             Box::new(kerberos_config),
@@ -502,7 +504,7 @@ fn create_negotiate_context(attributes: &CredentialsAttributes) -> Result<Negoti
         )
     };
 
-    let mut negotiate = Negotiate::new_client(negotiate_config)?;
+    let mut negotiate = Negotiate::new_client(negotiate_config.with_kdc_host_name(kdc_host_name))?;
     negotiate.set_ntlm_names(attributes.ntlm_names.clone());
 
     Ok(negotiate)
@@ -634,15 +636,14 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
             kerberos::PKG_NAME => {
                 let client_computer_name = attributes.hostname()?;
 
-                if let Some(kdc_url) = attributes.kdc_url() {
-                    SspiContext::Kerberos(Kerberos::new_client_from_config(KerberosConfig::new_with_kdc_url(
-                        &kdc_url,
-                        client_computer_name,
-                    ))?)
+                let krb_config = if let Some(kdc_url) = attributes.kdc_url() {
+                    KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name)
                 } else {
-                    let krb_config = KerberosConfig::new(KdcResolution::KdcUrl(None), client_computer_name);
-                    SspiContext::Kerberos(Kerberos::new_client_from_config(krb_config)?)
-                }
+                    KerberosConfig::new(KdcResolution::KdcUrl(None), client_computer_name)
+                };
+                let krb_config = krb_config.with_kdc_host_name(kdc_host_name_from_env()?);
+
+                SspiContext::Kerberos(Kerberos::new_client_from_config(krb_config)?)
             }
             ntlm::PKG_NAME => {
                 let hostname = attributes.hostname()?;

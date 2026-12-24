@@ -128,10 +128,16 @@ fn check_kdc_certificate_subject(certificate: &Certificate, kdc: ExpectedKdc<'_>
     if (is_for_kdc && names_realm) || ((is_for_kdc || is_for_server) && names_host) {
         Ok(())
     } else {
+        let missing = if kdc.host_names.is_empty() {
+            "no KDC host name is configured: set the host name of the KDC, or issue a KDC certificate to it"
+        } else {
+            "it does not name the configured KDC host"
+        };
+
         Err(Error::new(
             ErrorKind::Pku2uCertFailure,
             format!(
-                "KDC certificate is neither for a KDC of the realm {} nor for a configured KDC host",
+                "KDC certificate is not for a KDC of the realm {}, and {missing}",
                 kdc.realm
             ),
         ))
@@ -992,6 +998,7 @@ mod tests {
         let error = check(&certificate, &[]).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
+        assert!(error.description.contains("set the host name of the KDC"), "{error}");
     }
 
     // oracle: spec RFC 5280 §4.2.1.3 (`digitalSignature` is asserted for a key that verifies signatures)

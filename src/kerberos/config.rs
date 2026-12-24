@@ -56,6 +56,14 @@ pub struct KerberosConfig {
     /// the identity has none.
     /// It must also be the certificate of a KDC of the realm, or name the host of a configured KDC.
     pub enforce_kdc_ca_cert: bool,
+    /// The host name of the KDC, for a client that cannot tell it from a KDC URL.
+    ///
+    /// The certificate of a domain controller may be one for any server, instead of one for a KDC of the realm.
+    /// A smart card logon accepts such a certificate only if it names the host of the KDC.
+    /// The client knows this host from a `tcp` or `udp` KDC URL, but not behind a KDC proxy, with IAKerb, or if DNS names
+    /// the KDC.
+    /// If it is set, it is used instead of the host of the KDC URL.
+    pub kdc_host_name: Option<String>,
 }
 
 impl ProtocolConfig for KerberosConfig {
@@ -84,6 +92,7 @@ impl KerberosConfig {
             kdc_resolution,
             client_computer_name,
             enforce_kdc_ca_cert: false,
+            kdc_host_name: None,
         }
     }
 
@@ -104,11 +113,23 @@ impl KerberosConfig {
         self
     }
 
+    /// Sets [`KerberosConfig::kdc_host_name`].
+    #[must_use]
+    pub fn with_kdc_host_name(mut self, kdc_host_name: Option<String>) -> Self {
+        self.kdc_host_name = kdc_host_name;
+        self
+    }
+
     /// Returns the names of the hosts that are configured as KDCs of `realm`.
     ///
+    /// It is [`KerberosConfig::kdc_host_name`] alone if it is set.
     /// The host of a KDC proxy is not one of them, and neither is a host that was found in DNS.
     #[cfg(feature = "scard")]
     pub(crate) fn kdc_host_names(&self, realm: &str) -> Vec<String> {
+        if let Some(kdc_host_name) = &self.kdc_host_name {
+            return vec![kdc_host_name.clone()];
+        }
+
         let urls = match &self.kdc_resolution {
             KdcResolution::IAKerb => Vec::new(),
             KdcResolution::KdcUrl(Some(kdc_url)) => vec![kdc_url.clone()],
@@ -175,6 +196,16 @@ mod tests {
         let config = KerberosConfig::new_with_kdc_url(kdc_url, "client".to_owned());
 
         assert_eq!(config.kdc_host_names("EXAMPLE.COM"), expected);
+    }
+
+    #[rstest]
+    #[case::proxy("https://gateway.example.com/KdcProxy")]
+    #[case::kdc_with_an_alias("tcp://alias.example.com")]
+    fn host_name_of_the_caller_is_used_instead_of_the_url(#[case] kdc_url: &str) {
+        let config = KerberosConfig::new_with_kdc_url(kdc_url, "client".to_owned())
+            .with_kdc_host_name(Some("kdc.example.com".to_owned()));
+
+        assert_eq!(config.kdc_host_names("EXAMPLE.COM"), ["kdc.example.com"]);
     }
 
     #[test]

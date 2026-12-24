@@ -12,8 +12,8 @@ use sspi::SecurityStatus::ContinueNeeded;
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::{
-    AuthIdentityBuffers, CredentialsBuffers, ErrorKind, Ntlm, PackageCapabilities, SecurityStatus, U16CString,
-    Utf16String, Utf16StringExt,
+    AuthIdentityBuffers, CredentialsBuffers, ErrorKind, NegotiatedProtocol, Ntlm, PackageCapabilities, SecurityStatus,
+    U16CString, Utf16String, Utf16StringExt, kerberos, negotiate,
 };
 
 use crate::sspi::common::{AcceptSecurityContext, DeleteSecurityContext, FreeContextBuffer, FreeCredentialsHandle};
@@ -23,15 +23,15 @@ use crate::sspi::sec_handle::{
     AcquireCredentialsHandleA, AcquireCredentialsHandleW, CredentialsHandle, CredentialsRegistry,
     InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS, QueryContextAttributesA,
     QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW, SspiHandle,
-    credentials_by_handle,
+    credentials_by_handle, p_ctxt_handle_to_sspi_context,
 };
 use crate::sspi::sec_pkg_info::{
     EnumerateSecurityPackagesA, EnumerateSecurityPackagesW, PSecPkgInfoA, PSecPkgInfoW, QuerySecurityPackageInfoA,
     QuerySecurityPackageInfoW, SecPkgInfoA, SecPkgInfoW,
 };
 use crate::sspi::sec_winnt_auth_identity::{
-    SEC_WINNT_AUTH_IDENTITY_ANSI, SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_VERSION,
-    SecWinntAuthIdentityA, SecWinntAuthIdentityExW, SecWinntAuthIdentityW,
+    SCARD_KDC_HOST_NAME_ENV, SEC_WINNT_AUTH_IDENTITY_ANSI, SEC_WINNT_AUTH_IDENTITY_UNICODE,
+    SEC_WINNT_AUTH_IDENTITY_VERSION, SecWinntAuthIdentityA, SecWinntAuthIdentityExW, SecWinntAuthIdentityW,
 };
 use crate::utils::into_raw_ptr;
 
@@ -2077,5 +2077,50 @@ mod kerberos_acceptor {
         }
         free_credentials_handle(&mut client_credentials);
         free_credentials_handle(&mut server_credentials);
+    }
+}
+
+/// Runs itself in another process that has the variable in its environment.
+// oracle: mutant the name of the environment reaches the configuration of Kerberos
+#[test]
+fn kdc_host_name_of_the_environment_reaches_the_contexts() {
+    const KDC_HOST_NAME: &str = "kdc.example.com";
+
+    if std::env::var_os(SCARD_KDC_HOST_NAME_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sspi::sec_handle::tests::kdc_host_name_of_the_environment_reaches_the_contexts",
+            ])
+            .env(SCARD_KDC_HOST_NAME_ENV, KDC_HOST_NAME)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+
+    let attributes = CredentialsAttributes {
+        kdc_url: Some("https://gateway.example.com/KdcProxy".to_owned()),
+        ..CredentialsAttributes::default()
+    };
+    for package in [negotiate::PKG_NAME, kerberos::PKG_NAME] {
+        let mut context = null_mut();
+
+        // SAFETY: `context` is null.
+        let mut handle = unsafe { p_ctxt_handle_to_sspi_context(&mut context, Some(package), &attributes) }.unwrap();
+
+        // SAFETY: the handle was just created, and nothing else refers to it.
+        let sspi_context = &unsafe { handle.as_mut() }.sspi_context;
+        let sspi_context = sspi_context.lock().unwrap();
+        let config = match &*sspi_context {
+            SspiContext::Kerberos(kerberos) => kerberos.config(),
+            SspiContext::Negotiate(negotiate) => match negotiate.negotiated_protocol() {
+                NegotiatedProtocol::Kerberos(kerberos) => kerberos.config(),
+                protocol => panic!("unexpected protocol: {protocol:?}"),
+            },
+            context => panic!("unexpected context: {context:?}"),
+        };
+        assert_eq!(config.kdc_host_name.as_deref(), Some(KDC_HOST_NAME), "{package}");
     }
 }

@@ -40,6 +40,11 @@ pub const SCARD_CA_CERT_PATH_ENV: &str = "SSPI_SCARD_CA_CERT_PATH";
 #[cfg(feature = "scard")]
 pub const SCARD_CA_CERT_DATA_ENV: &str = "SSPI_SCARD_CA_CERT_DATA";
 
+/// The host name of the KDC for a smart card logon through a KDC proxy.
+///
+/// It is read when a Kerberos or Negotiate context is created. See [`sspi::KerberosConfig::kdc_host_name`].
+pub const SCARD_KDC_HOST_NAME_ENV: &str = "SSPI_SCARD_KDC_HOST_NAME";
+
 /// Returns auth identity version and flags.
 ///
 /// # Safety
@@ -490,30 +495,37 @@ fn collect_smart_card_creds(
     Ok(credentials)
 }
 
+/// Reads the optional host name of the KDC from the environment.
+///
+/// See [SCARD_KDC_HOST_NAME_ENV].
+pub(crate) fn kdc_host_name_from_env() -> Result<Option<String>> {
+    Ok(read_env(SCARD_KDC_HOST_NAME_ENV)?.filter(|name| !name.is_empty()))
+}
+
+fn read_env(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::new(
+            ErrorKind::InvalidParameter,
+            format!("{name} env variable contains invalid unicode data"),
+        )),
+    }
+}
+
 /// Reads the optional KDC CA certificate from the environment.
 ///
 /// See [SCARD_CA_CERT_DATA_ENV] and [SCARD_CA_CERT_PATH_ENV].
 #[cfg(feature = "scard")]
 fn ca_cert_from_env() -> Result<Option<sspi::CertificateRaw>> {
-    let data = read(SCARD_CA_CERT_DATA_ENV)?;
+    let data = read_env(SCARD_CA_CERT_DATA_ENV)?;
     let path = if data.is_none() {
-        read(SCARD_CA_CERT_PATH_ENV)?
+        read_env(SCARD_CA_CERT_PATH_ENV)?
     } else {
         None
     };
 
-    return ca_cert_from_values(data.as_deref(), path.as_deref());
-
-    fn read(name: &str) -> Result<Option<String>> {
-        match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(Error::new(
-                ErrorKind::InvalidParameter,
-                format!("{name} env variable contains invalid unicode data"),
-            )),
-        }
-    }
+    ca_cert_from_values(data.as_deref(), path.as_deref())
 }
 
 /// Parses the optional KDC CA certificate.
