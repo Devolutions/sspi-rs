@@ -130,6 +130,123 @@ fn credssp_ntlm() {
     run_credssp(&mut client, &mut server, &auth_identity, &mut network_client);
 }
 
+/// The configurations of a client and a server that authenticate `identity` with NTLM and speak version `version`.
+fn ntlm_pair_of_version(
+    identity: &AuthIdentity,
+    version: u32,
+) -> (
+    sspi::Result<CredSspClient>,
+    sspi::Result<CredSspServer<CredentialsProxyImpl<'_>>>,
+) {
+    let client = CredSspClient::new_with_version(
+        PUBLIC_KEY.to_vec(),
+        Credentials::AuthIdentity(identity.clone()),
+        CredSspMode::WithCredentials,
+        version,
+        ClientMode::Ntlm(NtlmConfig {
+            client_computer_name: Some(CLIENT_COMPUTER_NAME.to_owned()),
+        }),
+        TARGET_NAME.to_owned(),
+    );
+    let server = CredSspServer::new_with_version(
+        PUBLIC_KEY.to_vec(),
+        CredentialsProxyImpl::new(identity),
+        version,
+        ServerMode::Ntlm(NtlmConfig {
+            client_computer_name: Some(SERVER_COMPUTER_NAME.to_owned()),
+        }),
+    );
+
+    (client, server)
+}
+
+// oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on
+#[rstest]
+#[case::version_5(5)]
+#[case::version_6(6)]
+fn credssp_authenticates_with_the_versions_that_bind_a_nonce(#[case] version: u32) {
+    let identity = ntlm_identity();
+    let (client, server) = ntlm_pair_of_version(&identity, version);
+
+    run_credssp(
+        &mut client.unwrap(),
+        &mut server.unwrap(),
+        &identity,
+        &mut NetworkClientMock { kdc: KdcMock::empty() },
+    );
+}
+
+// oracle: MS-CSSP §3.1.5: the versions before 5 have no `clientNonce`
+#[rstest]
+#[case::version_2(2)]
+#[case::version_3(3)]
+#[case::version_4(4)]
+fn credssp_does_not_speak_a_version_without_a_nonce(#[case] version: u32) {
+    let identity = ntlm_identity();
+    let (client, server) = ntlm_pair_of_version(&identity, version);
+
+    assert_eq!(client.unwrap_err().error_type, ErrorKind::UnsupportedFunction);
+    let Err(error) = server else {
+        panic!("the server must refuse version {version}")
+    };
+    assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
+}
+
+// oracle: MS-CSSP §3.1.5: the versions before 5 have no `clientNonce`
+#[rstest]
+#[case::version_2(2)]
+#[case::version_3(3)]
+#[case::version_4(4)]
+fn credssp_client_refuses_a_server_of_a_version_without_a_nonce(#[case] version: u32) {
+    let identity = ntlm_identity();
+    let (client, server) = ntlm_pair_of_version(&identity, 6);
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+    let mut network = NetworkClientMock { kdc: KdcMock::empty() };
+    let ClientState::ReplyNeeded(request) = client
+        .process(TsRequest::default())
+        .resolve_with_client(&mut network)
+        .unwrap()
+    else {
+        panic!("the client must wait for the challenge")
+    };
+    let ServerState::ReplyNeeded(mut challenge) = server.process(request).resolve_with_client(&mut network).unwrap()
+    else {
+        panic!("the server must send its challenge")
+    };
+    challenge.version = version;
+
+    let error = client.process(challenge).resolve_with_client(&mut network).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
+}
+
+// oracle: MS-CSSP §3.1.5: the versions before 5 have no `clientNonce`
+#[rstest]
+#[case::version_2(2)]
+#[case::version_3(3)]
+#[case::version_4(4)]
+fn credssp_server_refuses_a_client_of_a_version_without_a_nonce(#[case] version: u32) {
+    let identity = ntlm_identity();
+    let (client, server) = ntlm_pair_of_version(&identity, 6);
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+    let mut network = NetworkClientMock { kdc: KdcMock::empty() };
+    let ClientState::ReplyNeeded(mut request) = client
+        .process(TsRequest::default())
+        .resolve_with_client(&mut network)
+        .unwrap()
+    else {
+        panic!("the client must wait for the challenge")
+    };
+    request.version = version;
+
+    let error = server.process(request).resolve_with_client(&mut network).unwrap_err();
+
+    assert_eq!(error.error.error_type, ErrorKind::UnsupportedFunction);
+    let answer = error.ts_request.expect("the client must be told");
+    assert_eq!(answer.version, 6);
+    assert!(answer.error_code.is_some());
+}
+
 #[test]
 fn credssp_kerberos() {
     // CredSSP with Kerberos inside requires SPNEGO. We cannot use Kerberos inside CredSSP without SPNEGO.
@@ -1738,6 +1855,8 @@ mod sspi_exchange {
         requests: Arc<Mutex<Vec<RecordedTgsReq>>>,
         input: Vec<u8>,
         final_output: bool,
+        /// The version that the server announces.
+        server_version: u32,
     }
 
     impl Exchange {
@@ -1803,6 +1922,7 @@ mod sspi_exchange {
                 requests,
                 input: Vec::new(),
                 final_output: false,
+                server_version: 6,
             }
         }
 
@@ -1847,7 +1967,8 @@ mod sspi_exchange {
                 self.tls.reader().read_exact(&mut plaintext).unwrap();
                 let request = TsRequest::from_buffer(&plaintext).unwrap();
                 assert_eq!(request.auth_info.is_some(), self.final_output);
-                if let Some(response) = self.peer.process(request, &self.network)? {
+                if let Some(mut response) = self.peer.process(request, &self.network)? {
+                    response.version = self.server_version;
                     let mut encoded = Vec::new();
                     response.encode_ts_request(&mut encoded).unwrap();
                     self.tls.writer().write_all(&encoded).unwrap();
@@ -1869,6 +1990,45 @@ mod sspi_exchange {
             }
             panic!("in-memory TLS/CredSSP exchange did not finish")
         }
+
+        /// Runs the exchange until the client refuses to go on.
+        fn fail(&mut self) -> sspi::Error {
+            for _ in 0..12 {
+                match self.step(false) {
+                    Ok(()) => assert!(!self.final_output, "the client must not send its credentials"),
+                    Err(error) => {
+                        assert!(self.peer.auth_info.is_none());
+                        return error;
+                    }
+                }
+            }
+            panic!("in-memory TLS/CredSSP exchange did not finish")
+        }
+    }
+
+    // oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on
+    #[test]
+    fn credssp_sspi_authenticates_to_a_server_of_version_5() {
+        let mut exchange = Exchange::new(CredSspMode::WithCredentials, true);
+        exchange.server_version = 5;
+
+        exchange.finish(false);
+
+        assert!(exchange.peer.binding_verified);
+    }
+
+    // oracle: MS-CSSP §3.1.5: the versions before 5 have no `clientNonce`
+    #[rstest]
+    #[case::version_2(2)]
+    #[case::version_3(3)]
+    #[case::version_4(4)]
+    fn credssp_sspi_refuses_a_server_of_a_version_without_a_nonce(#[case] version: u32) {
+        let mut exchange = Exchange::new(CredSspMode::WithCredentials, true);
+        exchange.server_version = version;
+
+        let error = exchange.fail();
+
+        assert_eq!(error.error_type, ErrorKind::UnsupportedFunction);
     }
 
     #[test]

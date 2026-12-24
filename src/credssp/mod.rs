@@ -2,14 +2,14 @@
 pub mod sspi_cred_ssp;
 mod ts_request;
 
-use std::io;
+use std::{io, mem};
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
-use ts_request::{NONCE_SIZE, TS_REQUEST_VERSION};
+use ts_request::{MIN_TS_REQUEST_VERSION, NONCE_SIZE, TS_REQUEST_VERSION};
 pub use ts_request::{NStatusCode, TsRequest, read_ts_credentials, write_ts_credentials};
 
 #[cfg(feature = "tsssp")]
@@ -259,26 +259,19 @@ impl CredSspClient {
         client_mode: ClientMode,
         service_principal_name: String,
     ) -> crate::Result<Self> {
-        check_client_mode(cred_ssp_mode, &client_mode)?;
-
-        let mut rng = StdRng::try_from_rng(&mut SysRng)?;
-        let mut client_nonce = [0; NONCE_SIZE];
-        rng.fill_bytes(&mut client_nonce);
-        Ok(Self {
-            state: CredSspState::NegoToken,
-            context: None,
-            credentials,
+        Self::new_with_version(
             public_key,
+            credentials,
             cred_ssp_mode,
-            client_nonce,
-            credentials_handle: None,
-            ts_request_version: TS_REQUEST_VERSION,
-            client_mode: Some(client_mode),
+            TS_REQUEST_VERSION,
+            client_mode,
             service_principal_name,
-            remote_guard_ntlm: None,
-        })
+        )
     }
 
+    /// Same as [`CredSspClient::new`], with the version of the protocol that the client announces.
+    ///
+    /// It fails with [`ErrorKind::UnsupportedFunction`] for a version below 5.
     pub fn new_with_version(
         public_key: Vec<u8>,
         credentials: Credentials,
@@ -287,6 +280,7 @@ impl CredSspClient {
         client_mode: ClientMode,
         service_principal_name: String,
     ) -> crate::Result<Self> {
+        check_ts_request_version(ts_request_version)?;
         check_client_mode(cred_ssp_mode, &client_mode)?;
 
         let mut rng = StdRng::try_from_rng(&mut SysRng)?;
@@ -400,10 +394,6 @@ impl CredSspClient {
                 if result.status == SecurityStatus::Ok {
                     debug!("CredSSp finished NLA stage.");
 
-                    let peer_version =
-                        self.context.as_ref().unwrap().peer_version.expect(
-                            "An encrypt public key client function cannot be fired without any incoming TSRequest",
-                        );
                     ts_request.pub_key_auth = Some(
                         self.context
                             .as_mut()
@@ -411,8 +401,7 @@ impl CredSspClient {
                             .encrypt_public_key(
                                 self.public_key.as_ref(),
                                 EndpointType::Client,
-                                &Some(self.client_nonce),
-                                peer_version,
+                                Some(&self.client_nonce),
                             )?,
                     );
                     ts_request.client_nonce = Some(self.client_nonce);
@@ -437,18 +426,11 @@ impl CredSspClient {
                         String::from("CredSSP client expected an encrypted public key"),
                     )
                 })?;
-                let peer_version = self
-                    .context
-                    .as_ref()
-                    .expect("Should not panic because the CredSSP context is set before")
-                    .peer_version
-                    .expect("An decrypt public key client function cannot be fired without any incoming TSRequest");
                 self.context.as_mut().unwrap().decrypt_public_key(
                     self.public_key.as_ref(),
                     pub_key_auth.as_ref(),
                     EndpointType::Client,
-                    &Some(self.client_nonce),
-                    peer_version,
+                    Some(&self.client_nonce),
                 )?;
 
                 ts_request.auth_info = Some(
@@ -600,24 +582,20 @@ pub struct CredSspServer<C: CredentialsProxy<AuthenticationData = AuthIdentity>>
 
 impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServer<C> {
     pub fn new(public_key: Vec<u8>, credentials: C, client_mode: ServerMode) -> crate::Result<Self> {
-        Ok(Self {
-            state: CredSspState::NegoToken,
-            context: None,
-            credentials,
-            public_key,
-            credentials_handle: None,
-            ts_request_version: TS_REQUEST_VERSION,
-            context_config: Some(client_mode),
-            authorizes_kerberos_externally: false,
-        })
+        Self::new_with_version(public_key, credentials, TS_REQUEST_VERSION, client_mode)
     }
 
+    /// Same as [`CredSspServer::new`], with the version of the protocol that the server announces.
+    ///
+    /// It fails with [`ErrorKind::UnsupportedFunction`] for a version below 5.
     pub fn new_with_version(
         public_key: Vec<u8>,
         credentials: C,
         ts_request_version: u32,
         client_mode: ServerMode,
     ) -> crate::Result<Self> {
+        check_ts_request_version(ts_request_version)?;
+
         Ok(Self {
             state: CredSspState::NegoToken,
             context: None,
@@ -685,26 +663,13 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
     fn exchange_pub_key_auth(
         &mut self,
         pub_key_auth: &[u8],
-        client_nonce: &Option<[u8; NONCE_SIZE]>,
+        client_nonce: Option<&[u8; NONCE_SIZE]>,
     ) -> crate::Result<Vec<u8>> {
-        let peer_version = self
-            .context
-            .as_ref()
-            .unwrap()
-            .peer_version
-            .expect("a decrypt public key server function cannot be fired without any incoming TSRequest");
-
         let context = self.context.as_mut().unwrap();
 
-        context.decrypt_public_key(
-            &self.public_key,
-            pub_key_auth,
-            EndpointType::Server,
-            client_nonce,
-            peer_version,
-        )?;
+        context.decrypt_public_key(&self.public_key, pub_key_auth, EndpointType::Server, client_nonce)?;
 
-        context.encrypt_public_key(&self.public_key, EndpointType::Server, client_nonce, peer_version)
+        context.encrypt_public_key(&self.public_key, EndpointType::Server, client_nonce)
     }
 
     #[instrument(fields(state = ?self.state), skip_all)]
@@ -722,6 +687,8 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
         yield_point: &mut YieldPointLocal,
         mut ts_request: TsRequest,
     ) -> Result<ServerState, ServerError> {
+        let peer_version = mem::replace(&mut ts_request.version, self.ts_request_version);
+
         if self.context.is_none() {
             self.context = match self
                 .context_config
@@ -766,11 +733,9 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             self.context
                 .as_mut()
                 .expect("Should not panic because the CredSSP context is set before")
-                .check_peer_version(ts_request.version),
+                .check_peer_version(peer_version),
             ts_request
         );
-
-        ts_request.version = self.ts_request_version;
 
         match self.state {
             CredSspState::AuthInfo => {
@@ -865,7 +830,7 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                             ts_request.nego_tokens = None;
 
                             let pub_key_auth = try_cred_ssp_server!(
-                                self.exchange_pub_key_auth(pub_key_auth, &ts_request.client_nonce),
+                                self.exchange_pub_key_auth(pub_key_auth, ts_request.client_nonce.as_ref()),
                                 ts_request
                             );
                             ts_request.pub_key_auth = Some(pub_key_auth);
@@ -916,7 +881,7 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                 );
 
                 let pub_key_auth = try_cred_ssp_server!(
-                    self.exchange_pub_key_auth(&pub_key_auth, &ts_request.client_nonce),
+                    self.exchange_pub_key_auth(&pub_key_auth, ts_request.client_nonce.as_ref()),
                     ts_request
                 );
                 ts_request.pub_key_auth = Some(pub_key_auth);
@@ -1467,47 +1432,35 @@ impl CredSspContext {
         }
     }
 
-    fn check_peer_version(&mut self, other_peer_version: u32) -> crate::Result<()> {
-        if let Some(peer_version) = self.peer_version {
-            if peer_version != other_peer_version {
-                Err(Error::new(
-                    ErrorKind::MessageAltered,
-                    format!("CredSSP peer changed protocol version from {peer_version} to {other_peer_version}"),
-                ))
-            } else {
-                Ok(())
-            }
-        } else {
-            self.peer_version = Some(other_peer_version);
-
-            Ok(())
+    /// Checks the version of the protocol that the peer announces: it must be a supported one, and always the same.
+    fn check_peer_version(&mut self, version: u32) -> crate::Result<()> {
+        if let Some(peer_version) = self.peer_version
+            && peer_version != version
+        {
+            return Err(Error::new(
+                ErrorKind::MessageAltered,
+                format!("CredSSP peer changed protocol version from {peer_version} to {version}"),
+            ));
         }
+
+        check_ts_request_version(version)?;
+        self.peer_version = Some(version);
+
+        Ok(())
     }
 
     fn encrypt_public_key(
         &mut self,
         public_key: &[u8],
         endpoint: EndpointType,
-        client_nonce: &Option<[u8; NONCE_SIZE]>,
-        peer_version: u32,
+        client_nonce: Option<&[u8; NONCE_SIZE]>,
     ) -> crate::Result<Vec<u8>> {
         let hash_magic = match endpoint {
             EndpointType::Client => CLIENT_SERVER_HASH_MAGIC,
             EndpointType::Server => SERVER_CLIENT_HASH_MAGIC,
         };
 
-        if peer_version < 5 {
-            self.encrypt_public_key_echo(public_key, endpoint)
-        } else {
-            self.encrypt_public_key_hash(
-                public_key,
-                hash_magic,
-                &client_nonce.ok_or(Error::new(
-                    ErrorKind::InvalidToken,
-                    String::from("client nonce from the TSRequest is empty, but a peer version is >= 5"),
-                ))?,
-            )
-        }
+        self.encrypt_message(&public_key_hash(public_key, hash_magic, client_nonce)?)
     }
 
     fn decrypt_public_key(
@@ -1515,90 +1468,14 @@ impl CredSspContext {
         public_key: &[u8],
         encrypted_public_key: &[u8],
         endpoint: EndpointType,
-        client_nonce: &Option<[u8; NONCE_SIZE]>,
-        peer_version: u32,
+        client_nonce: Option<&[u8; NONCE_SIZE]>,
     ) -> crate::Result<()> {
         let hash_magic = match endpoint {
             EndpointType::Client => SERVER_CLIENT_HASH_MAGIC,
             EndpointType::Server => CLIENT_SERVER_HASH_MAGIC,
         };
-
-        if peer_version < 5 {
-            self.decrypt_public_key_echo(public_key, encrypted_public_key, endpoint)
-        } else {
-            self.decrypt_public_key_hash(
-                public_key,
-                encrypted_public_key,
-                hash_magic,
-                &client_nonce.ok_or(Error::new(
-                    ErrorKind::InvalidToken,
-                    String::from("client nonce from the TSRequest is empty, but a peer version is >= 5"),
-                ))?,
-            )
-        }
-    }
-
-    fn encrypt_public_key_echo(&mut self, public_key: &[u8], endpoint: EndpointType) -> crate::Result<Vec<u8>> {
-        let mut public_key = public_key.to_vec();
-
-        if let SspiContext::Ntlm(_) = self.sspi_context
-            && endpoint == EndpointType::Server
-        {
-            integer_increment_le(&mut public_key);
-        }
-
-        self.encrypt_message(&public_key)
-    }
-
-    fn encrypt_public_key_hash(
-        &mut self,
-        public_key: &[u8],
-        hash_magic: &[u8],
-        client_nonce: &[u8],
-    ) -> crate::Result<Vec<u8>> {
-        let mut data = hash_magic.to_vec();
-        data.extend(client_nonce);
-        data.extend(public_key);
-
-        self.encrypt_message(&compute_sha256(&data))
-    }
-
-    fn decrypt_public_key_echo(
-        &mut self,
-        public_key: &[u8],
-        encrypted_public_key: &[u8],
-        endpoint: EndpointType,
-    ) -> crate::Result<()> {
-        let mut decrypted_public_key = self.decrypt_message(encrypted_public_key)?;
-        if endpoint == EndpointType::Client {
-            integer_decrement_le(&mut decrypted_public_key);
-        }
-
-        if public_key != decrypted_public_key.as_slice() {
-            error!("Expected and decrypted public key are not the same");
-
-            return Err(Error::new(
-                ErrorKind::MessageAltered,
-                String::from("could not verify a public key echo"),
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn decrypt_public_key_hash(
-        &mut self,
-        public_key: &[u8],
-        encrypted_public_key: &[u8],
-        hash_magic: &[u8],
-        client_nonce: &[u8],
-    ) -> crate::Result<()> {
+        let expected_public_key = public_key_hash(public_key, hash_magic, client_nonce)?;
         let decrypted_public_key = self.decrypt_message(encrypted_public_key)?;
-
-        let mut data = hash_magic.to_vec();
-        data.extend(client_nonce);
-        data.extend(public_key);
-        let expected_public_key = compute_sha256(&data);
 
         if expected_public_key.as_ref() != decrypted_public_key.as_slice() {
             error!("Expected and decrypted public key hash are not the same");
@@ -1692,24 +1569,33 @@ impl CredSspContext {
     }
 }
 
-fn integer_decrement_le(buffer: &mut [u8]) {
-    for elem in buffer.iter_mut() {
-        let (value, overflow) = elem.overflowing_sub(1);
-        *elem = value;
-        if !overflow {
-            break;
-        }
+/// Checks that the `pubKeyAuth` of `version` is the hash of a nonce and the public key.
+///
+/// The versions below 5 are not supported, because their `pubKeyAuth` has no nonce.
+///
+/// [MS-CSSP, 3.1.5 Processing Events and Sequencing Rules](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/385a7489-d46b-464c-b224-f7340e308a5c)
+fn check_ts_request_version(version: u32) -> crate::Result<()> {
+    if MIN_TS_REQUEST_VERSION <= version {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            format!("CredSSP version {version} is not supported: the minimum is {MIN_TS_REQUEST_VERSION}"),
+        ))
     }
 }
 
-fn integer_increment_le(buffer: &mut [u8]) {
-    for elem in buffer.iter_mut() {
-        let (value, overflow) = elem.overflowing_add(1);
-        *elem = value;
-        if !overflow {
-            break;
-        }
-    }
+fn public_key_hash(
+    public_key: &[u8],
+    hash_magic: &[u8; HASH_MAGIC_LEN],
+    client_nonce: Option<&[u8; NONCE_SIZE]>,
+) -> crate::Result<[u8; 32]> {
+    let client_nonce =
+        client_nonce.ok_or_else(|| Error::new(ErrorKind::InvalidToken, "client nonce of the TSRequest is missing"))?;
+
+    Ok(compute_sha256(
+        &[hash_magic.as_slice(), client_nonce, public_key].concat(),
+    ))
 }
 
 fn construct_error(e: &Error) -> NStatusCode {

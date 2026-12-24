@@ -15,6 +15,7 @@ use crate::utf16string::ZeroizedUtf16String;
 use crate::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, Result, Utf16StringExt, ber};
 
 pub(super) const TS_REQUEST_VERSION: u32 = 6;
+pub(super) const MIN_TS_REQUEST_VERSION: u32 = 5;
 
 pub(super) const NONCE_SIZE: usize = 32;
 const NONCE_FIELD_LEN: u16 = 36;

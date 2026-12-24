@@ -11,7 +11,7 @@ use rustls::client::ClientConfig;
 use rustls::{ClientConnection, Connection};
 
 use self::tls_connection::{TlsConnection, danger};
-use super::ts_request::NONCE_SIZE;
+use super::ts_request::{NONCE_SIZE, TS_REQUEST_VERSION};
 use super::{CredSspContext, CredSspMode, EndpointType, SspiContext, TsRequest};
 use crate::credssp::sspi_cred_ssp::tls_connection::{DecryptionResult, DecryptionResultBuffers};
 use crate::generator::{
@@ -205,7 +205,10 @@ impl SspiCredSsp {
         Ok(raw_public_key)
     }
 
-    fn decrypt_and_decode_ts_request(&mut self, input: &mut [SecurityBuffer]) -> Result<TsRequest> {
+    /// Decrypts and checks the TsRequest of the server.
+    ///
+    /// The result has the version of the client, which answers in it.
+    fn receive_ts_request(&mut self, input: &mut [SecurityBuffer]) -> Result<TsRequest> {
         let encrypted_ts_request = SecurityBuffer::find_buffer_mut(input, BufferType::Token)?;
         let DecryptionResult::Success(DecryptionResultBuffers {
             header: _,
@@ -218,8 +221,10 @@ impl SspiCredSsp {
             return Err(Error::new(ErrorKind::IncompleteMessage, "Input token is too short"));
         };
 
-        let ts_request = TsRequest::from_buffer(raw_ts_request)?;
+        let mut ts_request = TsRequest::from_buffer(raw_ts_request)?;
         ts_request.check_error()?;
+        self.cred_ssp_context.check_peer_version(ts_request.version)?;
+        ts_request.version = TS_REQUEST_VERSION;
 
         Ok(ts_request)
     }
@@ -592,14 +597,12 @@ impl SspiCredSsp {
                 SecurityStatus::ContinueNeeded
             }
             CredSspState::NegoToken => {
-                // decrypt and decode TsRequest from input buffers
+                // The client sends the first TsRequest, so there is no input at that point.
                 let mut ts_request = builder
                     .input
                     .as_mut()
-                    .map(|input| self.decrypt_and_decode_ts_request(input))
+                    .map(|input| self.receive_ts_request(input))
                     .unwrap_or_else(|| Ok(TsRequest::default()))?;
-
-                self.cred_ssp_context.check_peer_version(ts_request.version)?;
 
                 let mut input_token = vec![SecurityBuffer::new(
                     ts_request.nego_tokens.take().unwrap_or_default(),
@@ -634,16 +637,10 @@ impl SspiCredSsp {
 
                 if result.status == SecurityStatus::Ok {
                     let public_key = self.raw_peer_public_key()?;
-
-                    let peer_version = self
-                        .cred_ssp_context
-                        .peer_version
-                        .expect("An encrypt public key client function cannot be fired without any incoming TSRequest");
                     ts_request.pub_key_auth = Some(self.cred_ssp_context.encrypt_public_key(
                         &public_key,
                         EndpointType::Client,
-                        &self.nonce,
-                        peer_version,
+                        self.nonce.as_ref(),
                     )?);
 
                     ts_request.client_nonce = self.nonce;
@@ -669,7 +666,7 @@ impl SspiCredSsp {
                 let mut ts_request = builder
                     .input
                     .as_mut()
-                    .map(|input| self.decrypt_and_decode_ts_request(input))
+                    .map(|input| self.receive_ts_request(input))
                     .unwrap_or_else(|| Ok(TsRequest::default()))?;
 
                 ts_request.nego_tokens = None;
@@ -678,18 +675,13 @@ impl SspiCredSsp {
                     .pub_key_auth
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "Expected an encrypted public key"))?;
-                let peer_version = self
-                    .cred_ssp_context
-                    .peer_version
-                    .expect("An encrypt public key client function cannot be fired without any incoming TSRequest");
 
                 let peer_public_key = self.raw_peer_public_key()?;
                 self.cred_ssp_context.decrypt_public_key(
                     &peer_public_key,
                     pub_key_auth.as_ref(),
                     EndpointType::Client,
-                    &self.nonce,
-                    peer_version,
+                    self.nonce.as_ref(),
                 )?;
 
                 let credentials = builder.credentials_handle.take().and_then(|c| c.as_ref());
