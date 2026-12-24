@@ -1863,7 +1863,13 @@ mod sspi_exchange {
     use picky::x509::certificate::CertificateBuilder;
     use picky::x509::date::UtcDate;
     use picky::x509::name::DirectoryName;
+    use picky_asn1_x509::{Extensions, PublicKey, Version};
+    use rand::SeedableRng as _;
+    use rand::rngs::{StdRng, SysRng};
+    use rsa::traits::PublicKeyParts as _;
+    use rustls::SignatureScheme;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest as _, Sha256};
     use sspi::credssp::SspiContext;
     use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
     use sspi::{
@@ -1890,9 +1896,7 @@ mod sspi_exchange {
     static TLS_CONFIG: LazyLock<(Arc<rustls::ServerConfig>, Vec<u8>)> = LazyLock::new(|| {
         let (der, key) = &*TLS_CERTIFICATE;
         let cert: picky_asn1_x509::Certificate = picky_asn1_der::from_bytes(der).unwrap();
-        let picky_asn1_x509::PublicKey::Rsa(public_key) =
-            cert.tbs_certificate.subject_public_key_info.subject_public_key
-        else {
+        let PublicKey::Rsa(public_key) = cert.tbs_certificate.subject_public_key_info.subject_public_key else {
             panic!("expected RSA certificate")
         };
         let public_key = picky_asn1_der::to_vec(&public_key.0).unwrap();
@@ -2110,49 +2114,154 @@ mod sspi_exchange {
         assert!(!was_written);
     }
 
-    /// The configuration of a server that shows the certificate of [`TLS_CONFIG`] and signs with another key.
-    fn config_with_another_key(version: &'static rustls::SupportedProtocolVersion) -> rustls::ServerConfig {
-        #[derive(Debug)]
-        struct Resolver(Arc<rustls::sign::CertifiedKey>);
+    /// An RSA key of a server, of any size: the one of the crypto provider has a minimum.
+    #[derive(Clone, Debug)]
+    struct RsaKey(Arc<rsa::PrivateKey>);
 
-        impl rustls::server::ResolvesServerCert for Resolver {
-            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-                Some(Arc::clone(&self.0))
+    impl RsaKey {
+        fn generate(size: usize) -> Self {
+            let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
+            Self(Arc::new(rsa::PrivateKey::new_unchecked(&mut rng, size).unwrap()))
+        }
+
+        /// The key without the algorithm, as the certificate and CredSSP have it.
+        fn public_key(&self) -> picky_asn1_x509::RsaPublicKey {
+            picky_asn1_x509::RsaPublicKey {
+                modulus: IntegerAsn1::from_bytes_be_unsigned(self.0.n().to_be_bytes_trimmed_vartime().to_vec()),
+                public_exponent: IntegerAsn1::from_bytes_be_unsigned(self.0.e().to_be_bytes_trimmed_vartime().to_vec()),
             }
         }
 
-        let key = PrivateKey::generate_rsa(2048).unwrap();
-        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
-        let key = provider
-            .key_provider
-            .load_private_key(PrivatePkcs8KeyDer::from(key.to_pkcs8().unwrap()).into())
-            .unwrap();
-        let resolver = Resolver(Arc::new(rustls::sign::CertifiedKey::new(
-            vec![CertificateDer::from(TLS_CERTIFICATE.0.clone())],
-            key,
-        )));
+        /// A certificate with this key, which another one has signed: the client does not check that signature.
+        fn certificate(&self, version: Version) -> Vec<u8> {
+            let mut certificate: picky_asn1_x509::Certificate = picky_asn1_der::from_bytes(&TLS_CERTIFICATE.0).unwrap();
+            let contents = &mut certificate.tbs_certificate;
+            contents.version = version.into();
+            if version == Version::V1 {
+                contents.extensions = Extensions(Vec::new()).into();
+            }
+            contents.subject_public_key_info.subject_public_key = PublicKey::Rsa(self.public_key().into());
+            picky_asn1_der::to_vec(&certificate).unwrap()
+        }
+    }
 
-        rustls::ServerConfig::builder_with_protocol_versions(&[version])
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver))
+    impl rustls::sign::SigningKey for RsaKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+            // rustls offers the schemes that the version of TLS allows.
+            [SignatureScheme::RSA_PKCS1_SHA256, SignatureScheme::RSA_PSS_SHA256]
+                .into_iter()
+                .find(|scheme| offered.contains(scheme))
+                .map(|scheme| Box::new(RsaSigner(self.clone(), scheme)) as _)
+        }
+
+        fn algorithm(&self) -> rustls::SignatureAlgorithm {
+            rustls::SignatureAlgorithm::RSA
+        }
+    }
+
+    #[derive(Debug)]
+    struct RsaSigner(RsaKey, SignatureScheme);
+
+    impl rustls::sign::Signer for RsaSigner {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+            let hash = Sha256::digest(message);
+            let signature = if self.1 == SignatureScheme::RSA_PKCS1_SHA256 {
+                self.0.0.sign(rsa::Pkcs1v15Sign::new::<Sha256>(), &hash)
+            } else {
+                let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
+                self.0.0.sign_with_rng(&mut rng, rsa::Pss::<Sha256>::new(), &hash)
+            };
+            signature.map_err(|error| rustls::Error::General(error.to_string()))
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            self.1
+        }
+    }
+
+    impl Exchange {
+        /// The server shows `certificate`, and signs with `key`.
+        fn with_rsa_server(
+            version: &'static rustls::SupportedProtocolVersion,
+            certificate: Vec<u8>,
+            key: &RsaKey,
+        ) -> Self {
+            #[derive(Debug)]
+            struct Resolver(Arc<rustls::sign::CertifiedKey>);
+
+            impl rustls::server::ResolvesServerCert for Resolver {
+                fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                    Some(Arc::clone(&self.0))
+                }
+            }
+
+            let mut exchange = Self::new(CredSspMode::WithCredentials, true);
+            let resolver = Resolver(Arc::new(rustls::sign::CertifiedKey::new(
+                vec![CertificateDer::from(certificate)],
+                Arc::new(key.clone()),
+            )));
+            let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(resolver));
+            exchange.tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            exchange.peer.public_key = picky_asn1_der::to_vec(&key.public_key()).unwrap();
+            exchange
+        }
+
+        /// Runs the TLS handshake, which the client refuses.
+        fn refuse_handshake(&mut self) -> sspi::Error {
+            self.step(false).unwrap();
+            let (result, _) = self.initialize(Some(TARGET_NAME), ClientRequestFlags::empty());
+            let error = result.unwrap_err();
+            assert_eq!(error.error_type, ErrorKind::EncryptFailure);
+            error
+        }
+    }
+
+    // oracle: the certificate that Windows makes for CredSSP over WinRM has a key of 1024 bits
+    // oracle: RFC 8446 §4.2.3: TLS 1.3 signs with RSASSA-PSS, and TLS 1.2 may do so with RSASSA-PKCS1-v1_5
+    #[rstest]
+    fn credssp_sspi_authenticates_to_a_server_with_an_rsa_key(
+        #[values(&rustls::version::TLS12, &rustls::version::TLS13)] version: &'static rustls::SupportedProtocolVersion,
+        #[values(1024, 2048)] size: usize,
+        #[values(Version::V1, Version::V3)] certificate_version: Version,
+    ) {
+        let key = RsaKey::generate(size);
+        let mut exchange = Exchange::with_rsa_server(version, key.certificate(certificate_version), &key);
+
+        exchange.finish(false);
+
+        assert!(exchange.peer.binding_verified);
     }
 
     // oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3: the server signs the handshake with the key of its certificate
     #[rstest]
+    fn credssp_sspi_refuses_a_server_without_the_key_of_its_certificate(
+        #[values(&rustls::version::TLS12, &rustls::version::TLS13)] version: &'static rustls::SupportedProtocolVersion,
+        #[values(1024, 2048)] size: usize,
+        #[values(Version::V1, Version::V3)] certificate_version: Version,
+    ) {
+        let certificate = RsaKey::generate(size).certificate(certificate_version);
+        let mut exchange = Exchange::with_rsa_server(version, certificate, &RsaKey::generate(size));
+
+        let error = exchange.refuse_handshake();
+
+        assert!(error.description.contains("BadSignature"), "{error}");
+    }
+
+    #[rstest]
     #[case::tls_1_2(&rustls::version::TLS12)]
     #[case::tls_1_3(&rustls::version::TLS13)]
-    fn credssp_sspi_refuses_a_server_without_the_key_of_its_certificate(
-        #[case] version: &'static rustls::SupportedProtocolVersion,
-    ) {
-        let mut exchange = Exchange::new(CredSspMode::WithCredentials, true);
-        exchange.tls = rustls::ServerConnection::new(Arc::new(config_with_another_key(version))).unwrap();
-        exchange.step(false).unwrap();
+    fn credssp_sspi_refuses_an_rsa_key_below_1024_bits(#[case] version: &'static rustls::SupportedProtocolVersion) {
+        let key = RsaKey::generate(1016);
+        let mut exchange = Exchange::with_rsa_server(version, key.certificate(Version::V3), &key);
 
-        let (result, _) = exchange.initialize(Some(TARGET_NAME), ClientRequestFlags::empty());
+        let error = exchange.refuse_handshake();
 
-        let error = result.unwrap_err();
-        assert_eq!(error.error_type, ErrorKind::EncryptFailure);
-        assert!(error.description.contains("BadSignature"), "{error}");
+        assert!(
+            error.description.contains("the RSA key of the server is refused"),
+            "{error}"
+        );
     }
 
     impl Exchange {

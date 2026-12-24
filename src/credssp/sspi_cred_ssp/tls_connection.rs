@@ -36,12 +36,111 @@ const TLS_APPLICATION_DATA_CONTENT_TYPE: u8 = 0x17;
 pub(super) mod danger {
     use std::sync::Arc;
 
+    use picky_asn1_x509::{Certificate, PublicKey, RsaPublicKey};
+    use rsa::BoxedUint;
+    use rsa::pkcs1v15::Pkcs1v15Sign;
+    use rsa::pss::Pss;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-    use rustls::{DigitallySignedStruct, Error, SignatureScheme, pki_types};
+    use rustls::crypto::CryptoProvider;
+    use rustls::{CertificateError, DigitallySignedStruct, Error, PeerMisbehaved, SignatureScheme, pki_types};
+    use sha2::{Digest as _, Sha256, Sha384, Sha512};
+
+    /// The size in bits from which the crypto provider takes RSA keys.
+    const PROVIDER_MIN_RSA_SIZE: usize = 2048;
 
     #[derive(Debug)]
     pub(crate) struct NoCertificateVerification(pub(crate) Arc<CryptoProvider>);
+
+    impl NoCertificateVerification {
+        /// Checks the signature of the handshake with the key of `certificate`.
+        ///
+        /// The functions of rustls for this take neither X.509 v1 certificates nor RSA keys below 2048 bits.
+        /// The certificate that Windows makes for CredSSP over WinRM has a key of 1024 bits.
+        fn verify_signature(
+            &self,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
+            is_tls13: bool,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let bad_encoding = |_| Error::InvalidCertificate(CertificateError::BadEncoding);
+            let certificate: Certificate = picky_asn1_der::from_bytes(certificate).map_err(bad_encoding)?;
+            let key_info = certificate.tbs_certificate.subject_public_key_info;
+
+            let (_, algorithms) = self
+                .0
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == signature.scheme)
+                .ok_or(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?;
+            // The first one is on the curve that TLS 1.3 requires; TLS 1.2 leaves the curve open.
+            let algorithms = if is_tls13 {
+                &algorithms[..algorithms.len().min(1)]
+            } else {
+                algorithms
+            };
+
+            let key = match &key_info.subject_public_key {
+                PublicKey::Rsa(key) => {
+                    let key = &key.0;
+                    let modulus = BoxedUint::from_be_slice_vartime(key.modulus.as_unsigned_bytes_be());
+                    if usize::try_from(modulus.bit_width()).is_ok_and(|size| size < PROVIDER_MIN_RSA_SIZE) {
+                        return verify_short_rsa_signature(message, key, modulus, signature);
+                    }
+                    picky_asn1_der::to_vec(key).map_err(bad_encoding)?
+                }
+                PublicKey::Ec(key) => key.0.payload_view().to_vec(),
+                PublicKey::Ed(key) => key.0.payload_view().to_vec(),
+                PublicKey::Mldsa(key) => key.0.payload_view().to_vec(),
+            };
+            let key_algorithm = picky_asn1_der::to_vec(&key_info.algorithm).map_err(bad_encoding)?;
+            // The provider has the identifiers without the tag and the length, which are one byte each.
+            let key_algorithm = key_algorithm.get(2..);
+
+            if algorithms.iter().any(|algorithm| {
+                Some(algorithm.public_key_alg_id().as_ref()) == key_algorithm
+                    && algorithm.verify_signature(&key, message, signature.signature()).is_ok()
+            }) {
+                Ok(HandshakeSignatureValid::assertion())
+            } else {
+                Err(Error::InvalidCertificate(CertificateError::BadSignature))
+            }
+        }
+    }
+
+    /// Checks a signature with an RSA key that is too short for the crypto provider.
+    ///
+    /// Keys below 1024 bits are refused.
+    fn verify_short_rsa_signature(
+        message: &[u8],
+        key: &RsaPublicKey,
+        modulus: BoxedUint,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let exponent = BoxedUint::from_be_slice_vartime(key.public_exponent.as_unsigned_bytes_be());
+        let key = rsa::PublicKey::new(modulus, exponent)
+            .map_err(|error| Error::General(format!("the RSA key of the server is refused: {error}")))?;
+
+        let bytes = signature.signature();
+        match signature.scheme {
+            SignatureScheme::RSA_PKCS1_SHA256 => {
+                key.verify(Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(message), bytes)
+            }
+            SignatureScheme::RSA_PKCS1_SHA384 => {
+                key.verify(Pkcs1v15Sign::new::<Sha384>(), &Sha384::digest(message), bytes)
+            }
+            SignatureScheme::RSA_PKCS1_SHA512 => {
+                key.verify(Pkcs1v15Sign::new::<Sha512>(), &Sha512::digest(message), bytes)
+            }
+            SignatureScheme::RSA_PSS_SHA256 => key.verify(Pss::<Sha256>::new(), &Sha256::digest(message), bytes),
+            SignatureScheme::RSA_PSS_SHA384 => key.verify(Pss::<Sha384>::new(), &Sha384::digest(message), bytes),
+            SignatureScheme::RSA_PSS_SHA512 => key.verify(Pss::<Sha512>::new(), &Sha512::digest(message), bytes),
+            _ => Err(rsa::Error::Verification),
+        }
+        .map(|()| HandshakeSignatureValid::assertion())
+        .map_err(|_| Error::InvalidCertificate(CertificateError::BadSignature))
+    }
 
     impl ServerCertVerifier for NoCertificateVerification {
         fn verify_server_cert(
@@ -61,12 +160,7 @@ pub(super) mod danger {
             certificate: &pki_types::CertificateDer<'_>,
             signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            verify_tls12_signature(
-                message,
-                certificate,
-                signature,
-                &self.0.signature_verification_algorithms,
-            )
+            self.verify_signature(message, certificate, signature, false)
         }
 
         fn verify_tls13_signature(
@@ -75,12 +169,16 @@ pub(super) mod danger {
             certificate: &pki_types::CertificateDer<'_>,
             signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            verify_tls13_signature(
-                message,
-                certificate,
-                signature,
-                &self.0.signature_verification_algorithms,
-            )
+            // PKCS #1 v1.5 is only for the signatures of certificates in TLS 1.3 (RFC 8446 4.2.3).
+            if matches!(
+                signature.scheme,
+                SignatureScheme::RSA_PKCS1_SHA256
+                    | SignatureScheme::RSA_PKCS1_SHA384
+                    | SignatureScheme::RSA_PKCS1_SHA512
+            ) {
+                return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+            }
+            self.verify_signature(message, certificate, signature, true)
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

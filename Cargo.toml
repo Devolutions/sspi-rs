@@ -129,7 +129,7 @@ uuid = { version = "1.23", default-features = true, features = ["v4"] }
 tokio = { version = "1.52", optional = true, features = ["time", "rt", "rt-multi-thread"] }
 winscard = { workspace = true, optional = true }
 secrecy = "0.10"
-rsa = { version = "0.10", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 tracing = { version = "0.1", default-features = true }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt"] }
 serde = "1"
