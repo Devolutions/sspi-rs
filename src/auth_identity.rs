@@ -606,10 +606,8 @@ mod scard_credentials {
         /// It is used only to verify the KDC certificate during the Kerberos AS exchange.
         /// If it is set, the KDC certificate must chain up to it.
         /// If it is not set, the KDC certificate is verified against the system trust store.
-        /// If the store does not vouch for the certificate, the logon continues with a warning.
-        /// The `enforce_kdc_ca_cert` policy of the Kerberos configuration makes the logon fail instead.
-        /// The system trust store is not available on wasm, so the certificate is required there when the variable is set.
-        /// The validity period of the KDC certificate is always checked.
+        /// The logon fails if the KDC certificate is not trusted.
+        /// The system trust store is not available on wasm, so the certificate is required there.
         pub ca_cert: Option<CertificateRaw>,
         /// UTF-16 encoded smart card name
         pub card_name: Option<NonEmpty<Utf16String>>,
@@ -639,10 +637,8 @@ mod scard_credentials {
         /// It is used only to verify the KDC certificate during the Kerberos AS exchange.
         /// If it is set, the KDC certificate must chain up to it.
         /// If it is not set, the KDC certificate is verified against the system trust store.
-        /// If the store does not vouch for the certificate, the logon continues with a warning.
-        /// The `enforce_kdc_ca_cert` policy of the Kerberos configuration makes the logon fail instead.
-        /// The system trust store is not available on wasm, so the certificate is required there when the variable is set.
-        /// The validity period of the KDC certificate is always checked.
+        /// The logon fails if the KDC certificate is not trusted.
+        /// The system trust store is not available on wasm, so the certificate is required there.
         pub ca_cert: Option<Certificate>,
         /// Smart card reader name
         pub reader_name: String,

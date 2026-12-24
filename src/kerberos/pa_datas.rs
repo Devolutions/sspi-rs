@@ -11,6 +11,7 @@ use crate::kerberos::client::generators::{
 };
 use crate::kerberos::encryption_params::EncryptionParams;
 #[cfg(feature = "scard")]
+use crate::kerberos::kdc_cert::ExpectedKdc;
 #[cfg(feature = "scard")]
 use crate::pk_init::{
     GenerateAsPaDataOptions as SmartCardPaDataOptions, generate_pa_datas_for_as_req_at as generate_private_key_based_at,
@@ -80,20 +81,20 @@ impl AsReqPaDataOptions<'_> {
 
 /// Validates the `SignedData` of the KDC reply.
 ///
-/// The signing certificate is checked against `ca_cert` and `now`.
+/// The signing certificate is checked against `ca_cert`, `kdc` and `now`.
 /// The signature and the `content-type` signed attribute are verified.
 /// The caller extracts the KDC public key afterwards, with the expiration checked against `now`.
 #[cfg(feature = "scard")]
 fn verify_kdc_reply(
     signed_data: &picky_asn1_x509::signed_data::SignedData,
     ca_cert: Option<&picky_asn1_x509::Certificate>,
-    enforce_ca_cert: bool,
+    kdc: ExpectedKdc<'_>,
     now: OffsetDateTime,
 ) -> Result<()> {
     use super::kdc_cert::{validate_content_type_attribute, validate_kdc_certificate};
     use crate::pku2u::{validate_server_p2p_certificate, validate_signed_data};
 
-    validate_kdc_certificate(signed_data, ca_cert, enforce_ca_cert, now)?;
+    validate_kdc_certificate(signed_data, ca_cert, kdc, now)?;
     let rsa_public_key = validate_server_p2p_certificate(signed_data)?;
     validate_signed_data(signed_data, &rsa_public_key)?;
     validate_content_type_attribute(signed_data)
@@ -135,8 +136,11 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
         /// CA certificate that the KDC certificate must chain up to.
         /// The system trust store is used if it is not set.
         ca_cert: Option<&'a crate::CertificateRaw>,
-        /// Whether the KDC certificate must be verified. See [`crate::KerberosConfig::enforce_kdc_ca_cert`].
-        enforce_ca_cert: bool,
+        /// The realm of the AS-REQ. The KDC certificate must be one for a KDC of this realm.
+        realm: &'a str,
+        /// The hosts that are configured as KDCs of `realm`.
+        /// The certificate of a server with one of these names is accepted too.
+        kdc_host_names: Vec<String>,
         /// The time to validate the KDC certificate and the KDC DH key against.
         now: OffsetDateTime,
         nonces: AsRequestNonces,
@@ -167,7 +171,8 @@ impl AsRepSessionKeyExtractor<'_> {
                 key_agreement,
                 enc_params,
                 ca_cert,
-                enforce_ca_cert,
+                realm,
+                kdc_host_names,
                 now,
                 nonces,
             } => {
@@ -200,6 +205,10 @@ impl AsRepSessionKeyExtractor<'_> {
                 let signed_data = wrapped_signed_data.content.0;
 
                 let ca_cert = ca_cert.map(picky_asn1_x509::Certificate::from);
+                let kdc = ExpectedKdc {
+                    realm,
+                    host_names: kdc_host_names,
+                };
 
                 enc_params.encryption_type = Some(CipherSuite::try_from(as_rep.0.enc_part.0.etype.0.0.as_slice())?);
                 let cipher =
@@ -209,7 +218,7 @@ impl AsRepSessionKeyExtractor<'_> {
                     KeyAgreement::Dh(dh_parameters) => {
                         dh_parameters.server_nonce = Some(server_nonce);
 
-                        verify_kdc_reply(&signed_data, ca_cert.as_ref(), *enforce_ca_cert, *now)?;
+                        verify_kdc_reply(&signed_data, ca_cert.as_ref(), kdc, *now)?;
                         check_kdc_dh_key_info_nonce(&signed_data, nonces.pk_authenticator, *now)?;
                         let public_key = extract_server_dh_public_key(&signed_data, Some(*now))?;
                         validate_dh_public_key(&public_key, &dh_parameters.modulus)?;
@@ -233,7 +242,7 @@ impl AsRepSessionKeyExtractor<'_> {
                         )?
                     }
                     KeyAgreement::Ecdh(ecdh_parameters) => {
-                        verify_kdc_reply(&signed_data, ca_cert.as_ref(), *enforce_ca_cert, *now)?;
+                        verify_kdc_reply(&signed_data, ca_cert.as_ref(), kdc, *now)?;
                         check_kdc_dh_key_info_nonce(&signed_data, nonces.pk_authenticator, *now)?;
                         let server_public_key = extract_server_ecdh_public_key(&signed_data, Some(*now))?;
                         let shared_secret = ecdh_parameters.shared_secret(&server_public_key)?;
@@ -266,6 +275,7 @@ mod tests {
     use picky::x509::name::DirectoryName;
     use picky_asn1::bit_string::BitString;
     use picky_asn1::date::GeneralizedTime;
+    use picky_asn1::restricted_string::IA5String;
     use picky_asn1::wrapper::{
         Asn1SequenceOf, Asn1SetOf, BitStringAsn1, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2,
         IntegerAsn1, ObjectIdentifierAsn1, OctetStringAsn1, Optional,
@@ -273,6 +283,7 @@ mod tests {
     use picky_asn1_der::Asn1RawDer;
     use picky_asn1_x509::cmsversion::CmsVersion;
     use picky_asn1_x509::content_info::EncapsulatedContentInfo;
+    use picky_asn1_x509::name::GeneralName;
     use picky_asn1_x509::signed_data::{
         CertificateChoices, CertificateSet, DigestAlgorithmIdentifiers, SignedData, SignersInfos,
     };
@@ -280,12 +291,14 @@ mod tests {
         Attributes, CertificateSerialNumber, DigestAlgorithmIdentifier, IssuerAndSerialNumber,
         SignatureAlgorithmIdentifier, SignatureValue, SignerIdentifier, SignerInfo, UnsignedAttributes,
     };
-    use picky_asn1_x509::{AlgorithmIdentifier, Attribute, AttributeValues, Certificate, ShaVariant, oids};
+    use picky_asn1_x509::{
+        AlgorithmIdentifier, Attribute, AttributeValues, Certificate, ExtendedKeyUsage, ShaVariant, oids,
+    };
     use picky_krb::data_types::KerberosTime;
     use picky_krb::pkinit::KdcDhKeyInfo;
     use time::{Date, Month, OffsetDateTime};
 
-    use super::verify_kdc_reply;
+    use super::{ExpectedKdc, verify_kdc_reply};
     use crate::ErrorKind;
     use crate::pk_init::extract_server_dh_public_key;
 
@@ -313,6 +326,11 @@ mod tests {
     }
 
     fn kdc_fixture(kdc_valid_to: u16) -> KdcFixture {
+        fixture_with_purpose(kdc_valid_to, "1.3.6.1.5.2.3.5" /* id-pkinit-KPKdc */)
+    }
+
+    fn fixture_with_purpose(kdc_valid_to: u16, purpose: &str) -> KdcFixture {
+        let purpose = ObjectIdentifierAsn1::from(oid::ObjectIdentifier::try_from(purpose).unwrap());
         // RSA-1024 keeps key generation fast in debug builds. Nothing in the validation depends on the key size.
         let root_key = PrivateKey::generate_rsa(1024).unwrap();
         let root = CertificateBuilder::new()
@@ -327,6 +345,13 @@ mod tests {
             .subject(DirectoryName::new_common_name("kdc"), kdc_key.to_public_key().unwrap())
             .issuer_cert(&root, &root_key)
             .ca(false)
+            .extended_key_usage(ExtendedKeyUsage::new(vec![purpose]))
+            .subject_alt_name(
+                Asn1SequenceOf::from(vec![GeneralName::DnsName(
+                    IA5String::from_string("example.com".to_owned()).unwrap().into(),
+                )])
+                .into(),
+            )
             .build()
             .unwrap();
 
@@ -410,7 +435,11 @@ mod tests {
 
     /// Verifies the reply and extracts the DH key the way the smart card logon does.
     fn verify(signed_data: &SignedData, ca_cert: Option<&Certificate>, now: OffsetDateTime) -> crate::Result<Vec<u8>> {
-        verify_kdc_reply(signed_data, ca_cert, false, now)?;
+        let kdc = ExpectedKdc {
+            realm: "EXAMPLE.COM",
+            host_names: &[],
+        };
+        verify_kdc_reply(signed_data, ca_cert, kdc, now)?;
         extract_server_dh_public_key(signed_data, Some(now))
     }
 
@@ -447,13 +476,29 @@ mod tests {
         assert_eq!(error.error_type, ErrorKind::InvalidToken);
     }
 
+    // oracle: spec RFC 4556 §3.2.4 (the certificate of a KDC has the purpose id-pkinit-KPKdc)
+    #[test]
+    fn dh_reply_signed_with_the_certificate_of_a_client_is_rejected() {
+        let fixture = fixture_with_purpose(2028, "1.3.6.1.5.5.7.3.2" /* id-kp-clientAuth */);
+        let signed_data = signed_dh_reply(&fixture, true, None);
+
+        let error = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
+    }
+
     // oracle: spec RFC 5280 §4.1.2.5 (an expired certificate is not valid)
     #[test]
     fn dh_reply_signed_with_an_expired_kdc_certificate_is_rejected() {
         let fixture = kdc_fixture(2027);
         let signed_data = signed_dh_reply(&fixture, true, None);
 
-        let error = verify(&signed_data, None, utc(2027, Month::February)).unwrap_err();
+        let error = verify(
+            &signed_data,
+            Some(&asn1_cert(&fixture.root)),
+            utc(2027, Month::February),
+        )
+        .unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }

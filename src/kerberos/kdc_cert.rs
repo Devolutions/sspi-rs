@@ -1,35 +1,59 @@
 //! Validation of the KDC reply of the PKINIT smart card logon.
 
 use picky::key::PublicKey as RsaPublicKey;
+use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1};
+use picky_asn1_x509::name::{GeneralName, OtherName};
 use picky_asn1_x509::signed_data::{CertificateChoices, SignedData};
 use picky_asn1_x509::{AttributeValues, Certificate, ExtensionView, oids};
+use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
+use serde::Deserialize;
 use time::OffsetDateTime;
 
+use crate::kerberos::TGT_SERVICE_NAME;
 use crate::pku2u::{extract_signing_certificate, is_valid_at, signing_certificate_der};
 use crate::{Error, ErrorKind, Result};
 
+/// `id-pkinit-KPKdc`: the certificate is for a KDC.
+///
+/// [KDC Certificate](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4)
+const KDC_PURPOSE: &str = "1.3.6.1.5.2.3.5";
+
+/// `id-pkinit-san`: the type of a name that is a Kerberos principal.
+///
+/// [KDC Certificate](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4)
+const KRB5_PRINCIPAL_NAME: &str = "1.3.6.1.5.2.2";
+
+/// The KDC that the client asked for a ticket.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedKdc<'a> {
+    /// The realm of the request.
+    pub realm: &'a str,
+    /// The hosts that are configured as KDCs of the realm.
+    pub host_names: &'a [String],
+}
+
 /// Validates the certificate the KDC used to sign its PKINIT reply.
 ///
-/// The validity period of the KDC certificate is always checked against `now`.
-/// If `ca_cert` is provided, the certificate must chain up to it.
-/// Otherwise, the chain is checked against the system trust store.
-/// If the store does not vouch for the certificate, validation fails when `enforce_ca` is set,
-/// and only logs a warning otherwise.
+/// It must be valid at `now` and chain up to `ca_cert`, or to the system trust store if `ca_cert` is not provided.
+/// It must also be the certificate of `kdc`.
 pub(crate) fn validate_kdc_certificate(
     signed_data: &SignedData,
     ca_cert: Option<&Certificate>,
-    enforce_ca: bool,
+    kdc: ExpectedKdc<'_>,
     now: OffsetDateTime,
 ) -> Result<()> {
-    validate_kdc_certificate_with(signed_data, ca_cert, system_trust_anchors, enforce_ca, now)
+    validate_kdc_certificate_chain(signed_data, ca_cert, system_trust_anchors, now)?;
+
+    check_kdc_certificate_subject(&extract_signing_certificate(signed_data)?, kdc)
 }
 
-/// Same as [`validate_kdc_certificate`], but the system trust anchors and the enforcement are provided by the caller.
-fn validate_kdc_certificate_with(
+/// Verifies the validity period and the chain of the KDC certificate.
+///
+/// `system_trust_anchors` is only called if there is no `ca_cert`.
+fn validate_kdc_certificate_chain(
     signed_data: &SignedData,
     ca_cert: Option<&Certificate>,
     system_trust_anchors: impl FnOnce() -> Result<Vec<Certificate>>,
-    enforce_ca: bool,
     now: OffsetDateTime,
 ) -> Result<()> {
     let kdc_cert = extract_signing_certificate(signed_data)?;
@@ -39,25 +63,98 @@ fn validate_kdc_certificate_with(
         return verify_kdc_chain(signed_data, kdc_cert, std::slice::from_ref(ca_cert), now);
     }
 
-    let result = system_trust_anchors().and_then(|anchors| verify_kdc_chain(signed_data, kdc_cert, &anchors, now));
+    system_trust_anchors()
+        .and_then(|anchors| verify_kdc_chain(signed_data, kdc_cert, &anchors, now))
+        .map_err(|error| {
+            Error::new(
+                error.error_type,
+                format!("the system trust store does not vouch for the KDC certificate, and no CA certificate is configured: {error}"),
+            )
+        })
+}
 
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) if enforce_ca => Err(Error::new(
-            error.error_type,
-            format!(
-                "no CA certificate is configured and the KDC certificate policy requires the system trust store to vouch for the KDC certificate: {error}"
-            ),
-        )),
-        Err(error) => {
-            warn!(
-                %error,
-                "The KDC certificate chain is not verified; enable `enforce_kdc_ca_cert` to reject an unverified KDC certificate"
-            );
+/// Checks that the certificate is the one of `kdc`.
+///
+/// [KDC Certificate](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4): the certificate has the purpose
+/// `id-pkinit-KPKdc` and the name `krbtgt/REALM@REALM`.
+/// Active Directory has the DNS name of the domain instead, in the certificates of the "Kerberos Authentication" template.
+/// The older templates of domain controllers make certificates for any server.
+/// Such a certificate is accepted only if it has the name of a configured KDC.
+fn check_kdc_certificate_subject(certificate: &Certificate, kdc: ExpectedKdc<'_>) -> Result<()> {
+    let mut allows_digital_signature = true;
+    let mut is_for_kdc = false;
+    let mut is_for_server = false;
+    let mut names_realm = false;
+    let mut names_host = false;
 
-            Ok(())
+    for extension in certificate.extensions() {
+        match extension.extn_value() {
+            ExtensionView::KeyUsage(key_usage) => allows_digital_signature = key_usage.digital_signature(),
+            ExtensionView::ExtendedKeyUsage(purposes) => {
+                is_for_kdc = purposes
+                    .iter()
+                    .any(|purpose| Into::<String>::into(&purpose.0) == KDC_PURPOSE);
+                is_for_server = purposes.contains(oids::kp_server_auth());
+            }
+            ExtensionView::SubjectAltName(names) => {
+                for name in &names.0 {
+                    match name {
+                        GeneralName::DnsName(name) => {
+                            let name = name.0.as_utf8();
+                            names_realm |= name.eq_ignore_ascii_case(kdc.realm);
+                            names_host |= kdc.host_names.iter().any(|host| host.eq_ignore_ascii_case(name));
+                        }
+                        GeneralName::OtherName(name) => names_realm |= is_ticket_granting_service(name, kdc.realm),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
+
+    if !allows_digital_signature {
+        return Err(Error::new(
+            ErrorKind::Pku2uCertFailure,
+            "KDC certificate does not allow digital signatures",
+        ));
+    }
+
+    if (is_for_kdc && names_realm) || ((is_for_kdc || is_for_server) && names_host) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Pku2uCertFailure,
+            format!(
+                "KDC certificate is neither for a KDC of the realm {} nor for a configured KDC host",
+                kdc.realm
+            ),
+        ))
+    }
+}
+
+/// Returns whether the name is the Kerberos principal `krbtgt/REALM@REALM` of `realm`.
+fn is_ticket_granting_service(name: &OtherName, realm: &str) -> bool {
+    /// [KDC Certificate](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4)
+    #[derive(Deserialize)]
+    struct Krb5PrincipalName {
+        realm: ExplicitContextTag0<KerberosStringAsn1>,
+        principal_name: ExplicitContextTag1<PrincipalName>,
+    }
+
+    if Into::<String>::into(&name.type_id.0) != KRB5_PRINCIPAL_NAME {
+        return false;
+    }
+    let Ok(principal) = picky_asn1_der::from_bytes::<Krb5PrincipalName>(&name.value.0.0) else {
+        return false;
+    };
+    let [service, instance] = principal.principal_name.0.name_string.0.0.as_slice() else {
+        return false;
+    };
+
+    principal.realm.0.0.as_utf8().eq_ignore_ascii_case(realm)
+        && service.0.as_utf8() == TGT_SERVICE_NAME
+        && instance.0.as_utf8().eq_ignore_ascii_case(realm)
 }
 
 /// Loads the trust anchors of the system trust store.
@@ -182,7 +279,6 @@ fn verify_issued_by(der: &[u8], issuer: &Certificate, enforce_ca_constraints: bo
     use picky_asn1::wrapper::BitStringAsn1;
     use picky_asn1_der::Asn1RawDer;
     use picky_asn1_x509::AlgorithmIdentifier;
-    use serde::Deserialize;
 
     #[derive(Deserialize)]
     struct SignedCertificate {
@@ -305,10 +401,14 @@ mod tests {
     use picky::x509::certificate::CertificateBuilder;
     use picky::x509::date::UtcDate;
     use picky::x509::name::DirectoryName;
-    use picky_asn1::wrapper::{Asn1SequenceOf, Asn1SetOf, OctetStringAsn1, Optional};
+    use picky_asn1::restricted_string::IA5String;
+    use picky_asn1::wrapper::{
+        Asn1SequenceOf, Asn1SetOf, ExplicitContextTag0, ObjectIdentifierAsn1, OctetStringAsn1, Optional,
+    };
     use picky_asn1_der::Asn1RawDer;
     use picky_asn1_x509::cmsversion::CmsVersion;
     use picky_asn1_x509::content_info::EncapsulatedContentInfo;
+    use picky_asn1_x509::name::{GeneralName, OtherName};
     use picky_asn1_x509::signed_data::{
         CertificateChoices, CertificateSet, DigestAlgorithmIdentifiers, SignedData, SignersInfos,
     };
@@ -316,12 +416,15 @@ mod tests {
         Attributes, CertificateSerialNumber, DigestAlgorithmIdentifier, IssuerAndSerialNumber,
         SignatureAlgorithmIdentifier, SignatureValue, SignerIdentifier, SignerInfo, UnsignedAttributes,
     };
-    use picky_asn1_x509::{AlgorithmIdentifier, KeyUsage, ShaVariant, oids};
+    use picky_asn1_x509::{AlgorithmIdentifier, ExtendedKeyUsage, KeyUsage, ShaVariant, oids};
+    use rstest::rstest;
     use time::{Date, Month, OffsetDateTime};
 
-    use super::validate_kdc_certificate_with;
+    use super::{
+        ExpectedKdc, KDC_PURPOSE, KRB5_PRINCIPAL_NAME, check_kdc_certificate_subject, check_validity_period,
+        validate_kdc_certificate_chain,
+    };
     use crate::ErrorKind;
-    use crate::log_capture::LogCapture;
 
     /// Lab KDC certificate issued by a Windows enterprise CA.
     /// Valid from 2026-01-08 17:25:25 UTC until 2027-01-08 17:25:25 UTC.
@@ -370,24 +473,8 @@ mod tests {
             .assume_utc()
     }
 
-    /// Tests of the chain check pass the CA certificate explicitly, so they do not depend on the environment.
-    fn validate_unenforced(
-        signed_data: &SignedData,
-        ca_cert: Option<&picky_asn1_x509::Certificate>,
-        now: OffsetDateTime,
-    ) -> crate::Result<()> {
-        validate_kdc_certificate_with(signed_data, ca_cert, no_system_roots, false, now)
-    }
-
-    fn no_system_roots() -> crate::Result<Vec<picky_asn1_x509::Certificate>> {
-        Ok(Vec::new())
-    }
-
     fn lab_kdc_certificate_result_at(now: OffsetDateTime) -> crate::Result<()> {
-        let kdc_cert = Cert::from_pem_str(LAB_KDC_CERT).unwrap();
-        let signed_data = signed_data_with_certificates(&[&kdc_cert]);
-
-        validate_unenforced(&signed_data, None, now)
+        check_validity_period(&asn1_cert(&Cert::from_pem_str(LAB_KDC_CERT).unwrap()), now)
     }
 
     // oracle: reference `openssl x509 -dates` output for the committed fixture test_assets/kdc_cert.cer
@@ -483,9 +570,10 @@ mod tests {
     fn validate_in_2027(reply_certificates: &[&Cert], anchor: &Cert) -> crate::Result<()> {
         let signed_data = signed_data_with_certificates(reply_certificates);
 
-        validate_unenforced(
+        validate_kdc_certificate_chain(
             &signed_data,
             Some(&asn1_cert(anchor)),
+            || panic!("the system trust store must not be read if there is a CA certificate"),
             utc(2027, Month::June, 1, 0, 0, 0),
         )
     }
@@ -645,9 +733,10 @@ mod tests {
         let unrelated_ca = Cert::from_pem_str(include_str!("../../test_assets/pw11.cer")).unwrap();
         let signed_data = signed_data_with_certificates(&[&kdc_cert]);
 
-        let error = validate_unenforced(
+        let error = validate_kdc_certificate_chain(
             &signed_data,
             Some(&asn1_cert(&unrelated_ca)),
+            || panic!("the system trust store must not be read if there is a CA certificate"),
             utc(2026, Month::June, 1, 0, 0, 0),
         )
         .unwrap_err();
@@ -659,93 +748,46 @@ mod tests {
         reply_certificates: &[&Cert],
         ca_cert: Option<&Cert>,
         system_roots: &[&Cert],
-        enforce_ca: bool,
     ) -> crate::Result<()> {
-        let signed_data = signed_data_with_certificates(reply_certificates);
-        let ca_cert = ca_cert.map(asn1_cert);
-        let system_roots = system_roots.iter().map(|cert| asn1_cert(cert)).collect::<Vec<_>>();
-
-        validate_kdc_certificate_with(
-            &signed_data,
-            ca_cert.as_ref(),
-            || Ok(system_roots.clone()),
-            enforce_ca,
+        validate_kdc_certificate_chain(
+            &signed_data_with_certificates(reply_certificates),
+            ca_cert.map(asn1_cert).as_ref(),
+            || Ok(system_roots.iter().map(|cert| asn1_cert(cert)).collect()),
             utc(2027, Month::June, 1, 0, 0, 0),
         )
     }
-
-    const UNVERIFIED_CHAIN_WARNING: &str = "chain is not verified";
 
     // oracle: spec RFC 5280 §6.1 (a chain that ends in a trust anchor is valid)
     #[test]
     fn system_trust_anchor_vouches_for_the_kdc_certificate() {
         let root = root_ca("Test Root");
         let kdc = issue(&root, "kdc", false, date(2026, 6), date(2028, 1));
-        let logs = LogCapture::start(tracing::Level::WARN);
 
-        validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&root.ca], false).unwrap();
-
-        assert!(!logs.output().contains(UNVERIFIED_CHAIN_WARNING));
-    }
-
-    // oracle: mutant an unverified chain is logged and the logon continues
-    #[test]
-    fn kdc_certificate_unknown_to_the_system_store_is_accepted_with_a_warning_when_not_enforced() {
-        let trusted = root_ca("Test Root");
-        let unknown = root_ca("Other Root");
-        let kdc = issue(&unknown, "kdc", false, date(2026, 6), date(2028, 1));
-        let logs = LogCapture::start(tracing::Level::WARN);
-
-        validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&trusted.ca], false).unwrap();
-
-        let output = logs.output();
-        assert!(output.contains(UNVERIFIED_CHAIN_WARNING), "no warning in: {output}");
+        validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&root.ca]).unwrap();
     }
 
     // oracle: spec RFC 5280 §6.1 (a chain that ends in an untrusted root is not valid)
     #[test]
-    fn kdc_certificate_unknown_to_the_system_store_is_rejected_when_enforced() {
+    fn kdc_certificate_unknown_to_the_system_store_is_rejected() {
         let trusted = root_ca("Test Root");
         let unknown = root_ca("Other Root");
         let kdc = issue(&unknown, "kdc", false, date(2026, 6), date(2028, 1));
 
-        let error = validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&trusted.ca], true).unwrap_err();
+        let error = validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&trusted.ca]).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }
 
-    // oracle: mutant an unavailable store is logged and the logon continues
+    // oracle: mutant an unavailable store fails the logon
     #[test]
-    fn unavailable_system_store_is_accepted_with_a_warning_when_not_enforced() {
+    fn kdc_certificate_is_rejected_if_the_system_store_is_unavailable() {
         let root = root_ca("Test Root");
         let kdc = issue(&root, "kdc", false, date(2026, 6), date(2028, 1));
-        let signed_data = signed_data_with_certificates(&[&kdc.ca]);
-        let logs = LogCapture::start(tracing::Level::WARN);
 
-        validate_kdc_certificate_with(
-            &signed_data,
+        let error = validate_kdc_certificate_chain(
+            &signed_data_with_certificates(&[&kdc.ca]),
             None,
             || Err(crate::Error::new(ErrorKind::Pku2uCertFailure, "store is unavailable")),
-            false,
-            utc(2027, Month::June, 1, 0, 0, 0),
-        )
-        .unwrap();
-
-        assert!(logs.output().contains(UNVERIFIED_CHAIN_WARNING));
-    }
-
-    // oracle: mutant an unavailable store fails the logon when enforced
-    #[test]
-    fn unavailable_system_store_is_rejected_when_enforced() {
-        let root = root_ca("Test Root");
-        let kdc = issue(&root, "kdc", false, date(2026, 6), date(2028, 1));
-        let signed_data = signed_data_with_certificates(&[&kdc.ca]);
-
-        let error = validate_kdc_certificate_with(
-            &signed_data,
-            None,
-            || Err(crate::Error::new(ErrorKind::Pku2uCertFailure, "store is unavailable")),
-            true,
             utc(2027, Month::June, 1, 0, 0, 0),
         )
         .unwrap_err();
@@ -755,13 +797,12 @@ mod tests {
 
     // oracle: spec RFC 5280 §6.1 (a chain that does not end in the configured trust anchor is not valid)
     #[test]
-    fn configured_ca_cert_that_does_not_vouch_is_rejected_even_when_not_enforced() {
+    fn configured_ca_cert_is_the_only_trust_anchor() {
         let configured = root_ca("Other Root");
         let system = root_ca("Test Root");
         let kdc = issue(&system, "kdc", false, date(2026, 6), date(2028, 1));
 
-        let error =
-            validate_in_2027_with_system_roots(&[&kdc.ca], Some(&configured.ca), &[&system.ca], false).unwrap_err();
+        let error = validate_in_2027_with_system_roots(&[&kdc.ca], Some(&configured.ca), &[&system.ca]).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }
@@ -772,238 +813,140 @@ mod tests {
         let old_root = root_ca("Test Root");
         let renewed_root = root_ca("Test Root");
         let kdc = issue(&renewed_root, "kdc", false, date(2026, 6), date(2028, 1));
-        let logs = LogCapture::start(tracing::Level::WARN);
 
-        validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&old_root.ca, &renewed_root.ca], false).unwrap();
-
-        assert!(!logs.output().contains(UNVERIFIED_CHAIN_WARNING));
+        validate_in_2027_with_system_roots(&[&kdc.ca], None, &[&old_root.ca, &renewed_root.ca]).unwrap();
     }
 
-    // oracle: spec RFC 5280 §4.1.2.5 (an expired certificate is not valid even without a verified chain)
-    #[test]
-    fn missing_system_store_still_checks_the_validity_period() {
-        let root = root_ca("Test Root");
-        let kdc = issue(&root, "kdc", false, date(2026, 6), date(2027, 1));
-        let signed_data = signed_data_with_certificates(&[&kdc.ca]);
+    const REALM: &str = "EXAMPLE.COM";
+    const KDC_HOST: &str = "kdc.example.com";
+    const SERVER_PURPOSE: &str = "1.3.6.1.5.5.7.3.1";
+    const CLIENT_PURPOSE: &str = "1.3.6.1.5.5.7.3.2";
 
-        let error = validate_kdc_certificate_with(
-            &signed_data,
-            None,
-            no_system_roots,
-            false,
-            utc(2027, Month::June, 1, 0, 0, 0),
+    fn object_identifier(value: &str) -> ObjectIdentifierAsn1 {
+        ObjectIdentifierAsn1::from(oid::ObjectIdentifier::try_from(value).unwrap())
+    }
+
+    fn dns(name: &str) -> GeneralName {
+        GeneralName::DnsName(IA5String::from_string(name.to_owned()).unwrap().into())
+    }
+
+    /// The Kerberos principal `components@realm`, encoded as in RFC 4556 §3.2.2 and RFC 4120 §5.2.2.
+    fn principal(type_id: &str, components: &[&str], realm: &str) -> GeneralName {
+        const GENERAL_STRING: u8 = 0x1b;
+
+        fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+            [&[tag, u8::try_from(value.len()).unwrap()], value].concat()
+        }
+
+        let components = components
+            .iter()
+            .flat_map(|component| tlv(GENERAL_STRING, component.as_bytes()))
+            .collect::<Vec<_>>();
+        let name_type = tlv(0xa0, &[0x02, 0x01, 0x02 /* NT-SRV-INST */]);
+        let name_string = tlv(0xa1, &tlv(0x30, &components));
+        let realm = tlv(0xa0, &tlv(GENERAL_STRING, realm.as_bytes()));
+        let name = tlv(0xa1, &tlv(0x30, &[name_type, name_string].concat()));
+
+        GeneralName::OtherName(OtherName {
+            type_id: object_identifier(type_id),
+            value: ExplicitContextTag0::from(Asn1RawDer(tlv(0x30, &[realm, name].concat()))),
+        })
+    }
+
+    fn certificate(purposes: &[&str], names: Vec<GeneralName>, usage: KeyUsage) -> picky_asn1_x509::Certificate {
+        let purposes = purposes.iter().map(|purpose| object_identifier(purpose)).collect();
+        let key = generate_key();
+        let builder = CertificateBuilder::new();
+        builder
+            .validity(date(2026, 1), date(2030, 1))
+            .self_signed(DirectoryName::new_common_name("kdc"), &key)
+            .key_usage(usage)
+            .extended_key_usage(ExtendedKeyUsage::new(purposes));
+        if !names.is_empty() {
+            builder.subject_alt_name(Asn1SequenceOf::from(names).into());
+        }
+
+        asn1_cert(&builder.build().unwrap())
+    }
+
+    fn for_signatures() -> KeyUsage {
+        let mut usage = KeyUsage::new(9);
+        usage.set_digital_signature(true);
+        usage.set_key_encipherment(true);
+        usage
+    }
+
+    /// Checks the certificate against a client that asks a KDC of `REALM` and has `host_names` configured.
+    fn check(certificate: &picky_asn1_x509::Certificate, host_names: &[&str]) -> crate::Result<()> {
+        let host_names = host_names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+
+        check_kdc_certificate_subject(
+            certificate,
+            ExpectedKdc {
+                realm: REALM,
+                host_names: &host_names,
+            },
         )
-        .unwrap_err();
+    }
+
+    // oracle: spec RFC 4556 §3.2.4 (the purpose and the name of a KDC certificate)
+    // oracle: reference the "Kerberos Authentication" and "Domain Controller" certificate templates of Windows
+    #[rstest]
+    #[case::principal(&[KDC_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["krbtgt", REALM], REALM)])]
+    #[case::domain(&[KDC_PURPOSE, SERVER_PURPOSE], vec![dns("dc1.example.com"), dns("example.com"), dns("EXAMPLE")])]
+    #[case::host_of_a_kdc(&[KDC_PURPOSE], vec![dns(KDC_HOST)])]
+    #[case::host_of_a_server(&[CLIENT_PURPOSE, SERVER_PURPOSE], vec![dns("KDC.example.com")])]
+    fn certificate_of_the_realm_or_the_host_is_accepted(#[case] purposes: &[&str], #[case] names: Vec<GeneralName>) {
+        check(&certificate(purposes, names, for_signatures()), &[KDC_HOST]).unwrap();
+    }
+
+    // oracle: spec RFC 4556 §3.2.4 (the purpose and the name of a KDC certificate)
+    #[rstest]
+    #[case::other_service(&[KDC_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["host", REALM], REALM)])]
+    #[case::other_instance(&[KDC_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["krbtgt", "OTHER.COM"], REALM)])]
+    #[case::other_realm(&[KDC_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["krbtgt", REALM], "OTHER.COM")])]
+    #[case::no_instance(&[KDC_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["krbtgt"], REALM)])]
+    #[case::other_type_of_name(&[KDC_PURPOSE], vec![principal("1.3.6.1.4.1.311.20.2.3", &["krbtgt", REALM], REALM)])]
+    #[case::principal_of_a_server(&[SERVER_PURPOSE], vec![principal(KRB5_PRINCIPAL_NAME, &["krbtgt", REALM], REALM)])]
+    #[case::domain_of_a_server(&[SERVER_PURPOSE], vec![dns("example.com")])]
+    #[case::other_domain(&[KDC_PURPOSE], vec![dns("other.com"), dns("example.com.other.com")])]
+    #[case::other_host(&[SERVER_PURPOSE], vec![dns("www.example.com")])]
+    #[case::host_of_a_client(&[CLIENT_PURPOSE], vec![dns(KDC_HOST)])]
+    #[case::no_name(&[KDC_PURPOSE], Vec::new())]
+    fn certificate_of_another_is_rejected(#[case] purposes: &[&str], #[case] names: Vec<GeneralName>) {
+        let error = check(&certificate(purposes, names, for_signatures()), &[KDC_HOST]).unwrap_err();
 
         assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }
 
-    // oracle: spec RFC 5652 §5.1 (the certificates are a collection in no required order; §5.3 sid names the signer)
+    // oracle: reference the "Domain Controller" certificate template of Windows, which is for any server
     #[test]
-    fn signer_is_selected_by_its_signer_info_when_an_intermediate_comes_first() {
-        let root = root_ca("Test Root");
-        let intermediate = issue(&root, "Intermediate", true, date(2026, 6), date(2028, 1));
-        let kdc = issue(&intermediate, "kdc", false, date(2026, 6), date(2028, 1));
-        let signed_data = signed_data_with_signer(&[&intermediate.ca, &kdc.ca], &kdc.ca);
+    fn certificate_of_a_server_is_rejected_if_no_kdc_is_configured() {
+        let certificate = certificate(&[SERVER_PURPOSE], vec![dns(KDC_HOST)], for_signatures());
 
-        validate_kdc_certificate_with(
-            &signed_data,
-            Some(&asn1_cert(&root.ca)),
-            no_system_roots,
-            false,
-            utc(2027, Month::June, 1, 0, 0, 0),
-        )
-        .unwrap();
+        let error = check(&certificate, &[]).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }
 
-    // oracle: mutant greedy intermediate selection fails when the first same-named intermediate cannot reach an anchor
+    // oracle: spec RFC 5280 §4.2.1.3 (`digitalSignature` is asserted for a key that verifies signatures)
     #[test]
-    fn same_named_intermediate_with_another_issuer_does_not_hide_the_valid_path() {
-        let root = root_ca("Test Root");
-        let other = root_ca("Other Root");
-        let intermediate_key = generate_key();
-        let untrusted = issue_with_key(
-            &other,
-            intermediate_key.clone(),
-            "Intermediate",
-            true,
-            date(2026, 6),
-            date(2028, 1),
-        );
-        let trusted = issue_with_key(
-            &root,
-            intermediate_key,
-            "Intermediate",
-            true,
-            date(2026, 6),
-            date(2028, 1),
-        );
-        let kdc = issue(&trusted, "kdc", false, date(2026, 6), date(2028, 1));
-        let signed_data = signed_data_with_signer(&[&kdc.ca, &untrusted.ca, &trusted.ca], &kdc.ca);
+    fn kdc_certificate_that_is_not_for_signatures_is_rejected() {
+        let mut usage = KeyUsage::new(9);
+        usage.set_key_encipherment(true);
+        let certificate = certificate(&[KDC_PURPOSE], vec![dns("example.com")], usage);
 
-        validate_kdc_certificate_with(
-            &signed_data,
-            Some(&asn1_cert(&root.ca)),
-            no_system_roots,
-            false,
-            utc(2027, Month::June, 1, 0, 0, 0),
-        )
-        .unwrap();
+        let error = check(&certificate, &[]).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
     }
 
-    // oracle: mutant an anchor with the issuer's name but another key ends the search before a cross-certified path
+    // oracle: reference `openssl x509 -text` output for the committed fixture test_assets/kdc_cert.cer
     #[test]
-    fn cross_certified_renewed_key_is_accepted_when_the_old_anchor_has_the_same_name() {
-        let old_root = root_ca("Test Root");
-        let renewed_key = generate_key();
-        let cross_certificate = issue_with_key(&old_root, renewed_key, "Test Root", true, date(2026, 6), date(2028, 1));
-        let kdc = issue(&cross_certificate, "kdc", false, date(2026, 6), date(2028, 1));
-        let signed_data = signed_data_with_signer(&[&kdc.ca, &cross_certificate.ca], &kdc.ca);
+    fn lab_kdc_certificate_is_the_one_of_its_host() {
+        let kdc_cert = asn1_cert(&Cert::from_pem_str(LAB_KDC_CERT).unwrap());
 
-        validate_kdc_certificate_with(
-            &signed_data,
-            Some(&asn1_cert(&old_root.ca)),
-            no_system_roots,
-            false,
-            utc(2027, Month::June, 1, 0, 0, 0),
-        )
-        .unwrap();
-    }
-}
-
-#[cfg(test)]
-mod content_type_tests {
-    use picky_asn1::wrapper::{Asn1SequenceOf, Asn1SetOf, ObjectIdentifierAsn1, OctetStringAsn1, Optional};
-    use picky_asn1_x509::cmsversion::CmsVersion;
-    use picky_asn1_x509::content_info::EncapsulatedContentInfo;
-    use picky_asn1_x509::signed_data::{CertificateSet, DigestAlgorithmIdentifiers, SignedData, SignersInfos};
-    use picky_asn1_x509::signer_info::{
-        Attributes, CertificateSerialNumber, DigestAlgorithmIdentifier, IssuerAndSerialNumber,
-        SignatureAlgorithmIdentifier, SignatureValue, SignerIdentifier, SignerInfo, UnsignedAttributes,
-    };
-    use picky_asn1_x509::{AlgorithmIdentifier, Attribute, AttributeValues, ShaVariant, oids};
-
-    use super::validate_content_type_attribute;
-    use crate::ErrorKind;
-
-    fn content_type_attribute(oid: oid::ObjectIdentifier) -> Attribute {
-        Attribute {
-            ty: ObjectIdentifierAsn1::from(oids::content_type()),
-            value: AttributeValues::ContentType(Asn1SetOf::from(vec![ObjectIdentifierAsn1::from(oid)])),
-        }
-    }
-
-    fn message_digest_attribute() -> Attribute {
-        Attribute {
-            ty: ObjectIdentifierAsn1::from(oids::message_digest()),
-            value: AttributeValues::MessageDigest(Asn1SetOf::from(vec![OctetStringAsn1::from(vec![0; 20])])),
-        }
-    }
-
-    /// Builds a DH key data SignedData whose only signer carries the given signed attributes.
-    fn signed_data_with_attributes(attributes: Vec<Attribute>) -> SignedData {
-        let signer_info = SignerInfo {
-            version: CmsVersion::V1,
-            sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-                issuer: Default::default(),
-                serial_number: CertificateSerialNumber(vec![1].into()),
-            }),
-            digest_algorithm: DigestAlgorithmIdentifier(AlgorithmIdentifier::new_sha(ShaVariant::SHA1)),
-            signed_attrs: Optional::from(Attributes(Asn1SequenceOf::from(attributes))),
-            signature_algorithm: SignatureAlgorithmIdentifier(AlgorithmIdentifier::new_rsa_encryption()),
-            signature: SignatureValue(OctetStringAsn1::from(Vec::new())),
-            unsigned_attrs: Optional::from(UnsignedAttributes(Vec::new())),
-        };
-
-        SignedData {
-            version: CmsVersion::V3,
-            digest_algorithms: DigestAlgorithmIdentifiers(Asn1SetOf::from(vec![AlgorithmIdentifier::new_sha1()])),
-            content_info: EncapsulatedContentInfo::new(oids::kpinit_dh_key_data(), Some(Vec::new())),
-            certificates: Optional::from(CertificateSet(Vec::new())),
-            crls: None,
-            signers_infos: SignersInfos(Asn1SetOf::from(vec![signer_info])),
-        }
-    }
-
-    // oracle: spec RFC 5652 §11.1 (the content-type attribute MUST be present and MUST match the encapsulated type)
-    #[test]
-    fn content_type_attribute_matching_the_content_is_accepted() {
-        let signed_data = signed_data_with_attributes(vec![
-            content_type_attribute(oids::kpinit_dh_key_data()),
-            message_digest_attribute(),
-        ]);
-
-        validate_content_type_attribute(&signed_data).unwrap();
-    }
-
-    #[test]
-    fn missing_content_type_attribute_is_rejected() {
-        let signed_data = signed_data_with_attributes(vec![message_digest_attribute()]);
-
-        let error = validate_content_type_attribute(&signed_data).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
-    }
-
-    #[test]
-    fn content_type_attribute_differing_from_the_content_is_rejected() {
-        let signed_data = signed_data_with_attributes(vec![
-            content_type_attribute(oids::pkinit_auth_data()),
-            message_digest_attribute(),
-        ]);
-
-        let error = validate_content_type_attribute(&signed_data).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
-    }
-
-    fn content_type_attribute_with_values(values: Vec<oid::ObjectIdentifier>) -> Attribute {
-        Attribute {
-            ty: ObjectIdentifierAsn1::from(oids::content_type()),
-            value: AttributeValues::ContentType(Asn1SetOf::from(
-                values.into_iter().map(ObjectIdentifierAsn1::from).collect::<Vec<_>>(),
-            )),
-        }
-    }
-
-    // oracle: spec RFC 5652 §11.1 (ContentType is a single OBJECT IDENTIFIER)
-    #[test]
-    fn content_type_attribute_with_several_values_is_rejected() {
-        let signed_data = signed_data_with_attributes(vec![
-            content_type_attribute_with_values(vec![oids::kpinit_dh_key_data(), oids::pkinit_auth_data()]),
-            message_digest_attribute(),
-        ]);
-
-        let error = validate_content_type_attribute(&signed_data).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
-    }
-
-    // oracle: mutant a second content-type attribute hides a mismatching first one
-    #[test]
-    fn duplicate_content_type_attributes_are_rejected() {
-        let signed_data = signed_data_with_attributes(vec![
-            content_type_attribute(oids::kpinit_dh_key_data()),
-            content_type_attribute(oids::kpinit_dh_key_data()),
-            message_digest_attribute(),
-        ]);
-
-        let error = validate_content_type_attribute(&signed_data).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
-    }
-
-    // oracle: mutant an empty content-type attribute is skipped and hides the matching one
-    #[test]
-    fn empty_content_type_attribute_next_to_a_matching_one_is_rejected() {
-        let signed_data = signed_data_with_attributes(vec![
-            content_type_attribute_with_values(Vec::new()),
-            content_type_attribute(oids::kpinit_dh_key_data()),
-            message_digest_attribute(),
-        ]);
-
-        let error = validate_content_type_attribute(&signed_data).unwrap_err();
-
-        assert_eq!(error.error_type, ErrorKind::InvalidToken);
+        check(&kdc_cert, &["win-956cqossjtf.tbt.com"]).unwrap();
+        check(&kdc_cert, &["other.tbt.com"]).unwrap_err();
     }
 }

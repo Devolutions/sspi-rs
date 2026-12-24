@@ -50,12 +50,11 @@ pub struct KerberosConfig {
     ///
     /// This is also referred to as the "Source Workstation", i.e.: the name of the computer attempting to logon.
     pub client_computer_name: String,
-    /// Requires the KDC certificate of a smart card logon to be verified.
+    /// Has no effect: the KDC certificate of a smart card logon is always verified.
     ///
-    /// If it is set, the logon fails when the KDC certificate does not chain up to the configured CA certificate,
-    /// or to the system trust store if no CA certificate is configured.
-    /// If it is not set, the logon continues with a warning when the system trust store does not vouch for the
-    /// KDC certificate. A configured CA certificate is always enforced.
+    /// The certificate must chain up to the CA certificate of the smart card identity, or to the system trust store if
+    /// the identity has none.
+    /// It must also be the certificate of a KDC of the realm, or name the host of a configured KDC.
     pub enforce_kdc_ca_cert: bool,
 }
 
@@ -80,7 +79,6 @@ pub fn parse_kdc_url(kdc_url: &str) -> Option<Url> {
 }
 
 impl KerberosConfig {
-    /// Creates a configuration that does not enforce the KDC certificate verification.
     pub fn new(kdc_resolution: KdcResolution, client_computer_name: String) -> Self {
         Self {
             kdc_resolution,
@@ -104,6 +102,24 @@ impl KerberosConfig {
     pub fn with_enforce_kdc_ca_cert(mut self, enforce_kdc_ca_cert: bool) -> Self {
         self.enforce_kdc_ca_cert = enforce_kdc_ca_cert;
         self
+    }
+
+    /// Returns the names of the hosts that are configured as KDCs of `realm`.
+    ///
+    /// The host of a KDC proxy is not one of them, and neither is a host that was found in DNS.
+    #[cfg(feature = "scard")]
+    pub(crate) fn kdc_host_names(&self, realm: &str) -> Vec<String> {
+        let urls = match &self.kdc_resolution {
+            KdcResolution::IAKerb => Vec::new(),
+            KdcResolution::KdcUrl(Some(kdc_url)) => vec![kdc_url.clone()],
+            KdcResolution::KdcUrl(None) => crate::kdc::configured_kdc_urls(realm),
+        };
+
+        urls.iter()
+            .filter(|url| matches!(url.scheme(), "tcp" | "udp"))
+            .filter_map(Url::host_str)
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn get_kdc_url(self, domain: &str) -> Option<Url> {
@@ -139,5 +155,32 @@ impl ProtocolConfig for KerberosServerConfig {
 
     fn box_clone(&self) -> Box<dyn ProtocolConfig> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(all(test, feature = "scard"))]
+mod tests {
+    use rstest::rstest;
+
+    use super::KerberosConfig;
+
+    // oracle: MS-KKDCP §1.3: a proxy relays the messages, it is not the KDC
+    #[rstest]
+    #[case::tcp("tcp://kdc.example.com:88", &["kdc.example.com"])]
+    #[case::udp("udp://kdc.example.com", &["kdc.example.com"])]
+    #[case::no_scheme("kdc.example.com", &["kdc.example.com"])]
+    #[case::proxy("https://gateway.example.com/KdcProxy", &[])]
+    #[case::proxy_without_tls("http://gateway.example.com/KdcProxy", &[])]
+    fn only_a_kdc_gives_its_host_name(#[case] kdc_url: &str, #[case] expected: &[&str]) {
+        let config = KerberosConfig::new_with_kdc_url(kdc_url, "client".to_owned());
+
+        assert_eq!(config.kdc_host_names("EXAMPLE.COM"), expected);
+    }
+
+    #[test]
+    fn iakerb_has_no_host_name() {
+        let config = KerberosConfig::new_with_iakerb("client".to_owned());
+
+        assert!(config.kdc_host_names("EXAMPLE.COM").is_empty());
     }
 }

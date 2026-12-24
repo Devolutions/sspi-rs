@@ -121,6 +121,18 @@ pub(crate) fn detect_kdc_candidates(domain: &str) -> KdcCandidates {
     )
 }
 
+/// Returns the KDC URLs that the environment or the system configuration names for `domain`.
+///
+/// Those that only DNS knows are left out, because whoever answers can choose them.
+#[cfg(feature = "scard")]
+pub(crate) fn configured_kdc_urls(domain: &str) -> Vec<Url> {
+    kdc_url_override(domain)
+        .map_or_else(|| detect_kdc_hosts_from_system(domain), |url| vec![url])
+        .iter()
+        .filter_map(|url| Url::from_str(url).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::detect_kdc_host;

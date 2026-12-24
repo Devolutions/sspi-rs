@@ -19,10 +19,9 @@ pub struct NegotiateConfig {
     ///
     /// This is also referred to as the "Source Workstation", i.e.: the name of the computer attempting to logon.
     pub client_computer_name: String,
-    /// Requires the KDC certificate of a smart card logon to be verified.
+    /// Has no effect: the KDC certificate of a smart card logon is always verified.
     ///
-    /// Applies to the Kerberos instances that Negotiate creates itself, such as the switch from NTLM to Kerberos
-    /// for smart card credentials. See [`KerberosConfig::enforce_kdc_ca_cert`](crate::KerberosConfig::enforce_kdc_ca_cert).
+    /// See [`KerberosConfig::enforce_kdc_ca_cert`](crate::KerberosConfig::enforce_kdc_ca_cert).
     pub enforce_kdc_ca_cert: bool,
 }
 

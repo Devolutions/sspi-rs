@@ -418,6 +418,12 @@ pub async fn initialize_security_context<'a>(
                             })?;
                         let password = credentials.extract_password();
 
+                        #[cfg(feature = "scard")]
+                        let kdc_realm = client
+                            .realm
+                            .as_deref()
+                            .ok_or_else(|| Error::new(ErrorKind::InternalError, "the realm of the KDC is not set"))?;
+
                         let mut session_key_extractor = match credentials {
                             CredentialsBuffers::AuthIdentity(_) => AsRepSessionKeyExtractor::AuthIdentity {
                                 salt: &salt,
@@ -435,7 +441,11 @@ pub async fn initialize_security_context<'a>(
                                 key_agreement: client.key_agreement.as_mut().unwrap(),
                                 enc_params: &mut client.encryption_params,
                                 ca_cert: scard.ca_cert.as_ref(),
-                                enforce_ca_cert: client.config.enforce_kdc_ca_cert,
+                                realm: kdc_realm,
+                                kdc_host_names: client.config.kdc_host_names(kdc_realm),
+                                // UNTESTED: the KDC certificate is checked at the time of this machine.
+                                // `current_kdc_time` must not be used here, because the KDC has not been
+                                // authenticated yet, and its time comes from an error that nobody signs.
                                 now: time::OffsetDateTime::now_utc(),
                                 nonces,
                             },
