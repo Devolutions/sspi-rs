@@ -52,7 +52,7 @@ pub use ffi_types::sspi::{
     InitializeSecurityContextFnA, InitializeSecurityContextFnW, PCredHandle, PCtxtHandle, QueryContextAttributesExFnA,
     QueryContextAttributesExFnW, QueryContextAttributesFnA, QueryContextAttributesFnW, QueryCredentialsAttributesExFnA,
     QueryCredentialsAttributesExFnW, QueryCredentialsAttributesFnA, QueryCredentialsAttributesFnW,
-    SECPKG_ATTR_CERT_TRUST_STATUS, SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_CONNECTION_INFO,
+    SECPKG_ATTR_CERT_TRUST_STATUS, SECPKG_ATTR_CLIENT_PAC, SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_CONNECTION_INFO,
     SECPKG_ATTR_INITIATOR_REQUEST, SECPKG_ATTR_NAMES, SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_NEGOTIATION_PACKAGE,
     SECPKG_ATTR_PACKAGE_INFO, SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_SERVER_AUTH_FLAGS, SECPKG_ATTR_SESSION_KEY,
     SECPKG_ATTR_SIZES, SECPKG_ATTR_STREAM_SIZES, SECPKG_NEGOTIATION_COMPLETE, SECPKG_NEGOTIATION_IN_PROGRESS,
@@ -60,9 +60,10 @@ pub use ffi_types::sspi::{
     SetCredentialsAttributesFnA, SetCredentialsAttributesFnW,
 };
 use ffi_types::sspi::{
-    CertTrustStatus, LpStr, LpcWStr, PSecurityString, PTimeStamp, SecChar, SecGetKeyFn, SecPkgContextConnectionInfo,
-    SecPkgContextFlags, SecPkgContextInitiatorRequest, SecPkgContextNamesA, SecPkgContextNamesW,
-    SecPkgContextSessionKey, SecPkgContextSizes, SecPkgContextStreamSizes, SecWChar, SecurityStatus,
+    CertTrustStatus, LpStr, LpcWStr, PSecurityString, PTimeStamp, SecChar, SecGetKeyFn, SecPkgContextClientPac,
+    SecPkgContextConnectionInfo, SecPkgContextFlags, SecPkgContextInitiatorRequest, SecPkgContextNamesA,
+    SecPkgContextNamesW, SecPkgContextSessionKey, SecPkgContextSizes, SecPkgContextStreamSizes, SecWChar,
+    SecurityStatus,
 };
 
 use super::credentials_attributes::{
@@ -166,9 +167,37 @@ impl SspiHandle {
         Ok(self.sspi_context.lock()?.client_principal().map(ToString::to_string))
     }
 
+    fn client_pac(&self) -> Result<Option<Vec<u8>>> {
+        let context = self.sspi_context.lock()?;
+        Ok(context.client_identity()?.map(|identity| identity.pac().to_vec()))
+    }
+
     fn initiator_request(&self) -> Result<Option<InitiatorRequest>> {
         Ok(self.sspi_context.lock()?.initiator_request())
     }
+}
+
+/// Copies the PAC to memory that the caller frees with `FreeContextBuffer`.
+fn allocate_pac(pac: Option<&[u8]>) -> Result<SecPkgContextClientPac> {
+    let Some(pac) = pac else {
+        return Ok(SecPkgContextClientPac {
+            pac_len: 0,
+            pac: ptr::null_mut(),
+        });
+    };
+    let pac_len = pac.len().try_into()?;
+
+    // SAFETY: Memory allocation is safe.
+    let buffer = unsafe { libc::malloc(pac.len()) }.cast::<u8>();
+    if buffer.is_null() {
+        return Err(Error::new(ErrorKind::InsufficientMemory, "no memory for the PAC"));
+    }
+    // SAFETY:
+    // - `pac` is valid for reads of `pac.len()` bytes.
+    // - `buffer` is non-null and has this size, and was just allocated, so they do not overlap.
+    unsafe { copy_nonoverlapping(pac.as_ptr(), buffer, pac.len()) };
+
+    Ok(SecPkgContextClientPac { pac_len, pac: buffer })
 }
 
 impl SspiImpl for SspiHandle {
@@ -1366,6 +1395,16 @@ unsafe fn query_context_attributes_common(
                 // - `sec_pkg_context_session_key` is a valid pointer to a `SecPkgContextSessionKey` structure due to a previous check.
                 unsafe {
                     (*sec_pkg_context_session_key).session_key = buf;
+                }
+
+                return 0;
+            }
+            SECPKG_ATTR_CLIENT_PAC => {
+                let pac = try_execute!(sspi_context.client_pac());
+
+                // SAFETY: `p_buffer` is non-null, and points to a `SecPkgContextClientPac` per the safety preconditions.
+                unsafe {
+                    *p_buffer.cast::<SecPkgContextClientPac>() = try_execute!(allocate_pac(pac.as_deref()));
                 }
 
                 return 0;

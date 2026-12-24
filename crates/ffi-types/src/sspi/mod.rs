@@ -247,6 +247,11 @@ pub const SECPKG_ATTR_SESSION_KEY: u32 = 9;
 pub const SECPKG_ATTR_CLIENT_PRINCIPAL: u32 = 501;
 /// Not in the Windows SDK: what the Kerberos client of an acceptor asked for, in a [`SecPkgContextInitiatorRequest`].
 pub const SECPKG_ATTR_INITIATOR_REQUEST: u32 = 502;
+/// Not in the Windows SDK: the PAC of the ticket of the Kerberos client of an acceptor, in a [`SecPkgContextClientPac`].
+///
+/// It fails with `SEC_E_INVALID_TOKEN` if the PAC failed a check: its signature with the key of the service, or the name
+/// or the time of the logon against those of the ticket. It succeeds with a null pointer if the ticket has no PAC.
+pub const SECPKG_ATTR_CLIENT_PAC: u32 = 503;
 
 /// What the Kerberos client of an acceptor asked for in its AP-REQ. Each field is 0 or 1.
 ///
@@ -266,6 +271,24 @@ pub struct SecPkgContextInitiatorRequest {
     /// They were checked only if the acceptor was given those of the connection.
     pub channel_bindings: u32,
 }
+
+/// The PAC of the ticket of the client of an acceptor.
+///
+/// ```not_rust
+/// typedef struct _SecPkgContext_ClientPac {
+///   unsigned long cbPac;
+///   PUCHAR        pbPac;
+/// } SecPkgContext_ClientPac;
+/// ```
+#[derive(Debug)]
+#[repr(C)]
+pub struct SecPkgContextClientPac {
+    /// 0 if the ticket has no PAC.
+    pub pac_len: u32,
+    /// To free with `FreeContextBuffer`. Null if the ticket has no PAC.
+    pub pac: *mut u8,
+}
+
 pub const SEC_WINNT_AUTH_IDENTITY_ANSI: u32 = 0x1;
 pub const SEC_WINNT_AUTH_IDENTITY_UNICODE: u32 = 0x2;
 pub const SEC_WINNT_AUTH_IDENTITY_VERSION: u32 = 0x200;

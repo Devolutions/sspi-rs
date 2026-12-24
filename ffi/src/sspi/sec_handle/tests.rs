@@ -1707,15 +1707,26 @@ fn initialize_security_context_should_fail_with_invalid_parameter() {
     );
 }
 
+#[test]
+fn pac_is_copied_for_the_caller() {
+    let pac = crate::sspi::sec_handle::allocate_pac(Some(&[1, 2, 3])).unwrap();
+
+    // SAFETY: the buffer has this length.
+    let bytes = unsafe { std::slice::from_raw_parts(pac.pac, pac.pac_len.try_into().unwrap()) };
+    assert_eq!(bytes, [1, 2, 3]);
+    // SAFETY: the buffer is not used after this.
+    assert_eq!(unsafe { FreeContextBuffer(pac.pac.cast()) }, 0);
+}
+
 /// A Kerberos exchange through the C functions, with a KDC proxy served by the host HTTP callback.
 #[cfg(not(miri))]
 mod kerberos_acceptor {
     use std::ffi::c_char;
 
     use ffi_types::sspi::{
-        SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_INITIATOR_REQUEST, SecPkgContextInitiatorRequest,
-        SecPkgContextNamesW, SecPkgCredentialsKdcUrlW, SecPkgCredentialsKerberosServiceKeyW,
-        SecPkgCredentialsNtlmNamesW,
+        SECPKG_ATTR_CLIENT_PAC, SECPKG_ATTR_CLIENT_PRINCIPAL, SECPKG_ATTR_INITIATOR_REQUEST, SecPkgContextClientPac,
+        SecPkgContextInitiatorRequest, SecPkgContextNamesW, SecPkgCredentialsKdcUrlW,
+        SecPkgCredentialsKerberosServiceKeyW, SecPkgCredentialsNtlmNamesW,
     };
     use kdc::config::{DomainUser, KerberosServer};
     use picky_krb::messages::KdcProxyMessage;
@@ -1970,6 +1981,22 @@ mod kerberos_acceptor {
         assert_ne!(
             unsafe { QueryContextAttributesW(&mut client, SECPKG_ATTR_INITIATOR_REQUEST, buffer) },
             0
+        );
+
+        // The KDC of the tests makes no PAC.
+        let mut pac = SecPkgContextClientPac {
+            pac_len: 9,
+            pac: ptr::dangling_mut(),
+        };
+        let buffer = ptr::from_mut(&mut pac).cast();
+        assert_eq!(
+            unsafe { QueryContextAttributesW(&mut server, SECPKG_ATTR_CLIENT_PAC, buffer) },
+            0
+        );
+        assert_eq!((pac.pac_len, pac.pac), (0, null_mut()));
+        assert_eq!(
+            unsafe { QueryContextAttributesW(&mut client, SECPKG_ATTR_CLIENT_PAC, buffer) },
+            ErrorKind::OutOfSequence.to_u32().unwrap()
         );
 
         for context in [&mut client, &mut server] {

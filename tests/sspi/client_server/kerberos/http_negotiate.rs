@@ -65,7 +65,7 @@ impl Client {
         let status = self
             .context
             .initialize_security_context_impl(&mut builder)?
-            .resolve_with_client(&mut self.network)?
+            .resolve_with_client(&self.network)?
             .status;
         let [output] = output;
         Ok((status, output.buffer))
