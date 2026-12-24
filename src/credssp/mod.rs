@@ -15,7 +15,7 @@ pub use ts_request::{NStatusCode, TsRequest, read_ts_credentials, write_ts_crede
 #[cfg(feature = "tsssp")]
 use self::sspi_cred_ssp::SspiCredSsp;
 use crate::builders::{AcquireCredentialsHandle, ChangePassword, WithoutCredentialUse};
-use crate::crypto::compute_sha256;
+use crate::crypto::{compute_sha256, constant_time_eq};
 use crate::generator::{
     Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
@@ -1477,7 +1477,9 @@ impl CredSspContext {
         let expected_public_key = public_key_hash(public_key, hash_magic, client_nonce)?;
         let decrypted_public_key = self.decrypt_message(encrypted_public_key)?;
 
-        if expected_public_key.as_ref() != decrypted_public_key.as_slice() {
+        // UNTESTED: the time that the comparison takes must not tell where the hashes differ.
+        // Keep `constant_time_eq` here, and do not return before it for a reason that depends on the hash.
+        if !constant_time_eq(&expected_public_key, &decrypted_public_key) {
             error!("Expected and decrypted public key hash are not the same");
 
             return Err(Error::new(

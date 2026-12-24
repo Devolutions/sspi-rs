@@ -247,6 +247,38 @@ fn credssp_server_refuses_a_client_of_a_version_without_a_nonce(#[case] version:
     assert!(answer.error_code.is_some());
 }
 
+// oracle: MS-CSSP §3.1.5: the server compares the hash with that of its own key, and stops if they differ
+#[test]
+fn credssp_server_refuses_a_client_that_saw_another_public_key() {
+    let identity = ntlm_identity();
+    let (mut client, _) = ntlm_pair_of_version(&identity, 6);
+    let client = client.as_mut().unwrap();
+    let mut server = CredSspServer::new(
+        [PUBLIC_KEY, &[0]].concat(),
+        CredentialsProxyImpl::new(&identity),
+        ServerMode::Ntlm(NtlmConfig {
+            client_computer_name: Some(SERVER_COMPUTER_NAME.to_owned()),
+        }),
+    )
+    .unwrap();
+    let mut network = NetworkClientMock { kdc: KdcMock::empty() };
+    let mut answer = TsRequest::default();
+    let error = loop {
+        let ClientState::ReplyNeeded(request) = client.process(answer).resolve_with_client(&mut network).unwrap()
+        else {
+            panic!("the client must not finish before the server sends its hash")
+        };
+        answer = match server.process(request).resolve_with_client(&mut network) {
+            Ok(ServerState::ReplyNeeded(answer)) => answer,
+            Ok(ServerState::Finished(_)) => panic!("the server must not finish"),
+            Err(error) => break error,
+        };
+    };
+
+    assert_eq!(error.error.error_type, ErrorKind::MessageAltered);
+    assert_eq!(error.error.description, "could not verify a public key hash");
+}
+
 #[test]
 fn credssp_kerberos() {
     // CredSSP with Kerberos inside requires SPNEGO. We cannot use Kerberos inside CredSSP without SPNEGO.
