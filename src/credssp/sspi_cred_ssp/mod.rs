@@ -550,12 +550,11 @@ impl SspiCredSsp {
                             )
                         })?)?;
 
-                    let mut client_config = ClientConfig::builder()
+                    // The keys of the session never leave it: `key_log` stays the default one, which drops them.
+                    let client_config = ClientConfig::builder()
                         .dangerous()
                         .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification))
                         .with_no_client_auth();
-
-                    client_config.key_log = Arc::new(rustls::KeyLogFile::new());
 
                     let config = Arc::new(client_config);
 

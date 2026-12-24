@@ -2038,6 +2038,27 @@ mod sspi_exchange {
         }
     }
 
+    /// Runs a whole exchange in another process that has `SSLKEYLOGFILE` in its environment.
+    #[test]
+    fn credssp_sspi_does_not_write_the_keys_of_its_tls_session() {
+        let path = std::env::temp_dir().join(format!("sspi-key-log-{}", std::process::id()));
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client_server::credssp::sspi_exchange::credssp_sspi_default_client_preserves_ordinary_credential_delegation",
+            ])
+            .env("SSLKEYLOGFILE", &path)
+            .output()
+            .unwrap();
+
+        let was_written = path.exists();
+        let _ = std::fs::remove_file(&path);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!was_written);
+    }
+
     // oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on
     #[test]
     fn credssp_sspi_authenticates_to_a_server_of_version_5() {
