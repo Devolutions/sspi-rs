@@ -121,6 +121,7 @@ num-traits = { version = "0.2", default-features = true }
 picky = { version = "=7.0.0-rc.31", default-features = false }
 picky-asn1 = { version = "0.10", features = ["time_conversion"] }
 picky-asn1-der = "0.5"
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 picky-asn1-x509 = { version = "0.16", features = ["pkcs7"] }
 picky-krb = "0.13.3"
 
@@ -178,7 +179,6 @@ futures = "0.3"
 tokio = { version = "1.52", features = ["time", "rt", "rt-multi-thread"] }
 
 [dev-dependencies]
-base64 = "0.23"
 static_assertions = "1"
 whoami = "2.1"
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }

@@ -2,6 +2,7 @@
 
 mod acceptor_as_exchange;
 mod context_validator;
+mod http_negotiate;
 mod iakerb;
 pub(super) mod kdc;
 #[cfg(feature = "network_client")]

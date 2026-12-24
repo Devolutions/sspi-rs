@@ -58,6 +58,7 @@ pub mod builders;
 pub mod channel_bindings;
 pub mod credssp;
 pub mod generator;
+pub mod http_negotiate;
 pub mod kerberos;
 pub mod negotiate;
 pub mod network_client;

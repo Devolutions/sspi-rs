@@ -106,7 +106,7 @@ pub(crate) fn kerberos_server_config(credentials: &Credentials) -> KerberosServe
     }
 }
 
-fn client_config() -> KerberosConfig {
+pub(crate) fn client_config() -> KerberosConfig {
     KerberosConfig::new(
         KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
         CLIENT_COMPUTER_NAME.into(),

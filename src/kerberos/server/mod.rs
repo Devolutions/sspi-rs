@@ -1638,6 +1638,45 @@ mod tests {
             assert!(kerberos.client_principal().is_some());
         }
 
+        /// Logs on over HTTP with Kerberos alone in the header.
+        fn log_on_over_http(
+            pacs: impl FnOnce(&TestPac) -> Vec<Vec<u8>>,
+        ) -> Result<crate::http_negotiate::HttpNegotiateAcceptor> {
+            use base64::Engine as _;
+
+            use crate::http_negotiate::{HttpNegotiateAcceptor, HttpNegotiateResponse};
+
+            let mut spec = Spec::default();
+            spec.pacs = pacs(&TestPac::new("alice", spec.auth_time, &SERVICE_KEY, &spec.cipher_suite));
+            let token = generate_krb_message(oids::krb5(), AP_REQ_TOKEN_ID, ap_req(&spec)).unwrap();
+            let kerberos = acceptor();
+            let mut http = HttpNegotiateAcceptor::new(crate::KerberosServerConfig {
+                kerberos_config: kerberos.config,
+                server_properties: *kerberos.server.unwrap(),
+            });
+            let header = format!("Negotiate {}", base64::prelude::BASE64_STANDARD.encode(token));
+            let response = http.process(Some(&header))?;
+            assert!(matches!(response, HttpNegotiateResponse::Authenticated { .. }));
+            Ok(http)
+        }
+
+        #[test]
+        fn a_login_over_http_gives_the_identity() {
+            let http = log_on_over_http(|pac| vec![pac.build()]).unwrap();
+
+            let client = http.client().unwrap();
+
+            assert_eq!(client.principal().components(), ["alice"]);
+            assert_eq!(client.identity().unwrap().user_sid().to_string(), "S-1-5-21-1-2-3-1105");
+        }
+
+        #[test]
+        fn a_login_over_http_with_a_bad_pac_is_refused() {
+            let error = log_on_over_http(|pac| vec![pac.build(), pac.build()]).unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::InvalidToken);
+        }
+
         #[test]
         fn a_ticket_with_two_pacs_is_refused() {
             let kerberos = logged_on(CipherSuite::Aes256CtsHmacSha196, |pac| vec![pac.build(), pac.build()]);

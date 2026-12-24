@@ -19,7 +19,7 @@ pub(crate) fn decode_gss_neg_init(data: &[u8]) -> crate::Result<GssApiNegInit> {
 
 /// Extract TGT request and mech types from the first token returned by the Kerberos client.
 #[instrument(ret, level = "trace")]
-pub(super) fn decode_initial_neg_init(data: &[u8]) -> crate::Result<(Option<Vec<u8>>, MechTypeList)> {
+pub(crate) fn decode_initial_neg_init(data: &[u8]) -> crate::Result<(Option<Vec<u8>>, MechTypeList)> {
     let NegTokenInit {
         mech_types,
         req_flags: _,
