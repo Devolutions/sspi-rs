@@ -453,8 +453,8 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
     // `validate_server_p2p_certificate` is directionally-agnostic despite its name: it just extracts
     // the RSA public key of the first certificate embedded in `signed_data`. We reuse it here for the
     // *initiator's* certificate.
-    let rsa_public_key = validate_server_p2p_certificate(&signed_data)?;
-    validate_signed_data(&signed_data, &rsa_public_key)?;
+    let public_key = validate_server_p2p_certificate(&signed_data)?;
+    validate_signed_data(&signed_data, &public_key)?;
     let client_certificate = extract_signing_certificate(&signed_data)?;
     validate_peer_p2p_certificate(&client_certificate, server.certificate_validation_time())?;
     if !server.config.trusted_client_certificates.contains(&client_certificate) {

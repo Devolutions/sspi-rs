@@ -95,8 +95,8 @@ fn verify_kdc_reply(
     use crate::pku2u::{validate_server_p2p_certificate, validate_signed_data};
 
     validate_kdc_certificate(signed_data, ca_cert, kdc, now)?;
-    let rsa_public_key = validate_server_p2p_certificate(signed_data)?;
-    validate_signed_data(signed_data, &rsa_public_key)?;
+    let public_key = validate_server_p2p_certificate(signed_data)?;
+    validate_signed_data(signed_data, &public_key)?;
     validate_content_type_attribute(signed_data)
 }
 
@@ -267,7 +267,7 @@ impl AsRepSessionKeyExtractor<'_> {
 #[cfg(all(test, feature = "scard"))]
 mod tests {
     use picky::hash::HashAlgorithm;
-    use picky::key::PrivateKey;
+    use picky::key::{EcCurve, KeyKind, PrivateKey};
     use picky::signature::SignatureAlgorithm;
     use picky::x509::Cert;
     use picky::x509::certificate::CertificateBuilder;
@@ -291,11 +291,10 @@ mod tests {
         Attributes, CertificateSerialNumber, DigestAlgorithmIdentifier, IssuerAndSerialNumber,
         SignatureAlgorithmIdentifier, SignatureValue, SignerIdentifier, SignerInfo, UnsignedAttributes,
     };
-    use picky_asn1_x509::{
-        AlgorithmIdentifier, Attribute, AttributeValues, Certificate, ExtendedKeyUsage, ShaVariant, oids,
-    };
+    use picky_asn1_x509::{AlgorithmIdentifier, Attribute, AttributeValues, Certificate, ExtendedKeyUsage, oids};
     use picky_krb::data_types::KerberosTime;
     use picky_krb::pkinit::KdcDhKeyInfo;
+    use rstest::rstest;
     use time::{Date, Month, OffsetDateTime};
 
     use super::{ExpectedKdc, verify_kdc_reply};
@@ -308,6 +307,8 @@ mod tests {
         root: Cert,
         kdc_cert: Cert,
         kdc_key: PrivateKey,
+        /// The digest algorithm of the reply.
+        digest: HashAlgorithm,
     }
 
     fn date(year: u16) -> UtcDate {
@@ -330,6 +331,15 @@ mod tests {
     }
 
     fn fixture_with_purpose(kdc_valid_to: u16, purpose: &str) -> KdcFixture {
+        fixture_with_key(
+            kdc_valid_to,
+            purpose,
+            PrivateKey::generate_rsa(1024).unwrap(),
+            HashAlgorithm::SHA1,
+        )
+    }
+
+    fn fixture_with_key(kdc_valid_to: u16, purpose: &str, kdc_key: PrivateKey, digest: HashAlgorithm) -> KdcFixture {
         let purpose = ObjectIdentifierAsn1::from(oid::ObjectIdentifier::try_from(purpose).unwrap());
         // RSA-1024 keeps key generation fast in debug builds. Nothing in the validation depends on the key size.
         let root_key = PrivateKey::generate_rsa(1024).unwrap();
@@ -339,7 +349,6 @@ mod tests {
             .ca(true)
             .build()
             .unwrap();
-        let kdc_key = PrivateKey::generate_rsa(1024).unwrap();
         let kdc_cert = CertificateBuilder::new()
             .validity(date(2026), date(kdc_valid_to))
             .subject(DirectoryName::new_common_name("kdc"), kdc_key.to_public_key().unwrap())
@@ -359,6 +368,7 @@ mod tests {
             root,
             kdc_cert,
             kdc_key,
+            digest,
         }
     }
 
@@ -396,10 +406,21 @@ mod tests {
         attributes.push(Attribute {
             ty: ObjectIdentifierAsn1::from(oids::message_digest()),
             value: AttributeValues::MessageDigest(Asn1SetOf::from(vec![OctetStringAsn1::from(
-                HashAlgorithm::SHA1.digest(&content),
+                fixture.digest.digest(&content),
             )])),
         });
-        let signature = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA1)
+        let (algorithm, algorithm_identifier) = match fixture.kdc_key.kind() {
+            KeyKind::Ec => (
+                SignatureAlgorithm::Ecdsa(fixture.digest),
+                AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            ),
+            _ => (
+                SignatureAlgorithm::RsaPkcs1v15(fixture.digest),
+                AlgorithmIdentifier::new_rsa_encryption(),
+            ),
+        };
+        let digest_algorithm = AlgorithmIdentifier::new_sha(fixture.digest.try_into().unwrap());
+        let signature = algorithm
             .sign(
                 &picky_asn1_der::to_vec(&Asn1SetOf::from(attributes.clone())).unwrap(),
                 &fixture.kdc_key,
@@ -409,7 +430,7 @@ mod tests {
         let kdc_cert = asn1_cert(&fixture.kdc_cert);
         let signed_data = SignedData {
             version: CmsVersion::V3,
-            digest_algorithms: DigestAlgorithmIdentifiers(Asn1SetOf::from(vec![AlgorithmIdentifier::new_sha1()])),
+            digest_algorithms: DigestAlgorithmIdentifiers(Asn1SetOf::from(vec![digest_algorithm.clone()])),
             content_info: EncapsulatedContentInfo::new(oids::kpinit_dh_key_data(), Some(content)),
             certificates: Optional::from(CertificateSet(vec![CertificateChoices::Certificate(Asn1RawDer(
                 fixture.kdc_cert.to_der().unwrap(),
@@ -421,9 +442,9 @@ mod tests {
                     issuer: kdc_cert.tbs_certificate.issuer.clone(),
                     serial_number: CertificateSerialNumber(kdc_cert.tbs_certificate.serial_number.clone()),
                 }),
-                digest_algorithm: DigestAlgorithmIdentifier(AlgorithmIdentifier::new_sha(ShaVariant::SHA1)),
+                digest_algorithm: DigestAlgorithmIdentifier(digest_algorithm),
                 signed_attrs: Optional::from(Attributes(Asn1SequenceOf::from(attributes))),
-                signature_algorithm: SignatureAlgorithmIdentifier(AlgorithmIdentifier::new_rsa_encryption()),
+                signature_algorithm: SignatureAlgorithmIdentifier(algorithm_identifier),
                 signature: SignatureValue(OctetStringAsn1::from(signature)),
                 unsigned_attrs: Optional::from(UnsignedAttributes(Vec::new())),
             }])),
@@ -452,6 +473,36 @@ mod tests {
         let key = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap();
 
         assert_eq!(key, DH_PUBLIC_KEY);
+    }
+
+    fn ec_key(curve: EcCurve) -> PrivateKey {
+        PrivateKey::generate_ec(curve).unwrap()
+    }
+
+    // oracle: spec RFC 5652 §5.4 (the signature covers the digest of the content, made with the `digestAlgorithm`), and
+    // RFC 5753 §2.1 (it is made with ECDSA if the signer has an EC key)
+    #[rstest]
+    #[case::rsa_with_sha256(PrivateKey::generate_rsa(1024).unwrap(), HashAlgorithm::SHA2_256)]
+    #[case::rsa_with_sha512(PrivateKey::generate_rsa(1024).unwrap(), HashAlgorithm::SHA2_512)]
+    #[case::p256(ec_key(EcCurve::NistP256), HashAlgorithm::SHA2_256)]
+    #[case::p384(ec_key(EcCurve::NistP384), HashAlgorithm::SHA2_384)]
+    fn dh_reply_is_accepted_with_the_algorithms_of_the_kdc(#[case] key: PrivateKey, #[case] digest: HashAlgorithm) {
+        let fixture = fixture_with_key(2028, "1.3.6.1.5.2.3.5", key, digest);
+        let mut signed_data = signed_dh_reply(&fixture, true, Some(now() + time::Duration::hours(1)));
+
+        let key = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap();
+
+        assert_eq!(key, DH_PUBLIC_KEY);
+
+        signed_data.signers_infos.0.0[0].signature = signed_dh_reply(&fixture, false, None).signers_infos.0.0[0]
+            .signature
+            .clone();
+        let error = verify(&signed_data, Some(&asn1_cert(&fixture.root)), now()).unwrap_err();
+        assert_eq!(
+            error.error_type,
+            ErrorKind::InvalidToken,
+            "the signature of another reply"
+        );
     }
 
     // oracle: spec RFC 5652 §11.1 (the content-type attribute MUST be present)

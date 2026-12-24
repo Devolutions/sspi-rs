@@ -1253,8 +1253,8 @@ impl Pku2u {
 
                 let signed_data: SignedData = picky_asn1_der::from_bytes(&dh_rep_info.dh_signed_data.0)?;
 
-                let rsa_public_key = validate_server_p2p_certificate(&signed_data)?;
-                validate_signed_data(&signed_data, &rsa_public_key)?;
+                let public_key = validate_server_p2p_certificate(&signed_data)?;
+                validate_signed_data(&signed_data, &public_key)?;
                 let server_certificate = extract_signing_certificate(&signed_data)?;
                 validate_peer_p2p_certificate(&server_certificate, self.certificate_validation_time())?;
                 if !self.config.trusted_server_certificates.is_empty()

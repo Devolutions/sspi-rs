@@ -1,38 +1,32 @@
-use crypto_bigint::BoxedUint;
-use picky::key::PublicKey as RsaPublicKey;
+use picky::key::PublicKey;
 use picky_asn1_x509::signed_data::{CertificateChoices, SignedData};
 use picky_asn1_x509::signer_info::SignerIdentifier;
 use picky_asn1_x509::validity::Time;
-use picky_asn1_x509::{Certificate, ExtensionView, PublicKey, oids};
+use picky_asn1_x509::{Certificate, ExtensionView, PublicKey as KeyMaterial, oids};
 use time::{Date, Month, OffsetDateTime};
 
 use crate::{Error, ErrorKind, Result};
 
-/// validates server's p2p certificate.
-/// If certificate is valid then return its public key.
+/// Returns the public key of the certificate that signed `signed_data`.
+///
+/// The key is an RSA or an EC key.
 #[instrument(level = "trace", ret)]
-pub fn validate_server_p2p_certificate(signed_data: &SignedData) -> Result<RsaPublicKey> {
-    let cert = extract_signing_certificate(signed_data)?;
-    let public_key = match cert.tbs_certificate.subject_public_key_info.subject_public_key {
-        PublicKey::Rsa(rsa) => rsa,
-        public_key => {
-            error!(
-                ?public_key,
-                "Server sent unsupported public key type. Only RSA keys supported",
-            );
+pub fn validate_server_p2p_certificate(signed_data: &SignedData) -> Result<PublicKey> {
+    let public_key_info = extract_signing_certificate(signed_data)?
+        .tbs_certificate
+        .subject_public_key_info;
 
-            return Err(Error::new(
+    match public_key_info.subject_public_key {
+        KeyMaterial::Rsa(_) | KeyMaterial::Ec(_) => Ok(public_key_info.into()),
+        public_key => {
+            error!(?public_key, "Peer sent an unsupported type of public key");
+
+            Err(Error::new(
                 ErrorKind::Pku2uCertFailure,
-                "Received certificate has unsupported public key type. Only RSA is supported",
-            ));
+                "received certificate has an unsupported type of public key: only RSA and EC are supported",
+            ))
         }
     }
-    .0;
-
-    Ok(RsaPublicKey::from_rsa_components(
-        &BoxedUint::from_be_slice_vartime(&public_key.modulus.0),
-        &BoxedUint::from_be_slice_vartime(&public_key.public_exponent.0),
-    ))
 }
 
 /// Returns whether `now` lies within the validity period of the certificate, bounds included.
