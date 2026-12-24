@@ -448,6 +448,12 @@ pub async fn initialize_security_context<'a>(
                                 // authenticated yet, and its time comes from an error that nobody signs.
                                 now: time::OffsetDateTime::now_utc(),
                                 nonces,
+                                signed_as_req: client.signed_as_req.as_ref().ok_or_else(|| {
+                                    Error::new(
+                                        ErrorKind::InvalidToken,
+                                        "KDC issued a ticket before the smart card signed the AS-REQ",
+                                    )
+                                })?,
                             },
                         };
                         let (

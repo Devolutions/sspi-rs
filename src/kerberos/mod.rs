@@ -20,6 +20,8 @@ use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, OctetStringA
 use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
 use picky_krb::gss_api::WrapToken;
+#[cfg(feature = "scard")]
+use picky_krb::messages::AsReq;
 use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
@@ -157,6 +159,9 @@ pub struct Kerberos {
     pub(crate) channel_bindings: Option<ChannelBindings>,
     #[cfg(feature = "scard")]
     pub(crate) key_agreement: Option<KeyAgreement>,
+    /// The AS-REQ that the smart card signed. The AS-REP must be the reply to it.
+    #[cfg(feature = "scard")]
+    pub(crate) signed_as_req: Option<AsReq>,
     pub(crate) krb5_user_to_user: bool,
     pub(crate) client_principal: Option<ClientPrincipal>,
     pub(crate) initiator_request: Option<InitiatorRequest>,
@@ -233,6 +238,8 @@ impl Kerberos {
             channel_bindings: None,
             #[cfg(feature = "scard")]
             key_agreement: None,
+            #[cfg(feature = "scard")]
+            signed_as_req: None,
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
@@ -261,6 +268,8 @@ impl Kerberos {
             channel_bindings: None,
             #[cfg(feature = "scard")]
             key_agreement: None,
+            #[cfg(feature = "scard")]
+            signed_as_req: None,
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
@@ -1290,6 +1299,8 @@ pub mod test_data {
             channel_bindings: None,
             #[cfg(feature = "scard")]
             key_agreement: None,
+            #[cfg(feature = "scard")]
+            signed_as_req: None,
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,
@@ -1342,6 +1353,8 @@ pub mod test_data {
             channel_bindings: None,
             #[cfg(feature = "scard")]
             key_agreement: None,
+            #[cfg(feature = "scard")]
+            signed_as_req: None,
             krb5_user_to_user: false,
             client_principal: None,
             initiator_request: None,

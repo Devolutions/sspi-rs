@@ -72,6 +72,8 @@ fn secbuffer_readonly_with_checksum() {
         channel_bindings: None,
         #[cfg(feature = "scard")]
         key_agreement: None,
+        #[cfg(feature = "scard")]
+        signed_as_req: None,
         krb5_user_to_user: false,
         client_principal: None,
         initiator_request: None,
@@ -258,6 +260,8 @@ fn integrity_only_wrap_decryption() {
         channel_bindings: None,
         #[cfg(feature = "scard")]
         key_agreement: None,
+        #[cfg(feature = "scard")]
+        signed_as_req: None,
         krb5_user_to_user: false,
         client_principal: None,
         initiator_request: None,

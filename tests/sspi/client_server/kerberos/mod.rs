@@ -8,6 +8,7 @@ pub(super) mod kdc;
 #[cfg(feature = "network_client")]
 mod kdc_proxy_url;
 pub(super) mod network_client;
+mod pkinit_kdc;
 pub(super) mod service_names;
 
 use std::collections::HashMap;
@@ -1383,8 +1384,10 @@ mod pkinit {
     use sspi::{SmartCardIdentity, SmartCardType};
 
     use super::*;
+    use crate::client_server::kerberos::pkinit_kdc::{AsReqConfirmation, PkinitKdc};
 
     const PKINIT_INSPECTED: &str = "PKINIT AS-REQ inspected";
+    const USERNAME: &str = "pw13@EXAMPLE.COM";
 
     struct PkinitRequestInspector(NetworkClientMock);
 
@@ -1419,32 +1422,60 @@ mod pkinit {
     // oracle: reference krb5/krb5@682cf70ff518:src/plugins/preauth/pkinit/pkinit_clnt.c
     #[test]
     fn pkinit_request_uses_the_same_nonce_in_both_fields() {
-        const USERNAME: &str = "pw13@EXAMPLE.COM";
-        const PIN: &[u8] = b"123456";
-        let certificate = Cert::from_pem_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test_assets/ec_p256_scard.cer"
-        )))
-        .unwrap();
-        let private_key = PrivateKey::from_pem_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test_assets/ec_p256.key"
-        )))
-        .unwrap();
-        let identity = SmartCardIdentity {
-            username: USERNAME.into(),
-            certificate: certificate.into(),
-            ca_cert: None,
-            reader_name: "test reader".into(),
-            card_name: None,
-            container_name: None,
-            csp_name: "test provider".into(),
-            pin: PIN.to_vec().into(),
-            private_key: Some(private_key.into()),
-            scard_type: SmartCardType::Emulated {
-                scard_pin: PIN.to_vec().into(),
-            },
+        let (kdc, target_name) = smart_card_environment();
+        let network = PkinitRequestInspector(NetworkClientMock { kdc });
+
+        let error = log_on(None, &target_name, &network).unwrap_err();
+
+        assert_eq!(error.description, PKINIT_INSPECTED);
+    }
+
+    /// Logs on with a smart card to a KDC that confirms the request as `confirmation` says.
+    fn log_on_with_confirmation(confirmation: AsReqConfirmation) -> sspi::Result<SecurityStatus> {
+        let (kdc, target_name) = smart_card_environment();
+        let account = PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_PRINCIPAL])),
+            name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![KerberosStringAsn1::from(
+                IA5String::from_string("pw13".into()).unwrap(),
+            )])),
         };
+        let pkinit = PkinitKdc::new(account, confirmation);
+        let ca_cert = pkinit.ca_cert().clone();
+        let network = NetworkClientMock {
+            kdc: kdc.with_pkinit(pkinit),
+        };
+
+        log_on(Some(ca_cert), &target_name, &network)
+    }
+
+    // oracle: spec RFC 6806 §11 (the KDC returns the checksum of the AS-REQ to a client that asks for it)
+    // The KDC answers with the account name, which is not the user principal name of the request.
+    #[test]
+    fn a_confirmed_as_rep_logs_on() {
+        assert_eq!(
+            log_on_with_confirmation(AsReqConfirmation::Checksum).unwrap(),
+            SecurityStatus::ContinueNeeded
+        );
+    }
+
+    // oracle: spec RFC 6806 §11 (without the checksum the client does not know that the KDC got its request)
+    #[test]
+    fn an_as_rep_without_the_checksum_is_refused() {
+        let error = log_on_with_confirmation(AsReqConfirmation::Missing).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::UnsupportedPreAuth, "{error}");
+    }
+
+    // oracle: spec RFC 6806 §11 (the client MUST verify the checksum over the AS-REQ that it sent)
+    #[test]
+    fn an_as_rep_to_another_as_req_is_refused() {
+        let error = log_on_with_confirmation(AsReqConfirmation::OtherRequest).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::MessageAltered, "{error}");
+    }
+
+    /// A KDC that knows `USERNAME`, and the name of a service of its realm.
+    fn smart_card_environment() -> (KdcMock, String) {
         let KrbEnvironment {
             realm,
             keys,
@@ -1459,9 +1490,37 @@ mod pkinit {
             )])),
         });
         let users = [(principal, users.into_values().next().unwrap())].into_iter().collect();
-        let network = PkinitRequestInspector(NetworkClientMock {
-            kdc: KdcMock::new(realm, keys, users, Validators::default()),
-        });
+
+        (KdcMock::new(realm, keys, users, Validators::default()), target_name)
+    }
+
+    /// Runs the first step of the logon, which gets the tickets.
+    fn log_on(ca_cert: Option<Cert>, target_name: &str, network: &dyn NetworkClient) -> sspi::Result<SecurityStatus> {
+        const PIN: &[u8] = b"123456";
+        let certificate = Cert::from_pem_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_assets/ec_p256_scard.cer"
+        )))
+        .unwrap();
+        let private_key = PrivateKey::from_pem_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_assets/ec_p256.key"
+        )))
+        .unwrap();
+        let identity = SmartCardIdentity {
+            username: USERNAME.into(),
+            certificate: certificate.into(),
+            ca_cert: ca_cert.map(Into::into),
+            reader_name: "test reader".into(),
+            card_name: None,
+            container_name: None,
+            csp_name: "test provider".into(),
+            pin: PIN.to_vec().into(),
+            private_key: Some(private_key.into()),
+            scard_type: SmartCardType::Emulated {
+                scard_pin: PIN.to_vec().into(),
+            },
+        };
         let mut client = Kerberos::new_client_from_config(KerberosConfig::new(
             KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
             CLIENT_COMPUTER_NAME.into(),
@@ -1475,15 +1534,13 @@ mod pkinit {
             .with_credentials_handle(&mut handle)
             .with_context_requirements(ClientRequestFlags::empty())
             .with_target_data_representation(DataRepresentation::Native)
-            .with_target_name(&target_name)
+            .with_target_name(target_name)
             .with_input(&mut input)
             .with_output(&mut output);
 
-        let error = SspiImpl::initialize_security_context_impl(&mut client, &mut initialize)
-            .unwrap()
-            .resolve_with_client(&network)
-            .unwrap_err();
-        assert_eq!(error.description, PKINIT_INSPECTED);
+        SspiImpl::initialize_security_context_impl(&mut client, &mut initialize)?
+            .resolve_with_client(network)
+            .map(|result| result.status)
     }
 }
 

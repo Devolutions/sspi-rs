@@ -21,6 +21,15 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::{Error, ErrorKind, Result};
 
+#[cfg(feature = "scard")]
+use {
+    crate::crypto::constant_time_eq,
+    picky_asn1::wrapper::{ExplicitContextTag1, ExplicitContextTag2, OctetStringAsn1},
+    picky_krb::crypto::Cipher,
+    picky_krb::data_types::Checksum,
+    picky_krb::messages::AsReq,
+};
+
 enum Salt {
     Default,
     Explicit(String),
@@ -222,7 +231,7 @@ pub(crate) struct SessionKey {
 }
 
 impl SessionKey {
-    fn from_encryption_key(key: &picky_krb::data_types::EncryptionKey) -> Result<Self> {
+    pub(crate) fn from_encryption_key(key: &picky_krb::data_types::EncryptionKey) -> Result<Self> {
         Ok(Self {
             cipher_suite: CipherSuite::try_from(key.key_type.0.0.as_slice())?,
             key: key.key_value.0.to_vec().into(),
@@ -241,6 +250,18 @@ pub(crate) fn extract_checked_session_key(
     enc_params: &EncryptionParams,
     expected_nonce: u32,
 ) -> Result<(SessionKey, KerberosStringAsn1)> {
+    let enc_part = decrypt_checked_as_rep(as_rep, key, enc_params, expected_nonce)?;
+
+    Ok((SessionKey::from_encryption_key(&enc_part.key.0)?, enc_part.srealm.0))
+}
+
+/// Decrypts the encrypted part of the [AsRep] and checks that its nonce is the AS-REQ nonce.
+pub(crate) fn decrypt_checked_as_rep(
+    as_rep: &AsRep,
+    key: &[u8],
+    enc_params: &EncryptionParams,
+    expected_nonce: u32,
+) -> Result<EncKdcRepPart> {
     let enc_part = decrypt_as_rep(as_rep, key, enc_params)?;
 
     if !nonce_matches(&enc_part.nonce.0, expected_nonce) {
@@ -250,7 +271,80 @@ pub(crate) fn extract_checked_session_key(
         ));
     }
 
-    Ok((SessionKey::from_encryption_key(&enc_part.key.0)?, enc_part.srealm.0))
+    Ok(enc_part)
+}
+
+/// `PA-REQ-ENC-PA-REP`: asks the KDC for a checksum of the AS-REQ, and carries it in the encrypted part of the AS-REP.
+///
+/// [Negotiation of FAST and Detecting Modified Requests](https://www.rfc-editor.org/rfc/rfc6806.html#section-11)
+#[cfg(feature = "scard")]
+const PA_REQ_ENC_PA_REP_TYPE: [u8; 2] = [0x00, 0x95];
+
+/// The key usage of the checksum of the AS-REQ.
+///
+/// [Negotiation of FAST and Detecting Modified Requests](https://www.rfc-editor.org/rfc/rfc6806.html#section-11)
+#[cfg(feature = "scard")]
+const AS_REQ_CHECKSUM: i32 = 56;
+
+/// Asks the KDC for the checksum that [`check_as_req_checksum`] checks.
+#[cfg(feature = "scard")]
+pub(crate) fn as_req_checksum_request() -> PaData {
+    PaData {
+        padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_REQ_ENC_PA_REP_TYPE.to_vec())),
+        padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(Vec::new())),
+    }
+}
+
+/// Checks that the AS-REP of a PKINIT logon is the reply to `as_req`, and so for the client that `as_req` names.
+///
+/// With a password, only a reply for this account decrypts.
+/// With a certificate, the reply key comes from a key agreement and does not depend on the account.
+/// The client name of the reply does not tell it either: the KDC may answer with another name of the account.
+/// The checksum of the whole AS-REQ, in the encrypted part of the reply, does.
+///
+/// * [`ErrorKind::UnsupportedPreAuth`]: the KDC sent no checksum.
+/// * [`ErrorKind::MessageAltered`]: the KDC sent the checksum of another request.
+///
+/// [Negotiation of FAST and Detecting Modified Requests](https://www.rfc-editor.org/rfc/rfc6806.html#section-11)
+#[cfg(feature = "scard")]
+pub(crate) fn check_as_req_checksum(
+    enc_part: &EncKdcRepPart,
+    key: &[u8],
+    cipher: &dyn Cipher,
+    as_req: &AsReq,
+) -> Result<()> {
+    let checksum = enc_part
+        .encrypted_pa_data
+        .0
+        .as_ref()
+        .and_then(|pa_datas| {
+            pa_datas
+                .0
+                .0
+                .iter()
+                .find(|pa_data| pa_data.padata_type.0.0 == PA_REQ_ENC_PA_REP_TYPE)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnsupportedPreAuth,
+                "KDC does not confirm the account of a smart card logon (no PA-REQ-ENC-PA-REP in the AS-REP)",
+            )
+        })?;
+    let checksum: Checksum = picky_asn1_der::from_bytes(&checksum.padata_data.0.0)?;
+
+    let suite = cipher.checksum_type();
+    let expected = suite
+        .hasher()
+        .checksum(key, AS_REQ_CHECKSUM, &picky_asn1_der::to_vec(as_req)?)?;
+
+    if checksum.cksumtype.0.0 != [u8::from(&suite)] || !constant_time_eq(&expected, &checksum.checksum.0.0) {
+        return Err(Error::new(
+            ErrorKind::MessageAltered,
+            "AS-REP is the reply to another AS-REQ than the one that was sent",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Extracts the session key from the [TgsRep] after checking it against the request.

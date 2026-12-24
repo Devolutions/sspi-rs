@@ -1,9 +1,13 @@
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{KerberosStringAsn1, PaData};
 use picky_krb::messages::AsRep;
+#[cfg(feature = "scard")]
+use picky_krb::messages::AsReq;
 use time::OffsetDateTime;
 
 use crate::kerberos::client::extractors::{SessionKey, extract_checked_session_key, password_key};
+#[cfg(feature = "scard")]
+use crate::kerberos::client::extractors::{as_req_checksum_request, check_as_req_checksum, decrypt_checked_as_rep};
 use crate::kerberos::client::generators::{
     GenerateAsPaDataOptions as AuthIdentityPaDataOptions, GenerateKeytabPaDataOptions,
     generate_pa_datas_for_as_req_at as generate_password_based_at,
@@ -34,7 +38,14 @@ impl AsReqPaDataOptions<'_> {
         match self {
             AsReqPaDataOptions::AuthIdentity(options) => generate_password_based_at(options, now),
             #[cfg(feature = "scard")]
-            AsReqPaDataOptions::SmartCard(options) => generate_private_key_based_at(options, now),
+            AsReqPaDataOptions::SmartCard(options) => {
+                let mut pa_datas = generate_private_key_based_at(options, now)?;
+                if options.with_pre_auth {
+                    pa_datas.push(as_req_checksum_request());
+                }
+
+                Ok(pa_datas)
+            }
             AsReqPaDataOptions::Keytab(options) => generate_keytab_based_at(options, now),
         }
     }
@@ -144,6 +155,8 @@ pub(super) enum AsRepSessionKeyExtractor<'a> {
         /// The time to validate the KDC certificate and the KDC DH key against.
         now: OffsetDateTime,
         nonces: AsRequestNonces,
+        /// The AS-REQ that the smart card signed.
+        signed_as_req: &'a AsReq,
     },
 }
 
@@ -175,6 +188,7 @@ impl AsRepSessionKeyExtractor<'_> {
                 kdc_host_names,
                 now,
                 nonces,
+                signed_as_req,
             } => {
                 use picky_asn1_x509::signed_data::SignedData;
                 use picky_krb::crypto::CipherSuite;
@@ -258,7 +272,10 @@ impl AsRepSessionKeyExtractor<'_> {
                     }
                 };
 
-                extract_checked_session_key(as_rep, &key, enc_params, nonces.kdc_req)
+                let enc_part = decrypt_checked_as_rep(as_rep, &key, enc_params, nonces.kdc_req)?;
+                check_as_req_checksum(&enc_part, &key, cipher.as_ref(), signed_as_req)?;
+
+                Ok((SessionKey::from_encryption_key(&enc_part.key.0)?, enc_part.srealm.0))
             }
         }
     }

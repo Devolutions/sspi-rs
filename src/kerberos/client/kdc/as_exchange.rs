@@ -88,6 +88,10 @@ impl AsExchange {
                     let pa_datas = pa_data_options.generate(client.current_kdc_time()?)?;
                     let as_req = generate_as_req(pa_datas, self.kdc_req_body.clone());
 
+                    #[cfg(feature = "scard")]
+                    {
+                        client.signed_as_req = None;
+                    }
                     self.state = AsExchangeState::PreauthRequiredErrorResponse;
                     return Ok(AsExchangeOutput::SendRequest(as_req));
                 }
@@ -143,12 +147,14 @@ impl AsExchange {
                     }
                     pa_data_options.with_pre_auth(true);
                     let pa_datas = pa_data_options.generate(client.current_kdc_time()?)?;
+                    let as_req = generate_as_req(pa_datas, self.kdc_req_body.clone());
 
+                    #[cfg(feature = "scard")]
+                    if matches!(credentials, CredentialsBuffers::SmartCard(_)) {
+                        client.signed_as_req = Some(as_req.clone());
+                    }
                     self.state = AsExchangeState::AsRepResponse;
-                    return Ok(AsExchangeOutput::SendRequest(generate_as_req(
-                        pa_datas,
-                        self.kdc_req_body.clone(),
-                    )));
+                    return Ok(AsExchangeOutput::SendRequest(as_req));
                 }
                 AsExchangeState::AsRepResponse => {
                     let received_at = OffsetDateTime::now_utc();

@@ -34,6 +34,8 @@ use sspi::kerberos::KERBEROS_VERSION;
 use sspi::log_capture::LogCapture;
 use time::{Duration, OffsetDateTime};
 
+use crate::client_server::kerberos::pkinit_kdc::PkinitKdc;
+
 pub(crate) const MAX_TIME_SKEW: StdDuration = StdDuration::from_secs(3);
 pub(crate) const KDC_URL: &str = "tcp://192.168.1.103:88";
 pub(crate) const CLIENT_COMPUTER_NAME: &str = "DESKTOP-8F33RFH.example.com";
@@ -171,6 +173,7 @@ pub(crate) struct KdcMock {
     preauth_salt_hint: Option<SaltHint>,
     as_rep_salt_hint: Option<SaltHint>,
     as_rep_encryption_salt: Option<String>,
+    pkinit: Option<PkinitKdc>,
 }
 
 impl KdcMock {
@@ -205,7 +208,15 @@ impl KdcMock {
             preauth_salt_hint: None,
             as_rep_salt_hint: None,
             as_rep_encryption_salt: None,
+            pkinit: None,
         }
+    }
+
+    /// Accepts requests that a certificate signed.
+    #[cfg(feature = "scard")]
+    pub(crate) fn with_pkinit(mut self, pkinit: PkinitKdc) -> Self {
+        self.pkinit = Some(pkinit);
+        self
     }
 
     pub(crate) fn with_clock_offset(mut self, clock_offset: Duration) -> Self {
@@ -446,8 +457,15 @@ impl KdcMock {
     /// Performs AS exchange according to the RFC.
     ///
     /// https://www.rfc-editor.org/rfc/rfc4120#section-3.1
-    pub(crate) fn as_exchange(&self, as_req: AsReq) -> Result<AsRep, KrbError> {
+    ///
+    /// `encoded_as_req` is the message that the client sent.
+    pub(crate) fn as_exchange(&self, as_req: AsReq, encoded_as_req: &[u8]) -> Result<AsRep, KrbError> {
         (self.validators.as_req)(&as_req);
+
+        let pkinit = self
+            .pkinit
+            .as_ref()
+            .and_then(|pkinit| pkinit.reply(&as_req, encoded_as_req));
 
         let KdcReq {
             pvno: _,
@@ -494,7 +512,7 @@ impl KdcMock {
                 .iter()
                 .any(|pa_data| pa_data.padata_type.0.0 == PA_ENC_TIMESTAMP)
         });
-        if !(self.no_preauth_required && !has_timestamp) {
+        if pkinit.is_none() && !(self.no_preauth_required && !has_timestamp) {
             Self::validate_timestamp(
                 creds,
                 sname.clone(),
@@ -536,7 +554,7 @@ impl KdcMock {
         } else {
             (CipherSuite::Aes256CtsHmacSha196.cipher(), AES256_ENC_TYPE)
         };
-        let initial_key = user_cipher
+        let mut initial_key = user_cipher
             .generate_key_from_password(
                 &creds.password,
                 self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
@@ -546,6 +564,20 @@ impl KdcMock {
         let auth_time = OffsetDateTime::now_utc();
         let end_time = auth_time + Duration::days(1);
         let realm = Realm::from(IA5String::from_string(self.realm.clone()).unwrap());
+
+        let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
+        let mut reply_padata = (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
+            .then(|| ExplicitContextTag2::from(Asn1SequenceOf::from(reply_hint.padata())));
+        let mut encrypted_pa_data = None;
+        let mut cname = username.0;
+        if let Some(pkinit) = pkinit {
+            initial_key = pkinit.key;
+            reply_padata = Some(ExplicitContextTag2::from(Asn1SequenceOf::from(vec![pkinit.pa_data])));
+            encrypted_pa_data = Some(ExplicitContextTag12::from(Asn1SequenceOf::from(
+                pkinit.encrypted_pa_data,
+            )));
+            cname = pkinit.account;
+        }
 
         let mut nonce = nonce.0;
         if self.wrong_as_rep_nonce {
@@ -574,7 +606,7 @@ impl KdcMock {
             srealm: ExplicitContextTag9::from(realm.clone()),
             sname: ExplicitContextTag10::from(sname.clone()),
             caddr: Optional::from(None),
-            encrypted_pa_data: Optional::from(None),
+            encrypted_pa_data: Optional::from(encrypted_pa_data),
         };
         let as_rep_enc_part = if self.tgs_rep_enc_part_in_as_rep {
             picky_asn1_der::to_vec(&EncTgsRepPart::from(enc_kdc_rep_part))
@@ -584,16 +616,12 @@ impl KdcMock {
         .unwrap();
         let as_rep_enc_data = user_cipher.encrypt(&initial_key, AS_REP_ENC, &as_rep_enc_part).unwrap();
 
-        let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
-        let etype_info2 = (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
-            .then(|| ExplicitContextTag2::from(Asn1SequenceOf::from(reply_hint.padata())));
-
         Ok(AsRep::from(KdcRep {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
             msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![AS_REP_MSG_TYPE])),
-            padata: Optional::from(etype_info2),
+            padata: Optional::from(reply_padata),
             crealm: ExplicitContextTag3::from(realm.clone()),
-            cname: ExplicitContextTag4::from(username.0.clone()),
+            cname: ExplicitContextTag4::from(cname.clone()),
             ticket: ExplicitContextTag5::from(Self::make_ticket(
                 realm,
                 AES256_ENC_TYPE,
@@ -601,7 +629,7 @@ impl KdcMock {
                 service_key,
                 kdc_options.0,
                 sname,
-                username.0,
+                cname,
             )),
             enc_part: ExplicitContextTag6::from(EncryptedData {
                 etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![user_etype])),
@@ -857,7 +885,7 @@ impl KdcMock {
     /// Dispatches the raw AS-REQ or TGS-REQ message to the corresponding method and performs the exchange.
     pub(crate) fn exchange(&self, data: &[u8]) -> Result<Vec<u8>, sspi::Error> {
         Ok(if let Ok(as_req) = picky_asn1_der::from_bytes(data) {
-            match self.as_exchange(as_req) {
+            match self.as_exchange(as_req, data) {
                 Ok(as_rep) => picky_asn1_der::to_vec(&as_rep)?,
                 Err(krb_err) => picky_asn1_der::to_vec(&krb_err)?,
             }
