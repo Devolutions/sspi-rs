@@ -11,7 +11,7 @@ use std::time::Duration;
 use cache::AuthenticatorCacheRecord;
 pub use cache::AuthenticatorsCache;
 pub(crate) use pac::TicketPac;
-pub use pac::{ClientIdentity, Sid};
+pub use pac::{ClientIdentity, Sid, TicketName};
 use picky::oids;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2, ExplicitContextTag3, IntegerAsn1,
@@ -88,8 +88,7 @@ pub struct ServerProperties {
     /// Keytab credentials let a keytab-only acceptor complete Kerberos user-to-user authentication.
     ///
     /// Create the `Negotiate` server with `Negotiate::new_server_authorizing_externally` so that it does not look
-    /// for the client among identities, and authorize the principal from `Negotiate::client_principal`, which keeps
-    /// every name component and the realm.
+    /// for the client among identities, and authorize the client as `Negotiate::client_principal` tells.
     /// A server with an identities list matches the client against a name that keeps only the first component,
     /// and only when a `mechListMIC` is exchanged.
     ///
@@ -240,17 +239,33 @@ fn expect_integer(value: &IntegerAsn1, expected: u8, description: &str) -> Resul
 /// The client principal authenticated by a Kerberos acceptor, as named by the ticket.
 ///
 /// The [`Username`] from [`Sspi::query_context_names`](crate::Sspi::query_context_names) can lose part of the
-/// principal: it keeps the first name component and lowercases the realm. Consumers that authorize on the principal,
-/// or map it with case-sensitive rules such as MIT Kerberos' `auth_to_local`, need the original.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// principal: it keeps the first name component and lowercases the realm. Consumers that map the principal with
+/// case-sensitive rules such as MIT Kerberos' `auth_to_local` need the original.
+///
+/// Do not authorize a client of Active Directory on this name, which is for display: authorize on the SID of its
+/// [`ClientIdentity`]. A domain controller also finds an account by its `userPrincipalName`, which those who manage the
+/// account choose, and the ticket can have that name. [`ClientIdentity::ticket_name`] tells which name it is.
+///
+/// Two principals are equal if their components and realms are: the type of the name does not count (RFC 4120 6.2).
+#[derive(Debug, Clone)]
 pub struct ClientPrincipal {
+    name_type: i32,
     components: Vec<String>,
     realm: String,
 }
 
+impl PartialEq for ClientPrincipal {
+    fn eq(&self, other: &Self) -> bool {
+        self.components == other.components && self.realm == other.realm
+    }
+}
+
+impl Eq for ClientPrincipal {}
+
 impl ClientPrincipal {
     pub(crate) fn from_ticket(cname: &PrincipalName, crealm: &KerberosStringAsn1) -> Self {
         Self {
+            name_type: name_type(&cname.name_type.0),
             components: cname
                 .name_string
                 .0
@@ -262,6 +277,14 @@ impl ClientPrincipal {
         }
     }
 
+    /// The type of the name (RFC 4120 6.2): 1 for a principal, 10 for an enterprise name such as a UPN.
+    /// 0, the type of an unknown name, also stands for a value that is not a 32-bit integer.
+    ///
+    /// It is a hint, which the client can choose: the name of an account can have any type.
+    pub fn name_type(&self) -> i32 {
+        self.name_type
+    }
+
     /// The name components in order: `["alice", "admin"]` for `alice/admin@EXAMPLE.COM`.
     pub fn components(&self) -> &[String] {
         &self.components
@@ -271,6 +294,17 @@ impl ClientPrincipal {
     pub fn realm(&self) -> &str {
         &self.realm
     }
+}
+
+/// The value of a big-endian INTEGER, or 0 if it does not have 32 bits.
+fn name_type(value: &IntegerAsn1) -> i32 {
+    let bytes = value.as_signed_bytes_be();
+    let (Some(first), true) = (bytes.first(), bytes.len() <= size_of::<i32>()) else {
+        return 0;
+    };
+    let mut padded = [if *first < 0x80 { 0 } else { 0xFF }; size_of::<i32>()];
+    padded[size_of::<i32>() - bytes.len()..].copy_from_slice(bytes);
+    i32::from_be_bytes(padded)
 }
 
 /// The principal as [RFC 1964] 2.1.1 writes it: `alice/admin@EXAMPLE.COM`, with a backslash before a `/`, `@` or `\\`
@@ -1161,6 +1195,26 @@ mod tests {
 
         assert_eq!(principal.components(), ["Alice", "admin"]);
         assert_eq!(principal.realm(), "Example.COM");
+        assert_eq!(principal.name_type(), 1);
+        let other_type = PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![10])),
+            ..cname
+        };
+        let other_type = ClientPrincipal::from_ticket(&other_type, &crealm);
+        assert_eq!(other_type.name_type(), 10);
+        assert_eq!(other_type, principal);
+    }
+
+    #[test]
+    fn the_type_of_a_name_is_a_signed_integer() {
+        for (bytes, expected) in [
+            (&[10][..], 10),
+            (&[0xFF, 0x7E], -130),
+            (&[0x01, 0, 0, 0, 0], 0),
+            (&[], 0),
+        ] {
+            assert_eq!(name_type(&IntegerAsn1::from(bytes.to_vec())), expected);
+        }
     }
 
     // oracle: RFC 1964 §2.1.1: components are separated by `/`, the realm follows `@`, and either character, or a
@@ -1169,6 +1223,7 @@ mod tests {
     fn a_client_principal_is_displayed_with_its_separators_escaped() {
         let principal = |components: &[&str]| {
             ClientPrincipal {
+                name_type: i32::from(NT_PRINCIPAL),
                 components: components.iter().map(|component| (*component).to_owned()).collect(),
                 realm: "EXAMPLE.COM".to_owned(),
             }
@@ -1640,20 +1695,32 @@ mod tests {
 
         /// Logs on over HTTP with Kerberos alone in the header.
         fn log_on_over_http(
-            pacs: impl FnOnce(&TestPac) -> Vec<Vec<u8>>,
+            pacs: impl FnOnce(&mut TestPac) -> Vec<Vec<u8>>,
+        ) -> Result<crate::http_negotiate::HttpNegotiateAcceptor> {
+            log_on_over_http_with(pacs, |http| http)
+        }
+
+        fn log_on_over_http_with(
+            pacs: impl FnOnce(&mut TestPac) -> Vec<Vec<u8>>,
+            configure: fn(crate::http_negotiate::HttpNegotiateAcceptor) -> crate::http_negotiate::HttpNegotiateAcceptor,
         ) -> Result<crate::http_negotiate::HttpNegotiateAcceptor> {
             use base64::Engine as _;
 
             use crate::http_negotiate::{HttpNegotiateAcceptor, HttpNegotiateResponse};
 
             let mut spec = Spec::default();
-            spec.pacs = pacs(&TestPac::new("alice", spec.auth_time, &SERVICE_KEY, &spec.cipher_suite));
+            spec.pacs = pacs(&mut TestPac::new(
+                "alice",
+                spec.auth_time,
+                &SERVICE_KEY,
+                &spec.cipher_suite,
+            ));
             let token = generate_krb_message(oids::krb5(), AP_REQ_TOKEN_ID, ap_req(&spec)).unwrap();
             let kerberos = acceptor();
-            let mut http = HttpNegotiateAcceptor::new(crate::KerberosServerConfig {
+            let mut http = configure(HttpNegotiateAcceptor::new(crate::KerberosServerConfig {
                 kerberos_config: kerberos.config,
                 server_properties: *kerberos.server.unwrap(),
-            });
+            }));
             let header = format!("Negotiate {}", base64::prelude::BASE64_STANDARD.encode(token));
             let response = http.process(Some(&header))?;
             assert!(matches!(response, HttpNegotiateResponse::Authenticated { .. }));
@@ -1675,6 +1742,52 @@ mod tests {
             let error = log_on_over_http(|pac| vec![pac.build(), pac.build()]).unwrap_err();
 
             assert_eq!(error.error_type, ErrorKind::InvalidToken);
+        }
+
+        // The server signature of this PAC is made with the service key.
+        #[test]
+        fn the_debug_text_of_a_login_over_http_has_no_pac() {
+            let http = log_on_over_http(|pac| vec![pac.build()]).unwrap();
+
+            let text = format!("{http:?} {:?}", http.client());
+
+            assert!(text.contains("alice"));
+            assert!(!text.contains("pac:"), "{text}");
+        }
+
+        #[test]
+        fn a_login_over_http_without_a_pac_needs_an_option() {
+            let error = log_on_over_http(|_| Vec::new()).unwrap_err();
+            assert_eq!(error.error_type, ErrorKind::LogonDenied);
+
+            let http = log_on_over_http_with(|_| Vec::new(), |http| http.accept_missing_identity()).unwrap();
+
+            assert!(http.client().unwrap().identity().is_none());
+
+            // The option is not for a PAC that failed a check.
+            log_on_over_http_with(
+                |pac| vec![pac.build(), pac.build()],
+                |http| http.accept_missing_identity(),
+            )
+            .unwrap_err();
+        }
+
+        #[test]
+        fn a_login_over_http_with_the_name_of_no_account_needs_an_option() {
+            fn of_mallory(pac: &mut TestPac) -> Vec<Vec<u8>> {
+                pac.account_name = "mallory".to_owned();
+                pac.upn = "alice".to_owned();
+                vec![pac.build()]
+            }
+
+            let error = log_on_over_http(of_mallory).unwrap_err();
+            assert_eq!(error.error_type, ErrorKind::LogonDenied);
+
+            let http = log_on_over_http_with(of_mallory, |http| http.accept_other_names()).unwrap();
+
+            let identity = http.client().unwrap().identity().unwrap();
+            assert_eq!(identity.account_name(), "mallory");
+            assert_eq!(identity.ticket_name(), TicketName::Other);
         }
 
         #[test]

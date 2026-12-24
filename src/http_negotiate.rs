@@ -17,7 +17,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use picky::oids;
 
 use crate::credssp::SspiContext;
-use crate::kerberos::{ClientIdentity, ClientPrincipal};
+use crate::kerberos::{ClientIdentity, ClientPrincipal, TicketName};
 use crate::negotiate::extractors::decode_initial_neg_init;
 use crate::{
     BufferType, CredentialsBuffers, DataRepresentation, Error, ErrorKind, Kerberos, KerberosServerConfig, Negotiate,
@@ -66,8 +66,9 @@ const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 ///         Ok(HttpNegotiateResponse::Authenticated { www_authenticate }) => {
 ///             let client = acceptor.client().expect("the client is authenticated");
 ///             let user = client.identity().map(|identity| identity.user_sid().to_string());
-///             // Decide here what the client may do.
-///             (if user.is_some() { 200 } else { 403 }, www_authenticate)
+///             // Decide here what the client may do, from the SIDs and not from the names.
+///             let is_allowed = user.as_deref() == Some("S-1-5-21-1-2-3-1105");
+///             (if is_allowed { 200 } else { 403 }, www_authenticate)
 ///         }
 ///         // Log the error. The client may try again.
 ///         Err(_) => (401, Some(NEGOTIATE.to_owned())),
@@ -77,6 +78,8 @@ const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 pub struct HttpNegotiateAcceptor {
     config: KerberosServerConfig,
     channel_binding: Option<ChannelBinding>,
+    accepts_missing_identity: bool,
+    accepts_other_names: bool,
     /// The login that needs another request.
     context: Option<SspiContext>,
     client: Option<HttpClient>,
@@ -121,13 +124,15 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// The name of the client, as in its ticket.
+    ///
+    /// It is for display. Authorize on the SIDs of [`identity`](Self::identity): see [`ClientPrincipal`].
     pub fn principal(&self) -> &ClientPrincipal {
         &self.principal
     }
 
     /// The SIDs of the account and of its groups.
     ///
-    /// `None` only if the ticket has no PAC, as those of some KDCs that are not Active Directory.
+    /// `None` only if the ticket has no PAC, which takes [`HttpNegotiateAcceptor::accept_missing_identity`].
     /// A client whose PAC failed a check is not authenticated.
     pub fn identity(&self) -> Option<&ClientIdentity> {
         self.identity.as_ref()
@@ -158,9 +163,31 @@ impl HttpNegotiateAcceptor {
         Self {
             config,
             channel_binding: None,
+            accepts_missing_identity: false,
+            accepts_other_names: false,
             context: None,
             client: None,
         }
+    }
+
+    /// Accepts a client whose ticket has no PAC, with no [`HttpClient::identity`]. Without this, its login fails.
+    ///
+    /// It is for a realm whose KDC makes no PAC. In such a realm, authorize on [`HttpClient::principal`].
+    /// Active Directory leaves the PAC out for an account of a service that is configured so.
+    pub fn accept_missing_identity(mut self) -> Self {
+        self.accepts_missing_identity = true;
+        self
+    }
+
+    /// Accepts a client whose ticket has a name that is not one of its account ([`TicketName::Other`]).
+    /// Without this, its login fails.
+    ///
+    /// The name can be the one of another account, so [`HttpClient::principal`] must not be used to authorize.
+    /// Some clients of Linux need this, when a user logs on with a `userPrincipalName` without its suffix that is not the
+    /// `sAMAccountName`.
+    pub fn accept_other_names(mut self) -> Self {
+        self.accepts_other_names = true;
+        self
     }
 
     /// Checks that the client made the login for the TLS connection of this server.
@@ -296,6 +323,16 @@ impl HttpNegotiateAcceptor {
             .ok_or_else(|| Error::new(ErrorKind::InternalError, "the login has no client"))?
             .clone();
         let identity = context.client_identity()?.cloned();
+        let refused = |description: &'static str| Err(Error::new(ErrorKind::LogonDenied, description));
+        match &identity {
+            None if !self.accepts_missing_identity => {
+                return refused("the ticket has no PAC, and the identity of the client is required");
+            }
+            Some(identity) if identity.ticket_name() == TicketName::Other && !self.accepts_other_names => {
+                return refused("the name of the ticket is not one of the account of its PAC");
+            }
+            _ => {}
+        }
 
         let sent = context
             .initiator_request()

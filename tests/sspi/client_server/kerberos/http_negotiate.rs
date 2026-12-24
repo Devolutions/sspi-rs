@@ -15,12 +15,18 @@ use sspi::credssp::SspiContext;
 use sspi::http_negotiate::{ChannelBindingCheck, HttpNegotiateAcceptor, HttpNegotiateResponse};
 use sspi::{
     BufferType, ClientRequestFlags, Credentials, CredentialsBuffers, DataRepresentation, ErrorKind, Kerberos,
-    Negotiate, NegotiateConfig, SecurityBuffer, SecurityBufferRef, SecurityStatus, Sspi, SspiImpl,
+    KerberosServerConfig, Negotiate, NegotiateConfig, SecurityBuffer, SecurityBufferRef, SecurityStatus, Sspi,
+    SspiImpl,
 };
 
 use super::kdc::CLIENT_COMPUTER_NAME;
 use super::network_client::NetworkClientMock;
 use super::service_names::{SECOND_SERVICE, client_config, environment, kerberos_server_config, target_name};
+
+/// The KDC of the tests makes no PAC.
+fn new_acceptor(config: KerberosServerConfig) -> HttpNegotiateAcceptor {
+    HttpNegotiateAcceptor::new(config).accept_missing_identity()
+}
 
 const BINDING: &[u8] = b"tls-server-end-point:0123456789abcdef0123456789abcdef";
 
@@ -110,7 +116,7 @@ fn challenge(response: HttpNegotiateResponse) -> String {
 #[case::kerberos_alone(kerberos())]
 fn client_logs_on_with_one_request(#[case] context: SspiContext) {
     let (credentials, network) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials));
     let mut client = Client::new(context, credentials, network);
 
     assert_eq!(challenge(acceptor.process(None).unwrap()), "Negotiate");
@@ -130,7 +136,6 @@ fn client_logs_on_with_one_request(#[case] context: SspiContext) {
     assert_eq!(status, SecurityStatus::Ok);
     let authenticated = acceptor.client().unwrap();
     assert_eq!(authenticated.principal().components(), ["pw13"]);
-    // The KDC of the tests makes no PAC.
     assert!(authenticated.identity().is_none());
     assert!(!authenticated.is_channel_bound());
 
@@ -154,7 +159,7 @@ fn channel_binding(
     #[case] expected: Result<bool, ErrorKind>,
 ) {
     let (credentials, network) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials))
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials))
         .with_channel_binding(BINDING, check)
         .unwrap();
     let mut client = Client::new(negotiate(), credentials, network);
@@ -173,6 +178,19 @@ fn channel_binding(
 }
 
 #[test]
+fn ticket_without_an_identity_is_refused_by_default() {
+    let (credentials, network) = environment();
+    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut client = Client::new(negotiate(), credentials, network);
+    let (_, first) = client.step(Vec::new()).unwrap();
+
+    let error = acceptor.process(Some(&header(&first))).unwrap_err();
+
+    assert_eq!(error.error_type, ErrorKind::LogonDenied);
+    assert!(acceptor.client().is_none());
+}
+
+#[test]
 fn replayed_request_is_refused_on_another_connection() {
     let (credentials, network) = environment();
     let config = kerberos_server_config(&credentials);
@@ -180,10 +198,8 @@ fn replayed_request_is_refused_on_another_connection() {
     let (_, first) = client.step(Vec::new()).unwrap();
     let first = header(&first);
 
-    HttpNegotiateAcceptor::new(config.clone())
-        .process(Some(&first))
-        .unwrap();
-    let mut other = HttpNegotiateAcceptor::new(config);
+    new_acceptor(config.clone()).process(Some(&first)).unwrap();
+    let mut other = new_acceptor(config);
 
     other.process(Some(&first)).unwrap_err();
     assert!(other.client().is_none());
@@ -256,7 +272,7 @@ fn log_on_in_three_requests(
 #[test]
 fn client_logs_on_with_several_requests() {
     let (credentials, network) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials));
     let (first, second, last) = log_on_in_three_requests(credentials, network);
 
     challenge(acceptor.process(Some(&first)).unwrap());
@@ -274,16 +290,16 @@ fn login_does_not_go_on_with_another_connection() {
     let (credentials, network) = environment();
     let config = kerberos_server_config(&credentials);
     let (first, second, _) = log_on_in_three_requests(credentials, network);
-    let mut acceptor = HttpNegotiateAcceptor::new(config.clone());
+    let mut acceptor = new_acceptor(config.clone());
     challenge(acceptor.process(Some(&first)).unwrap());
 
-    HttpNegotiateAcceptor::new(config).process(Some(&second)).unwrap_err();
+    new_acceptor(config).process(Some(&second)).unwrap_err();
 }
 
 #[test]
 fn request_without_the_header_gives_up_the_login() {
     let (credentials, network) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials));
     let (first, second, _) = log_on_in_three_requests(credentials, network);
     challenge(acceptor.process(Some(&first)).unwrap());
 
@@ -296,7 +312,7 @@ fn request_without_the_header_gives_up_the_login() {
 #[case::ntlm_in_spnego(neg_token_init(mech_types(&[oids::ntlm_ssp()])))]
 fn ntlm_is_refused_with_a_reason(#[case] token: Vec<u8>) {
     let (credentials, _) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials));
 
     let error = acceptor.process(Some(&header(&token))).unwrap_err();
 
@@ -307,7 +323,7 @@ fn ntlm_is_refused_with_a_reason(#[case] token: Vec<u8>) {
 #[test]
 fn login_works_after_an_error() {
     let (credentials, network) = environment();
-    let mut acceptor = HttpNegotiateAcceptor::new(kerberos_server_config(&credentials));
+    let mut acceptor = new_acceptor(kerberos_server_config(&credentials));
     let mut client = Client::new(negotiate(), credentials, network);
 
     for invalid in ["Negotiate", "Negotiate !", "Negotiate AAAA", "Negotiate YA=="] {

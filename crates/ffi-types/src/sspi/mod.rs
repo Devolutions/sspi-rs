@@ -244,6 +244,9 @@ pub const SECPKG_ATTR_CERT_TRUST_STATUS: u32 = 0x80000084;
 pub const SECPKG_ATTR_CONNECTION_INFO: u32 = 0x5a;
 pub const SECPKG_ATTR_SESSION_KEY: u32 = 9;
 /// Not in the Windows SDK: the Kerberos principal of the client of an acceptor, in a [`SecPkgContextNamesW`] or [`SecPkgContextNamesA`].
+///
+/// Authorize a client of Active Directory on the SID in its PAC ([`SECPKG_ATTR_CLIENT_PAC`]) and not on this name, which can be a
+/// `userPrincipalName` that looks like the name of another account.
 pub const SECPKG_ATTR_CLIENT_PRINCIPAL: u32 = 501;
 /// Not in the Windows SDK: what the Kerberos client of an acceptor asked for, in a [`SecPkgContextInitiatorRequest`].
 pub const SECPKG_ATTR_INITIATOR_REQUEST: u32 = 502;

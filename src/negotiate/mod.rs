@@ -294,7 +294,7 @@ impl Negotiate {
     /// A server created with [`Negotiate::new_server`] and no identities rejects every client at the `mechListMIC`
     /// exchange, since it looks for the client among the identities.
     /// This server accepts any principal that presents a valid ticket for the service, including principals of
-    /// other realms, so the caller must authorize [`Negotiate::client_principal`] itself.
+    /// other realms, so the caller must authorize the client itself, as [`Negotiate::client_principal`] tells.
     /// It is meant for an acceptor that holds only a keytab.
     pub fn new_server_authorizing_externally(config: NegotiateConfig) -> Result<Self> {
         Self::new_server_authorizing_kerberos_externally(config, Vec::new())
@@ -305,7 +305,7 @@ impl Negotiate {
     ///
     /// A Kerberos client listed in `auth_data` is handled as by [`Negotiate::new_server`].
     /// Any other principal that presents a valid ticket for the service is accepted, including principals of other
-    /// realms, so the caller must authorize [`Negotiate::client_principal`] itself.
+    /// realms, so the caller must authorize the client itself, as [`Negotiate::client_principal`] tells.
     /// It is meant for an acceptor that knows its NTLM accounts but not the realms of its Kerberos clients.
     pub fn new_server_authorizing_kerberos_externally(
         config: NegotiateConfig,
@@ -753,7 +753,9 @@ impl Negotiate {
     /// for a client that SPNEGO rejected after the Kerberos context was established.
     ///
     /// This does not authorize the client: the identities of the acceptor are checked only when a `mechListMIC`
-    /// is exchanged, against a name that keeps the first name component only. Authorize on this value.
+    /// is exchanged, against a name that keeps the first name component only.
+    /// Authorize a client of Active Directory on the SID of [`client_identity`](Self::client_identity) and not on this name:
+    /// see [`ClientPrincipal`]. Only in a realm whose tickets have no PAC is there nothing better than the name.
     pub fn client_principal(&self) -> Option<&ClientPrincipal> {
         let NegotiatedProtocol::Kerberos(kerberos) = &self.protocol else {
             return None;

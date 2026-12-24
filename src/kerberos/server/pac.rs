@@ -25,11 +25,15 @@ const AD_WIN2K_PAC: u8 = 128;
 /// [MS-KILE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/
 const PAC_CHECKSUM_KEY_USAGE: i32 = 17;
 
-/// The size of the signatures with AES keys (MS-PAC 2.8).
-const AES_SIGNATURE_LEN: usize = 12;
-/// `KERB_CHECKSUM_HMAC_MD5` (MS-PAC 2.8) and the size of its signatures.
+// Types of signatures (MS-PAC 2.8).
+const HMAC_SHA1_96_AES128: u32 = 15;
+const HMAC_SHA1_96_AES256: u32 = 16;
 const HMAC_MD5: u32 = 0xFFFF_FF76;
-const HMAC_MD5_SIGNATURE_LEN: usize = 16;
+/// `hmac-sha256-128-aes128` and `hmac-sha384-192-aes256` ([RFC 8009] 8).
+///
+/// [RFC 8009]: https://www.rfc-editor.org/rfc/rfc8009#section-8
+const HMAC_SHA256_128_AES128: u32 = 19;
+const HMAC_SHA384_192_AES256: u32 = 20;
 
 // `ulType` (MS-PAC 2.4).
 const LOGON_INFO: u32 = 1;
@@ -40,6 +44,8 @@ const UPN_DNS_INFO: u32 = 12;
 
 /// The size of a `PAC_INFO_BUFFER` (MS-PAC 2.4).
 const INFO_BUFFER_LEN: usize = 16;
+/// The buffers start at a multiple of this (MS-PAC 2.3).
+const BUFFER_ALIGNMENT: usize = 8;
 
 // `UserFlags` (MS-PAC 2.5).
 const HAS_EXTRA_SIDS: u32 = 0x20;
@@ -128,10 +134,15 @@ impl fmt::Display for Sid {
 /// The signatures of the KDC, of the ticket and the extended one of the KDC need the key of the `krbtgt` account,
 /// which only a domain controller has, so they are not checked.
 /// Whoever has the key of the service can thus make a ticket with any identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Authorize on the SIDs. The names are for display: an account can be renamed, and those who manage an account choose
+/// its user principal name. See [`ticket_name`](Self::ticket_name) for the name of the ticket.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     user_sid: Sid,
     group_sids: Vec<Sid>,
+    disabled_group_sids: Vec<Sid>,
+    ticket_name: TicketName,
     account_name: String,
     domain_name: String,
     upn: Option<String>,
@@ -140,7 +151,47 @@ pub struct ClientIdentity {
     pac: Vec<u8>,
 }
 
+/// How the name in a ticket, which is the one of [`ClientPrincipal`](super::ClientPrincipal), relates to the account of
+/// its PAC.
+///
+/// A domain controller finds an account by its `sAMAccountName` or by its `userPrincipalName`, and the ticket can have
+/// the name that the client asked with.
+/// The names are compared without regard to case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketName {
+    /// The `sAMAccountName` of the account, alone or followed by its domain: `alice` or `alice@example.com`.
+    Account,
+    /// The `userPrincipalName` of the account: a whole one with its suffix, such as `alice.smith@example.com`, or the one
+    /// of a service without its suffix, such as `HTTP/web.example.com`.
+    ///
+    /// Those who manage the account choose this name, which can look like the one of another account.
+    UserPrincipalName,
+    /// Another name. It says nothing about the account, and another account can have it as its `sAMAccountName`.
+    ///
+    /// It can be a `userPrincipalName` without its suffix: a client that asks for `alice.smith` gets a ticket with this
+    /// name if no account has it as its `sAMAccountName`.
+    Other,
+}
+
+/// Leaves out the PAC, as its signature is made with the key of the service.
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("user_sid", &self.user_sid)
+            .field("group_sids", &self.group_sids)
+            .field("disabled_group_sids", &self.disabled_group_sids)
+            .field("ticket_name", &self.ticket_name)
+            .field("account_name", &self.account_name)
+            .field("domain_name", &self.domain_name)
+            .field("upn", &self.upn)
+            .field("is_upn_constructed", &self.is_upn_constructed)
+            .field("dns_domain_name", &self.dns_domain_name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ClientIdentity {
+    /// The SID of the account: the value to authorize on.
     pub fn user_sid(&self) -> &Sid {
         &self.user_sid
     }
@@ -150,11 +201,26 @@ impl ClientIdentity {
     ///
     /// The local groups of the computer of the service are not among them, nor are those that Windows adds to every token,
     /// such as `S-1-5-11` (Authenticated Users).
+    ///
+    /// A rule that denies a group should also look at [`disabled_group_sids`](Self::disabled_group_sids).
     pub fn group_sids(&self) -> &[Sid] {
         &self.group_sids
     }
 
-    /// The `sAMAccountName` of the account.
+    /// The SIDs of the groups of the account that are not enabled (no `SE_GROUP_ENABLED`), without those that
+    /// [`group_sids`](Self::group_sids) has.
+    ///
+    /// They must not allow anything.
+    pub fn disabled_group_sids(&self) -> &[Sid] {
+        &self.disabled_group_sids
+    }
+
+    /// Whether the name in the ticket is one of this account.
+    pub fn ticket_name(&self) -> TicketName {
+        self.ticket_name
+    }
+
+    /// The `sAMAccountName` of the account, for display.
     pub fn account_name(&self) -> &str {
         &self.account_name
     }
@@ -164,7 +230,7 @@ impl ClientIdentity {
         &self.domain_name
     }
 
-    /// The user principal name.
+    /// The user principal name, for display: those who manage the account choose it.
     pub fn upn(&self) -> Option<&str> {
         self.upn.as_deref()
     }
@@ -180,6 +246,8 @@ impl ClientIdentity {
     }
 
     /// The whole PAC, for what is not in this structure.
+    ///
+    /// Do not log it: its signature is made with the key of the service.
     pub fn pac(&self) -> &[u8] {
         &self.pac
     }
@@ -256,14 +324,16 @@ fn check(
 ) -> Result<ClientIdentity> {
     let buffers = Buffers::parse(&pac)?;
     check_server_signature(&pac, &buffers, key, cipher_suite)?;
-    check_client(buffers.get(&pac, CLIENT_INFO, "client information")?, ticket)?;
+    let ticket_name = check_client(buffers.get(&pac, CLIENT_INFO, "client information")?, ticket)?;
 
     let logon_info = LogonInfo::read(buffers.get(&pac, LOGON_INFO, "logon information")?)?;
-    let (user_sid, group_sids) = logon_info.sids()?;
+    let sids = logon_info.sids()?;
 
     let mut identity = ClientIdentity {
-        user_sid,
-        group_sids,
+        user_sid: sids.user,
+        group_sids: sids.groups,
+        disabled_group_sids: sids.disabled_groups,
+        ticket_name: TicketName::Other,
         account_name: logon_info.account_name,
         domain_name: logon_info.domain_name,
         upn: None,
@@ -274,11 +344,15 @@ fn check(
     if let Some(range) = buffers.find(UPN_DNS_INFO) {
         read_upn_dns_info(&pac[range], &mut identity)?;
     }
+    identity.ticket_name = identity.relation_to(&ticket_name);
     identity.pac = pac;
     Ok(identity)
 }
 
-/// The type of each buffer, and where it is. Every range is within the PAC.
+/// The type of each buffer, and where it is.
+///
+/// Every range is within the PAC and after the table of the buffers, starts at a multiple of eight, and has no byte of
+/// another one.
 struct Buffers(Vec<(u32, std::ops::Range<usize>)>);
 
 impl Buffers {
@@ -291,7 +365,7 @@ impl Buffers {
         if count > reader.remaining() / INFO_BUFFER_LEN {
             return Err(invalid("too many buffers"));
         }
-        (0..count)
+        let buffers = (0..count)
             .map(|_| {
                 let buffer_type = reader.u32()?;
                 let len = usize::try_from(reader.u32()?).ok();
@@ -301,10 +375,27 @@ impl Buffers {
                     .and_then(|(start, len)| Some(start..start.checked_add(len)?))
                     .filter(|range| range.end <= pac.len())
                     .ok_or_else(|| invalid("a buffer is out of range"))?;
+                if !range.start.is_multiple_of(BUFFER_ALIGNMENT) {
+                    return Err(invalid("a buffer is not aligned"));
+                }
                 Ok((buffer_type, range))
             })
-            .collect::<Result<_>>()
-            .map(Self)
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut ranges: Vec<_> = buffers
+            .iter()
+            .map(|(_, range)| range)
+            .filter(|range| !range.is_empty())
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        let mut end = reader.position;
+        for range in ranges {
+            if range.start < end {
+                return Err(invalid("two buffers overlap"));
+            }
+            end = range.end;
+        }
+        Ok(Self(buffers))
     }
 
     /// The first buffer of the type: the others must be ignored (MS-PAC 2.4), as must unknown types.
@@ -327,16 +418,23 @@ impl Buffers {
             .find(buffer_type)
             .ok_or_else(|| invalid(format!("no {name} signature")))?;
         let signature_type = Reader::new(&pac[range.clone()]).u32()?;
-        let len = if signature_type == HMAC_MD5 {
-            HMAC_MD5_SIGNATURE_LEN
-        } else {
-            AES_SIGNATURE_LEN
-        };
+        let len = signature_len(signature_type)
+            .ok_or_else(|| invalid(format!("the {name} signature has the unknown type {signature_type:#x}")))?;
         let signature = range.start + size_of::<u32>()..range.start + size_of::<u32>() + len;
         if signature.end > range.end {
             return Err(invalid(format!("the {name} signature is too short")));
         }
         Ok((signature_type, signature))
+    }
+}
+
+/// The size of a signature of this type: MS-PAC 2.8, and RFC 8009 for the last two.
+fn signature_len(signature_type: u32) -> Option<usize> {
+    match signature_type {
+        HMAC_SHA1_96_AES128 | HMAC_SHA1_96_AES256 => Some(12),
+        HMAC_MD5 | HMAC_SHA256_128_AES128 => Some(16),
+        HMAC_SHA384_192_AES256 => Some(24),
+        _ => None,
     }
 }
 
@@ -368,8 +466,8 @@ fn check_server_signature(
     Ok(())
 }
 
-/// MS-PAC 2.7: the name and the time of the first logon are those of the ticket.
-fn check_client(client_info: &[u8], ticket: &EncTicketPart) -> Result<()> {
+/// MS-PAC 2.7: the name and the time of the first logon are those of the ticket. Gives the name.
+fn check_client(client_info: &[u8], ticket: &EncTicketPart) -> Result<String> {
     let mut reader = Reader::new(client_info);
     let logon_time = reader.u64()?;
     let name_len = usize::from(reader.u16()?);
@@ -397,7 +495,48 @@ fn check_client(client_info: &[u8], ticket: &EncTicketPart) -> Result<()> {
     if Some(logon_time) != ticket_time {
         return Err(invalid("it is not of the logon of the ticket"));
     }
-    Ok(())
+    Ok(name)
+}
+
+impl ClientIdentity {
+    /// How `name`, the components of the name of the ticket with `/` between them, relates to the account.
+    fn relation_to(&self, name: &str) -> TicketName {
+        let is_domain = |domain: &str| {
+            [Some(self.domain_name.as_str()), self.dns_domain_name()]
+                .into_iter()
+                .flatten()
+                .any(|known| is_same_name(domain, known))
+        };
+        let (user, domain) = match name.rsplit_once('@') {
+            Some((user, domain)) => (user, Some(domain)),
+            None => (name, None),
+        };
+        if !user.is_empty() && is_same_name(user, &self.account_name) && domain.is_none_or(is_domain) {
+            return TicketName::Account;
+        }
+
+        let is_upn = self.upn().is_some_and(|upn| match domain {
+            Some(_) => is_same_name(name, upn),
+            // A `sAMAccountName` has no `/`, so this is the name of no other account.
+            None if name.contains('/') => upn
+                .rsplit_once('@')
+                .is_some_and(|(service, domain)| is_same_name(name, service) && is_domain(domain)),
+            None => false,
+        });
+        if is_upn {
+            TicketName::UserPrincipalName
+        } else {
+            TicketName::Other
+        }
+    }
+}
+
+/// Compares without regard to case. A character of ASCII is never the same as one outside of it.
+fn is_same_name(a: &str, b: &str) -> bool {
+    let is_same = |(a, b): (char, char)| {
+        a.eq_ignore_ascii_case(&b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase().eq(b.to_lowercase()))
+    };
+    a.chars().count() == b.chars().count() && a.chars().zip(b.chars()).all(is_same)
 }
 
 /// The members of `KERB_VALIDATION_INFO` (MS-PAC 2.5) that an identity takes.
@@ -412,6 +551,12 @@ struct LogonInfo {
     extra_sids: Vec<(Sid, u32)>,
     resource_domain_sid: Option<Sid>,
     resource_groups: Vec<(u32, u32)>,
+}
+
+struct LogonSids {
+    user: Sid,
+    groups: Vec<Sid>,
+    disabled_groups: Vec<Sid>,
 }
 
 impl LogonInfo {
@@ -494,8 +639,8 @@ impl LogonInfo {
         })
     }
 
-    /// The SID of the account, and those of its enabled groups.
-    fn sids(&self) -> Result<(Sid, Vec<Sid>)> {
+    /// The SID of the account and those of its groups, each one once.
+    fn sids(&self) -> Result<LogonSids> {
         let domain = self
             .domain_sid
             .as_ref()
@@ -512,38 +657,41 @@ impl LogonInfo {
             first.0.clone()
         };
 
-        let mut seen = HashSet::new();
-        let mut group_sids = Vec::new();
-        let mut add = |sid: Sid| {
-            if seen.insert(sid.clone()) {
-                group_sids.push(sid);
-            }
-        };
+        let mut all = Vec::new();
         if self.primary_group_id != 0 {
-            add(domain.account(self.primary_group_id)?);
+            all.push((domain.account(self.primary_group_id)?, GROUP_ENABLED));
         }
         for (rid, attributes) in &self.groups {
-            if attributes & GROUP_ENABLED != 0 {
-                add(domain.account(*rid)?);
-            }
+            all.push((domain.account(*rid)?, *attributes));
         }
-        for (sid, attributes) in extra_sids {
-            if attributes & GROUP_ENABLED != 0 {
-                add(sid.clone());
-            }
-        }
+        all.extend_from_slice(extra_sids);
         if !self.resource_groups.is_empty() {
             let domain = self
                 .resource_domain_sid
                 .as_ref()
                 .ok_or_else(|| invalid("no SID of the domain of the resource groups"))?;
             for (rid, attributes) in &self.resource_groups {
-                if attributes & GROUP_ENABLED != 0 {
-                    add(domain.account(*rid)?);
-                }
+                all.push((domain.account(*rid)?, *attributes));
             }
         }
-        Ok((user_sid, group_sids))
+
+        // The enabled ones first: a group that is in two lists is enabled if one of them says so.
+        let (enabled, disabled): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(_, attributes)| attributes & GROUP_ENABLED != 0);
+        let mut seen = HashSet::new();
+        let mut unique = |groups: Vec<(Sid, u32)>| {
+            groups
+                .into_iter()
+                .map(|(sid, _)| sid)
+                .filter(|sid| seen.insert(sid.clone()))
+                .collect::<Vec<_>>()
+        };
+        Ok(LogonSids {
+            user: user_sid,
+            groups: unique(enabled),
+            disabled_groups: unique(disabled),
+        })
     }
 }
 
@@ -756,6 +904,10 @@ pub(crate) mod test_data {
         /// Buffers of other types, before the signatures.
         pub(crate) others: Vec<(u32, Vec<u8>)>,
         pub(crate) signature_type: Option<u32>,
+        pub(crate) kdc_signature_type: u32,
+        pub(crate) upn: String,
+        /// `Flags` of `UPN_DNS_INFO`, besides the one for the account.
+        pub(crate) upn_flags: u32,
     }
 
     pub(crate) const DOMAIN: [u32; 4] = [21, 1, 2, 3];
@@ -789,6 +941,9 @@ pub(crate) mod test_data {
                     (99, vec![1]),
                 ],
                 signature_type: None,
+                kdc_signature_type: 16,
+                upn: "alice@example.com".to_owned(),
+                upn_flags: 0,
             }
         }
 
@@ -801,10 +956,14 @@ pub(crate) mod test_data {
             buffers.push((UPN_DNS_INFO, self.upn_dns_info()));
             buffers.extend(self.others.iter().cloned());
             let signature_type = self.signature_type.unwrap_or(u32::from(&self.checksum_suite));
-            let mut signature = signature_type.to_le_bytes().to_vec();
-            signature.extend([0; AES_SIGNATURE_LEN]);
-            buffers.push((SERVER_CHECKSUM, signature.clone()));
-            buffers.push((KDC_CHECKSUM, signature));
+            for (buffer_type, signature_type) in [
+                (SERVER_CHECKSUM, signature_type),
+                (KDC_CHECKSUM, self.kdc_signature_type),
+            ] {
+                let mut signature = signature_type.to_le_bytes().to_vec();
+                signature.resize(4 + signature_len(signature_type).unwrap_or(12), 0);
+                buffers.push((buffer_type, signature));
+            }
 
             let mut pac = u32::try_from(buffers.len()).unwrap().to_le_bytes().to_vec();
             pac.extend([0; 4]);
@@ -826,8 +985,12 @@ pub(crate) mod test_data {
         /// Signs `pac` as the KDC does. Its own signature is invented, as is the one of the KDC.
         pub(crate) fn sign(&self, pac: &mut [u8]) {
             let buffers = Buffers::parse(pac).unwrap();
-            let (_, server) = buffers.signature(pac, SERVER_CHECKSUM, "server").unwrap();
-            let (_, kdc) = buffers.signature(pac, KDC_CHECKSUM, "KDC").unwrap();
+            let signature = |buffer_type| {
+                let range = buffers.find(buffer_type).unwrap();
+                range.start + 4..range.end
+            };
+            let server = signature(SERVER_CHECKSUM);
+            let kdc = signature(KDC_CHECKSUM);
             pac[server.clone()].fill(0);
             pac[kdc.clone()].fill(0);
             let signature = self
@@ -899,9 +1062,9 @@ pub(crate) mod test_data {
                 data.extend(value);
                 data.resize(data.len().next_multiple_of(8), 0);
             };
-            field(&mut header, utf16("alice@example.com"));
+            field(&mut header, utf16(&self.upn));
             field(&mut header, utf16("EXAMPLE.COM"));
-            header.extend(HAS_SAM_NAME_AND_SID.to_le_bytes());
+            header.extend((HAS_SAM_NAME_AND_SID | self.upn_flags).to_le_bytes());
             field(&mut header, utf16(&self.account_name));
             field(&mut header, sid(&self.upn_sid));
             header.resize(24, 0);
@@ -1074,6 +1237,15 @@ mod tests {
                 "S-1-5-21-4-5-6-1300",
             ]
         );
+        assert_eq!(
+            identity
+                .disabled_group_sids()
+                .iter()
+                .map(Sid::to_string)
+                .collect::<Vec<_>>(),
+            ["S-1-5-21-1-2-3-1111", "S-1-5-21-7-8-9-1201"]
+        );
+        assert_eq!(identity.ticket_name(), TicketName::Account);
         assert_eq!(identity.account_name(), "alice");
         assert_eq!(identity.domain_name(), "EXAMPLE");
         assert_eq!(identity.upn(), Some("alice@example.com"));
@@ -1150,7 +1322,6 @@ mod tests {
     #[rstest]
     #[case::aes128(15)]
     #[case::hmac_md5(HMAC_MD5)]
-    #[case::unknown(0)]
     fn signature_of_another_type_is_refused(#[case] signature_type: u32) {
         let mut pac = pac();
         let mut bytes = pac.build();
@@ -1162,6 +1333,157 @@ mod tests {
             pac.signature_type = Some(signature_type);
             assert!(refusal(pac.build()).contains("not of the type of the service key"));
         }
+    }
+
+    // oracle: the sizes are those of MS-PAC 2.8, and of RFC 8009 5 and 8
+    #[rstest]
+    #[case::hmac_md5(HMAC_MD5, 16)]
+    #[case::aes128_sha1(15, 12)]
+    #[case::aes256_sha1(16, 12)]
+    #[case::aes128_sha256(19, 16)]
+    #[case::aes256_sha384(20, 24)]
+    fn kdc_signature_has_the_size_of_its_type(#[case] signature_type: u32, #[case] len: usize) {
+        let mut pac = pac();
+        pac.kdc_signature_type = signature_type;
+        let bytes = pac.build();
+
+        assert_eq!(
+            Buffers::parse(&bytes).unwrap().find(KDC_CHECKSUM).unwrap().len(),
+            4 + len
+        );
+        check_pac(bytes).unwrap();
+    }
+
+    #[test]
+    fn signatures_of_an_unknown_type_are_refused() {
+        let mut other_server = pac();
+        other_server.signature_type = Some(0);
+        let mut other_kdc = pac();
+        other_kdc.kdc_signature_type = 17;
+
+        for pac in [other_server, other_kdc] {
+            assert!(refusal(pac.build()).contains("unknown type"));
+        }
+    }
+
+    // oracle: MS-PAC 2.3 and 2.4: the buffers follow the table one after the other, on a boundary of 8 bytes
+    #[rstest]
+    #[case::in_another_buffer(|_: u64, other: u64| other + 8, "overlap")]
+    #[case::same_buffer(|_, other| other, "overlap")]
+    #[case::in_the_table(|_, _| 8, "overlap")]
+    #[case::not_aligned(|own, _| own + 4, "not aligned")]
+    fn buffers_are_aligned_and_do_not_overlap(#[case] offset: fn(u64, u64) -> u64, #[case] expected: &str) {
+        let pac = pac();
+        let mut bytes = pac.build();
+        let own = Buffers::parse(&bytes).unwrap().find(CLIENT_INFO).unwrap();
+        let other = Buffers::parse(&bytes).unwrap().find(LOGON_INFO).unwrap();
+        // The client information is the second buffer.
+        let entry = 8 + INFO_BUFFER_LEN;
+        let offset = offset(own.start.try_into().unwrap(), other.start.try_into().unwrap());
+        bytes[entry + 4..entry + 8].copy_from_slice(&12u32.to_le_bytes());
+        bytes[entry + 8..entry + 16].copy_from_slice(&offset.to_le_bytes());
+
+        assert!(refusal(bytes).contains(expected));
+    }
+
+    #[test]
+    fn empty_buffer_can_be_anywhere() {
+        let mut pac = pac();
+        pac.others.insert(0, (98, Vec::new()));
+
+        check_pac(pac.build()).unwrap();
+    }
+
+    fn ticket_name(name: &str, account_name: &str, upn: &str, upn_flags: u32) -> TicketName {
+        let mut pac = TestPac::new(name, auth_time(), &KEY, &CIPHER_SUITE);
+        pac.account_name = account_name.to_owned();
+        pac.upn = upn.to_owned();
+        pac.upn_flags = upn_flags;
+        let ticket = ticket(&name.split('/').collect::<Vec<_>>(), auth_time());
+        check(pac.build(), &ticket, &SecretSlice::from(KEY.to_vec()), &CIPHER_SUITE)
+            .unwrap()
+            .ticket_name()
+    }
+
+    #[rstest]
+    #[case::account("alice", TicketName::Account)]
+    #[case::other_case("ALICE", TicketName::Account)]
+    #[case::with_the_dns_domain("alice@example.com", TicketName::Account)]
+    #[case::with_the_netbios_domain("alice@EXAMPLE", TicketName::Account)]
+    #[case::account_of_another_domain("alice@example.net", TicketName::Other)]
+    #[case::upn("Alice.Smith@example.net", TicketName::UserPrincipalName)]
+    #[case::upn_without_its_suffix("alice.smith", TicketName::Other)]
+    #[case::other_suffix("alice.smith@example.com", TicketName::Other)]
+    #[case::someone_else("administrator", TicketName::Other)]
+    fn name_of_the_ticket_is_compared_with_the_account(#[case] name: &str, #[case] expected: TicketName) {
+        assert_eq!(ticket_name(name, "alice", "alice.smith@example.net", 0), expected);
+    }
+
+    /// The account `mallory`, whose user principal name is the name of another account.
+    #[rstest]
+    #[case::without_a_suffix("administrator", "administrator", TicketName::Other)]
+    #[case::suffix_left_out("administrator", "administrator@example.com", TicketName::Other)]
+    #[case::whole(
+        "administrator@example.com",
+        "administrator@example.com",
+        TicketName::UserPrincipalName
+    )]
+    fn upn_that_is_the_name_of_another_account(#[case] name: &str, #[case] upn: &str, #[case] expected: TicketName) {
+        assert_eq!(ticket_name(name, "mallory", upn, 0), expected);
+    }
+
+    #[rstest]
+    #[case::service(
+        "HTTP/web.example.com",
+        "HTTP/web.example.com@EXAMPLE.COM",
+        TicketName::UserPrincipalName
+    )]
+    #[case::other_service("HTTP/web", "HTTP/web.example.com@EXAMPLE.COM", TicketName::Other)]
+    #[case::other_domain("HTTP/web.example.com", "HTTP/web.example.com@example.net", TicketName::Other)]
+    fn upn_of_a_service(#[case] name: &str, #[case] upn: &str, #[case] expected: TicketName) {
+        assert_eq!(ticket_name(name, "svc-web", upn, 0), expected);
+    }
+
+    #[test]
+    fn constructed_upn_is_the_name_of_the_account() {
+        assert_eq!(
+            ticket_name("alice@example.com", "alice", "alice@example.com", NO_UPN_ATTRIBUTE),
+            TicketName::Account
+        );
+    }
+
+    #[test]
+    fn names_are_the_same_whatever_their_case() {
+        assert!(is_same_name("Andr\u{c9}", "andr\u{e9}"));
+        assert!(!is_same_name("Andr\u{c9}", "andre"));
+        assert!(!is_same_name("alice", "alic"));
+        // The Kelvin sign, whose lower case is a letter of ASCII.
+        assert!(!is_same_name("\u{212a}elvin", "kelvin"));
+    }
+
+    #[test]
+    fn group_in_two_lists_is_enabled_if_one_says_so() {
+        let mut pac = pac();
+        pac.groups = vec![(1110, 0), (1110, 7), (513, 0)];
+        pac.extra_sids.clear();
+        pac.resource_groups.clear();
+
+        let identity = check_pac(pac.build()).unwrap();
+
+        assert_eq!(groups(&identity), ["S-1-5-21-1-2-3-513", "S-1-5-21-1-2-3-1110"]);
+        assert!(identity.disabled_group_sids().is_empty());
+    }
+
+    #[test]
+    fn pac_is_not_in_the_debug_text() {
+        let identity = check_pac(pac().build()).unwrap();
+
+        let text = format!("{identity:?} {:?}", TicketPac::Checked(Box::new(identity.clone())));
+
+        assert!(text.contains("alice"));
+        // The signature of the KDC in the test data is 0xAA, 170.
+        assert!(!text.contains("170"), "{text}");
+        assert!(!text.contains("pac:"), "{text}");
     }
 
     // oracle: MS-PAC 2.7: "It is used to verify that the PAC corresponds to the client of the ticket"

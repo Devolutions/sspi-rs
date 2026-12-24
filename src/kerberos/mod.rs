@@ -32,7 +32,7 @@ use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
 use self::server::TicketPac;
 pub use self::server::{
-    AuthenticatorsCache, ClientIdentity, ClientPrincipal, InitiatorRequest, ServerProperties, Sid,
+    AuthenticatorsCache, ClientIdentity, ClientPrincipal, InitiatorRequest, ServerProperties, Sid, TicketName,
     accept_security_context,
 };
 use super::channel_bindings::ChannelBindings;
@@ -182,6 +182,8 @@ impl Kerberos {
     /// `None` on the client side and until the context is established.
     /// Behind SPNEGO, the context is established before `Negotiate` checks the `mechListMIC` and the identities of the acceptor,
     /// so read the principal through `Negotiate::client_principal` instead.
+    /// Authorize a client of Active Directory on the SID of [`client_identity`](Self::client_identity) and not on this name:
+    /// see [`ClientPrincipal`].
     /// Unlike the `Username` from [`Sspi::query_context_names`], the name components and the realm keep the ticket's case.
     /// The name is there also when the PAC of the ticket is bad: see [`client_identity`](Self::client_identity).
     pub fn client_principal(&self) -> Option<&ClientPrincipal> {

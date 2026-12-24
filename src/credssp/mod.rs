@@ -640,8 +640,8 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
     /// Returns the name of the authenticated client: the name the client sent for NTLM, and for Kerberos the name
     /// of [`Sspi::query_context_names`], a UPN with the realm in lower case.
     ///
-    /// Authorize a Kerberos client on [`CredSspServer::client_principal`], which keeps the case and the name
-    /// components of the ticket.
+    /// [`CredSspServer::client_principal`] keeps the case and the name components of the ticket of a Kerberos client.
+    /// Both names are for display in Active Directory: see [`ClientPrincipal`].
     ///
     /// It fails with [`ErrorKind::OutOfSequence`] until [`CredSspServer::process`] returns
     /// [`ServerState::Finished`].
