@@ -9,7 +9,9 @@ use libc::{c_ulonglong, c_void};
 use num_traits::ToPrimitive;
 use secrecy::ExposeSecret;
 use sspi::SecurityStatus::ContinueNeeded;
-use sspi::credssp::SspiContext;
+#[cfg(feature = "tsssp")]
+use sspi::credssp::sspi_cred_ssp;
+use sspi::credssp::{NtlmDelegation, SspiContext};
 use sspi::log_capture::LogCapture;
 use sspi::{
     AuthIdentityBuffers, CredentialsBuffers, ErrorKind, NegotiatedProtocol, Ntlm, PackageCapabilities, SecurityStatus,
@@ -22,8 +24,8 @@ use crate::sspi::sec_buffer::{SecBuffer, SecBufferDesc};
 use crate::sspi::sec_handle::{
     AcquireCredentialsHandleA, AcquireCredentialsHandleW, CredentialsHandle, CredentialsRegistry,
     InitializeSecurityContextA, InitializeSecurityContextW, MAX_RELEASED_CREDENTIALS, QueryContextAttributesA,
-    QueryContextAttributesW, SecHandle, SecurityPackageId, SetCredentialsAttributesW, SspiHandle,
-    credentials_by_handle, p_ctxt_handle_to_sspi_context,
+    QueryContextAttributesW, SECPKG_CRED_ATTR_NTLM_DELEGATION, SecHandle, SecurityPackageId, SetCredentialsAttributesA,
+    SetCredentialsAttributesW, SspiHandle, credentials_by_handle, p_ctxt_handle_to_sspi_context,
 };
 use crate::sspi::sec_pkg_info::{
     EnumerateSecurityPackagesA, EnumerateSecurityPackagesW, PSecPkgInfoA, PSecPkgInfoW, QuerySecurityPackageInfoA,
@@ -2151,5 +2153,53 @@ fn kdc_host_name_of_the_environment_reaches_the_contexts() {
             context => panic!("unexpected context: {context:?}"),
         };
         assert_eq!(config.kdc_host_name.as_deref(), Some(KDC_HOST_NAME), "{package}");
+    }
+}
+
+#[test]
+fn ntlm_delegation_attribute_is_allowed_or_refused() {
+    type SetAttribute = unsafe extern "system" fn(*mut SecHandle, u32, *mut c_void, u32) -> u32;
+    let functions: [SetAttribute; 2] = [SetCredentialsAttributesA, SetCredentialsAttributesW];
+
+    for set_attribute in functions {
+        let mut credentials = acquire_ntlm_credentials_handle("ntlm_delegation", "EXAMPLE");
+        let mut set = |mut value: u32| unsafe {
+            set_attribute(
+                &mut credentials,
+                SECPKG_CRED_ATTR_NTLM_DELEGATION,
+                ptr::from_mut(&mut value).cast(),
+                4,
+            )
+        };
+
+        assert_eq!(set(1), 0);
+        assert_eq!(set(2), ErrorKind::InvalidParameter.to_u32().unwrap());
+
+        let attributes = credentials_by_handle(credentials.dw_lower).unwrap().unwrap().attributes;
+        assert_eq!(attributes.ntlm_delegation, NtlmDelegation::Refused);
+
+        free_credentials_handle(&mut credentials);
+    }
+}
+
+#[cfg(feature = "tsssp")]
+#[test]
+fn a_credssp_context_has_the_ntlm_delegation_of_its_credentials() {
+    for ntlm_delegation in [NtlmDelegation::Allowed, NtlmDelegation::Refused] {
+        let attributes = CredentialsAttributes {
+            ntlm_delegation,
+            ..Default::default()
+        };
+        let mut sec_context = empty_handle();
+        let mut context: *mut SecHandle = &mut sec_context;
+
+        let handle =
+            unsafe { p_ctxt_handle_to_sspi_context(&mut context, Some(sspi_cred_ssp::PKG_NAME), &attributes) }.unwrap();
+
+        let SspiContext::CredSsp(credssp) = &*unsafe { handle.as_ref() }.sspi_context.lock().unwrap() else {
+            panic!("expected a CredSSP context")
+        };
+        assert_eq!(credssp.ntlm_delegation(), ntlm_delegation);
+        unsafe { DeleteSecurityContext(&mut sec_context) };
     }
 }

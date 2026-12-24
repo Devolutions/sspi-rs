@@ -352,6 +352,7 @@ namespace Devolutions.Sspi
         ///    If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
         ///   `p_buffer` must be a non-null pointer to a valid null-terminated C String.
+        ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_DELEGATION`], `p_buffer` must be a valid pointer to a `u32`.
         ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesA", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -374,6 +375,7 @@ namespace Devolutions.Sspi
         ///   The key is copied, and added to those already set.
         ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_NAMES`],
         ///   `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsNtlmNamesW`] structure.
+        ///  - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_DELEGATION`], `p_buffer` must be a valid pointer to a `u32`.
         ///  - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "SetCredentialsAttributesW", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

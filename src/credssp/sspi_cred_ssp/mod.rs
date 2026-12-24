@@ -13,7 +13,7 @@ use rustls::{ClientConnection, Connection};
 
 use self::tls_connection::{TlsConnection, danger};
 use super::ts_request::{NONCE_SIZE, TS_REQUEST_VERSION};
-use super::{CredSspContext, CredSspMode, EndpointType, SspiContext, TsRequest};
+use super::{CredSspContext, CredSspMode, EndpointType, NtlmDelegation, SspiContext, TsRequest};
 use crate::credssp::sspi_cred_ssp::tls_connection::{DecryptionResult, DecryptionResultBuffers};
 use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, YieldPointLocal,
@@ -58,6 +58,7 @@ pub struct SspiCredSsp {
     cred_ssp_context: Box<CredSspContext>,
     cred_ssp_mode: CredSspMode,
     remote_guard_ntlm: Option<rcg::NtlmRedirectionPolicy>,
+    ntlm_delegation: NtlmDelegation,
     target_name: Option<String>,
     auth_identity: Option<CredentialsBuffers>,
     // The TLS connection object will be set on the first initialize security context function call.
@@ -108,11 +109,27 @@ impl SspiCredSsp {
             cred_ssp_context: Box::new(CredSspContext::new(sspi_context)),
             cred_ssp_mode,
             remote_guard_ntlm: None,
+            ntlm_delegation: NtlmDelegation::default(),
             target_name: None,
             auth_identity: None,
             tls_connection: None,
             nonce: Some(nonce),
         })
+    }
+
+    /// Selects whether a server that did not authenticate with Kerberos gets the credentials.
+    ///
+    /// This package does not verify the certificate of the server.
+    /// So select [`NtlmDelegation::Refused`], unless the caller verifies it before the exchange goes on.
+    #[must_use]
+    pub fn with_ntlm_delegation(mut self, ntlm_delegation: NtlmDelegation) -> Self {
+        self.ntlm_delegation = ntlm_delegation;
+        self
+    }
+
+    /// Returns whether a server that did not authenticate with Kerberos gets the credentials.
+    pub fn ntlm_delegation(&self) -> NtlmDelegation {
+        self.ntlm_delegation
     }
 
     /// * `sspi_context` is a security package that will be used for authorization
@@ -129,6 +146,7 @@ impl SspiCredSsp {
             cred_ssp_context: Box::new(CredSspContext::new(sspi_context)),
             cred_ssp_mode: CredSspMode::WithCredentials,
             remote_guard_ntlm: None,
+            ntlm_delegation: NtlmDelegation::default(),
             target_name: None,
             auth_identity: None,
             tls_connection: None,
@@ -642,6 +660,9 @@ impl SspiCredSsp {
                 ts_request.nego_tokens = Some(output_token.remove(0).buffer);
 
                 if result.status == SecurityStatus::Ok {
+                    self.cred_ssp_context
+                        .check_delegation(self.cred_ssp_mode, self.ntlm_delegation)?;
+
                     let public_key = self.tls_connection()?.raw_peer_public_key()?;
                     ts_request.pub_key_auth = Some(self.cred_ssp_context.encrypt_public_key(
                         &public_key,

@@ -10,6 +10,7 @@ pub use ffi_types::sspi::{
 };
 use libc::c_void;
 use secrecy::{SecretSlice, SecretString};
+use sspi::credssp::NtlmDelegation;
 use sspi::ntlm::NtlmNames;
 use sspi::{Error, ErrorKind, Result, U16CString};
 
@@ -37,6 +38,8 @@ pub struct CredentialsAttributes {
     pub kdc_proxy_settings: Option<KdcProxySettings>,
     pub workstation: Option<String>,
     pub ntlm_names: NtlmNames,
+    /// Whether CredSSP gives the credentials to a server that did not authenticate with Kerberos.
+    pub ntlm_delegation: NtlmDelegation,
     /// The keys an acceptor decrypts service tickets with, in the order they were added.
     pub kerberos_service_keys: Vec<KerberosServiceKey>,
 }
@@ -49,6 +52,7 @@ impl fmt::Debug for CredentialsAttributes {
             .field("kdc_proxy_settings", &self.kdc_proxy_settings)
             .field("workstation", &self.workstation)
             .field("ntlm_names", &self.ntlm_names)
+            .field("ntlm_delegation", &self.ntlm_delegation)
             .field("kerberos_service_keys", &self.kerberos_service_keys)
             .finish()
     }

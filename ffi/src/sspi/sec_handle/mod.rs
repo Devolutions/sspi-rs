@@ -20,11 +20,11 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "scard")]
 use sspi::SmartCardType;
 use sspi::builders::ChangePasswordBuilder;
-use sspi::credssp::SspiContext;
 #[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp;
 #[cfg(feature = "tsssp")]
 use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
+use sspi::credssp::{NtlmDelegation, SspiContext};
 use sspi::kerberos::config::KerberosConfig;
 use sspi::kerberos::{AuthenticatorsCache, InitiatorRequest, ServerProperties};
 use sspi::ntlm::NtlmConfig;
@@ -94,6 +94,11 @@ const SECPKG_CRED_ATTR_KDC_URL: u32 = 501;
 const SECPKG_CRED_ATTR_KERBEROS_SERVICE_KEY: u32 = 502;
 /// Sets the names for the NTLM messages.
 const SECPKG_CRED_ATTR_NTLM_NAMES: u32 = 503;
+/// Selects whether CredSSP gives the credentials to a server that did not authenticate with Kerberos.
+///
+/// The buffer is a `u32`: 0 is [`NtlmDelegation::Allowed`], the default, and 1 is [`NtlmDelegation::Refused`].
+/// `InitializeSecurityContext` then fails with `SEC_E_POLICY_NLTM_ONLY`.
+const SECPKG_CRED_ATTR_NTLM_DELEGATION: u32 = 504;
 
 /// The clock skew an acceptor allows, which is the default of Windows and MIT Kerberos.
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
@@ -683,9 +688,10 @@ pub(crate) unsafe fn p_ctxt_handle_to_sspi_context(
                 SspiContext::Ntlm(ntlm)
             }
             #[cfg(feature = "tsssp")]
-            sspi_cred_ssp::PKG_NAME => SspiContext::CredSsp(SspiCredSsp::new_client(SspiContext::Negotiate(
-                create_negotiate_context(attributes)?,
-            ))?),
+            sspi_cred_ssp::PKG_NAME => SspiContext::CredSsp(
+                SspiCredSsp::new_client(SspiContext::Negotiate(create_negotiate_context(attributes)?))?
+                    .with_ntlm_delegation(attributes.ntlm_delegation),
+            ),
             _ => {
                 return Err(Error::new(
                     ErrorKind::SecurityPackageNotFound,
@@ -1688,6 +1694,7 @@ pub extern "system" fn SetContextAttributesW(
 ///   If `dw_lower` and `dw_upper` fields are non-zero, then they must point to a memory that was allocated by an SSPI function.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NAMES`] or [`SECPKG_CRED_ATTR_KDC_URL`],
 ///  `p_buffer` must be a non-null pointer to a valid null-terminated C String.
+/// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_DELEGATION`], `p_buffer` must be a valid pointer to a `u32`.
 /// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesA"))]
@@ -1761,6 +1768,17 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
                 attributes.kdc_url = Some(kdc_url);
             }))
+        } else if ul_attribute == SECPKG_CRED_ATTR_NTLM_DELEGATION {
+            // SAFETY: `p_buffer` is non-null due to the prior check, and points to the value of this attribute.
+            let ntlm_delegation = match unsafe { *p_buffer.cast::<u32>() } {
+                0 => NtlmDelegation::Allowed,
+                1 => NtlmDelegation::Refused,
+                _ => return ErrorKind::InvalidParameter.to_u32().unwrap(),
+            };
+
+            try_execute!(update_credentials_attributes(dw_lower, |attributes| {
+                attributes.ntlm_delegation = ntlm_delegation;
+            }))
         } else {
             return ErrorKind::UnsupportedFunction.to_u32().unwrap();
         };
@@ -1789,6 +1807,7 @@ pub unsafe extern "system" fn SetCredentialsAttributesA(
 ///  The key is copied, and added to those already set.
 /// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_NAMES`],
 ///  `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsNtlmNamesW`] structure.
+/// - If `ul_attribute` is [`SECPKG_CRED_ATTR_NTLM_DELEGATION`], `p_buffer` must be a valid pointer to a `u32`.
 /// - Else, `p_buffer` must be a non-null pointer to a valid [`SecPkgCredentialsKdcProxySettingsW`] structure.
 #[instrument(skip_all)]
 #[cfg_attr(windows, rename_symbol(to = "Rust_SetCredentialsAttributesW"))]
@@ -1881,6 +1900,17 @@ pub unsafe extern "system" fn SetCredentialsAttributesW(
 
             try_execute!(update_credentials_attributes(dw_lower, |attributes| {
                 attributes.ntlm_names = ntlm_names;
+            }))
+        } else if ul_attribute == SECPKG_CRED_ATTR_NTLM_DELEGATION {
+            // SAFETY: `p_buffer` is non-null due to the prior check, and points to the value of this attribute.
+            let ntlm_delegation = match unsafe { *p_buffer.cast::<u32>() } {
+                0 => NtlmDelegation::Allowed,
+                1 => NtlmDelegation::Refused,
+                _ => return ErrorKind::InvalidParameter.to_u32().unwrap(),
+            };
+
+            try_execute!(update_credentials_attributes(dw_lower, |attributes| {
+                attributes.ntlm_delegation = ntlm_delegation;
             }))
         } else {
             return ErrorKind::UnsupportedFunction.to_u32().unwrap();

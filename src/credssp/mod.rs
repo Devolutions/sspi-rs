@@ -103,6 +103,8 @@ macro_rules! try_cred_ssp_server {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum CredSspMode {
     /// Delegates the supplied password or smart-card credentials after server binding validation.
+    ///
+    /// [`NtlmDelegation`] says whether a server gets them that did not authenticate with Kerberos.
     WithCredentials,
     /// Restricted Admin: authenticates normally, then sends empty `TSPasswordCreds`, regardless of
     /// the credential source used for authentication.
@@ -136,6 +138,30 @@ pub enum CredSspMode {
     /// [2.2.1.2.3 TSRemoteGuardCreds]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/7ef8229c-44ea-4c1b-867f-00369b882b38
     /// [3.2.5.2 Authenticator Checksum Flags]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/387806fc-ed78-445e-afd8-c5639fe4a90a
     RemoteGuard,
+}
+
+/// Whether [`CredSspMode::WithCredentials`] gives the credentials to a server that did not authenticate with Kerberos.
+///
+/// With Kerberos, the server proves that it is the one that the service principal name of the client names.
+/// With NTLM, it proves only that it can check the password of the client: its name depends on the certificate of the
+/// TLS connection alone.
+/// So select [`Refused`](Self::Refused) when the client does not verify this certificate, or goes on after a failed
+/// verification.
+///
+/// The other modes delegate no credentials that the server can reuse, and ignore this option.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub enum NtlmDelegation {
+    /// Gives the credentials to any server that authenticated.
+    ///
+    /// This is needed where there is no Kerberos: an IP address as target, a local account, or a KDC out of reach.
+    #[default]
+    Allowed,
+    /// Gives the credentials only to a server that authenticated with Kerberos.
+    ///
+    /// Otherwise the client fails with [`ErrorKind::PolicyNtlmOnly`] before it sends anything after the authentication.
+    /// The server may have the NTLM messages by then: a package list with only `kerberos` in [`NegotiateConfig`] prevents
+    /// them too.
+    Refused,
 }
 
 /// The result of a CredSSP client processing.
@@ -249,6 +275,7 @@ pub struct CredSspClient {
     client_mode: Option<ClientMode>,
     service_principal_name: String,
     remote_guard_ntlm: Option<rcg::NtlmRedirectionPolicy>,
+    ntlm_delegation: NtlmDelegation,
 }
 
 impl CredSspClient {
@@ -298,7 +325,15 @@ impl CredSspClient {
             client_mode: Some(client_mode),
             service_principal_name,
             remote_guard_ntlm: None,
+            ntlm_delegation: NtlmDelegation::default(),
         })
+    }
+
+    /// Selects whether a server that did not authenticate with Kerberos gets the credentials.
+    #[must_use]
+    pub fn with_ntlm_delegation(mut self, ntlm_delegation: NtlmDelegation) -> Self {
+        self.ntlm_delegation = ntlm_delegation;
+        self
     }
 
     #[instrument(fields(state = ?self.state), skip_all)]
@@ -393,6 +428,8 @@ impl CredSspClient {
 
                 if result.status == SecurityStatus::Ok {
                     debug!("CredSSp finished NLA stage.");
+
+                    cred_ssp_context.check_delegation(self.cred_ssp_mode, self.ntlm_delegation)?;
 
                     ts_request.pub_key_auth = Some(
                         self.context
@@ -1460,6 +1497,26 @@ impl CredSspContext {
 
         check_ts_request_version(version)?;
         self.peer_version = Some(version);
+
+        Ok(())
+    }
+
+    /// Checks, once the server authenticated, that `ntlm_delegation` lets it get the credentials.
+    fn check_delegation(&self, cred_ssp_mode: CredSspMode, ntlm_delegation: NtlmDelegation) -> crate::Result<()> {
+        let is_kerberos = match &self.sspi_context {
+            SspiContext::Kerberos(_) => true,
+            SspiContext::Negotiate(negotiate) => {
+                matches!(negotiate.negotiated_protocol(), crate::NegotiatedProtocol::Kerberos(_))
+            }
+            _ => false,
+        };
+
+        if cred_ssp_mode == CredSspMode::WithCredentials && ntlm_delegation == NtlmDelegation::Refused && !is_kerberos {
+            return Err(Error::new(
+                ErrorKind::PolicyNtlmOnly,
+                "the credentials are only for a server that authenticates with Kerberos",
+            ));
+        }
 
         Ok(())
     }

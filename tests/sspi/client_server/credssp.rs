@@ -12,8 +12,8 @@ use picky_krb::messages::TgsReq;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use sspi::credssp::{
-    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, CredentialsProxy, ServerMode, ServerState,
-    TsRequest,
+    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, CredentialsProxy, NtlmDelegation, ServerMode,
+    ServerState, TsRequest,
 };
 use sspi::kerberos::ServerProperties;
 use sspi::log_capture::LogCapture;
@@ -27,7 +27,7 @@ use sspi::{
 use url::Url;
 
 use super::kerberos::kdc::{CLIENT_COMPUTER_NAME, KDC_URL, KdcMock, MAX_TIME_SKEW, UserName, Validators};
-use super::kerberos::network_client::NetworkClientMock;
+use super::kerberos::network_client::{FailedNetworkClientMock, NetworkClientMock};
 use super::kerberos::{KrbEnvironment, ap_req_authenticator, init_krb_environment, service_names};
 use crate::client_server::TARGET_NAME;
 use crate::client_server::kerberos::kdc::SERVER_COMPUTER_NAME;
@@ -619,6 +619,110 @@ fn credssp_server_authorizing_kerberos_externally_refuses_an_ntlm_client_with_a_
     let error = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap_err();
 
     assert_eq!(error.error_type, ErrorKind::LogonDenied);
+}
+
+/// Runs CredSSP with a client that has to refuse the delegation, and checks that it sent nothing after the authentication.
+fn refuse_ntlm_delegation(
+    client: CredSspClient,
+    server: &mut CredSspServer<impl CredentialsProxy<AuthenticationData = AuthIdentity> + Send>,
+    network_client: &mut dyn NetworkClient,
+) {
+    let mut client = client.with_ntlm_delegation(NtlmDelegation::Refused);
+    let mut ts_request = TsRequest::default();
+
+    for _ in 0..5 {
+        ts_request = match client
+            .process(mem::take(&mut ts_request))
+            .resolve_with_client(network_client)
+        {
+            Ok(ClientState::ReplyNeeded(ts_request)) => ts_request,
+            Ok(ClientState::FinalMessage(_)) => panic!("the client must not send its credentials"),
+            Err(error) => {
+                assert_eq!(error.error_type, ErrorKind::PolicyNtlmOnly, "{error}");
+                return;
+            }
+        };
+        assert!(ts_request.pub_key_auth.is_none());
+
+        ts_request = match server.process(ts_request).resolve_with_client(network_client).unwrap() {
+            ServerState::ReplyNeeded(ts_request) => ts_request,
+            ServerState::Finished(_) => panic!("the server must not get credentials"),
+        };
+    }
+
+    panic!("CredSSP authentication should not exceed 5 steps")
+}
+
+#[test]
+fn credssp_client_refuses_to_delegate_credentials_after_plain_ntlm() {
+    let identity = ntlm_identity();
+    let (client, server) = ntlm_pair_of_version(&identity, 6);
+
+    refuse_ntlm_delegation(
+        client.unwrap(),
+        &mut server.unwrap(),
+        &mut NetworkClientMock { kdc: KdcMock::empty() },
+    );
+}
+
+#[test]
+fn credssp_client_refuses_to_delegate_credentials_after_a_fallback_to_ntlm() {
+    let client = CredSspClient::new(
+        PUBLIC_KEY.to_vec(),
+        Credentials::AuthIdentity(ntlm_identity()),
+        CredSspMode::WithCredentials,
+        ClientMode::Negotiate(NegotiateConfig::new(
+            Box::new(KerberosConfig::new(
+                KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+                CLIENT_COMPUTER_NAME.into(),
+            )),
+            Some(String::from("kerberos,ntlm")),
+            CLIENT_COMPUTER_NAME.into(),
+        )),
+        TARGET_NAME.to_owned(),
+    )
+    .unwrap();
+    let mut server = CredSspServer::new(
+        PUBLIC_KEY.to_vec(),
+        IdentityList(vec![ntlm_identity()]),
+        ServerMode::Negotiate(NegotiateConfig::new(
+            Box::new(NtlmConfig::new(SERVER_COMPUTER_NAME.to_owned())),
+            Some(String::from("ntlm,!kerberos")),
+            SERVER_COMPUTER_NAME.into(),
+        )),
+    )
+    .unwrap();
+
+    refuse_ntlm_delegation(
+        client,
+        &mut server,
+        &mut FailedNetworkClientMock {
+            kind: ErrorKind::NoAuthenticatingAuthority,
+        },
+    );
+}
+
+#[test]
+fn credssp_client_that_refuses_ntlm_delegation_delegates_credentials_after_kerberos() {
+    let KrbEnvironment {
+        realm,
+        credentials,
+        keys,
+        users,
+        target_name,
+        target_service_name,
+    } = init_krb_environment();
+    let identity = credentials.to_auth_identity().unwrap();
+    let mut network_client = NetworkClientMock {
+        kdc: KdcMock::new(realm, keys, users, Validators::default()),
+    };
+    let mut client = kerberos_client(credentials.clone(), target_name).with_ntlm_delegation(NtlmDelegation::Refused);
+    let mut server =
+        kerberos_and_ntlm_server(&credentials, target_service_name, Vec::new()).authorizing_kerberos_externally();
+
+    let delegated = run_credssp_until_finished(&mut client, &mut server, &mut network_client).unwrap();
+
+    assert_eq!(delegated.username, identity.username);
 }
 
 /// Runs CredSSP, which authenticates with user-to-user Kerberos, against an acceptor configured for two service names.
@@ -1999,6 +2103,32 @@ mod sspi_exchange {
             }
         }
 
+        /// The client and the server authenticate with NTLM.
+        fn with_ntlm(mode: CredSspMode) -> Self {
+            let mut exchange = Self::with_configuration(
+                mode,
+                false,
+                IdentitySource::Acquire,
+                NegotiateConfig::new(
+                    Box::new(NtlmConfig::new(CLIENT_COMPUTER_NAME.to_owned())),
+                    Some("ntlm,!kerberos,!pku2u".to_owned()),
+                    CLIENT_COMPUTER_NAME.into(),
+                ),
+            );
+            exchange.peer.context = SspiContext::Negotiate(
+                sspi::Negotiate::new_server(
+                    NegotiateConfig::new(
+                        Box::new(NtlmConfig::new(SERVER_COMPUTER_NAME.to_owned())),
+                        Some("ntlm,!kerberos,!pku2u".to_owned()),
+                        SERVER_COMPUTER_NAME.to_owned(),
+                    ),
+                    vec![exchange.peer.credentials.to_auth_identity().unwrap()],
+                )
+                .unwrap(),
+            );
+            exchange
+        }
+
         fn initialize(
             &mut self,
             target: Option<&str>,
@@ -2430,27 +2560,7 @@ mod sspi_exchange {
     #[test]
     fn credssp_sspi_restricted_admin_allows_ntlm_without_delegating_credentials() {
         for mode in [CredSspMode::CredentialLess, CredSspMode::WithCredentials] {
-            let mut exchange = Exchange::with_configuration(
-                mode,
-                false,
-                IdentitySource::Acquire,
-                NegotiateConfig::new(
-                    Box::new(NtlmConfig::new(CLIENT_COMPUTER_NAME.to_owned())),
-                    Some("ntlm,!kerberos,!pku2u".to_owned()),
-                    CLIENT_COMPUTER_NAME.into(),
-                ),
-            );
-            exchange.peer.context = SspiContext::Negotiate(
-                sspi::Negotiate::new_server(
-                    NegotiateConfig::new(
-                        Box::new(NtlmConfig::new(SERVER_COMPUTER_NAME.to_owned())),
-                        Some("ntlm,!kerberos,!pku2u".to_owned()),
-                        SERVER_COMPUTER_NAME.to_owned(),
-                    ),
-                    vec![exchange.peer.credentials.to_auth_identity().unwrap()],
-                )
-                .unwrap(),
-            );
+            let mut exchange = Exchange::with_ntlm(mode);
             let CredentialsBuffers::AuthIdentity(expected) = exchange.credentials.clone().unwrap() else {
                 panic!("expected password identity")
             };
@@ -2482,6 +2592,26 @@ mod sspi_exchange {
                 ErrorKind::UnsupportedFunction
             );
         }
+    }
+
+    #[test]
+    fn credssp_sspi_refuses_to_delegate_credentials_after_ntlm() {
+        let mut exchange = Exchange::with_ntlm(CredSspMode::WithCredentials);
+        exchange.client = exchange.client.with_ntlm_delegation(NtlmDelegation::Refused);
+
+        let error = exchange.fail();
+
+        assert_eq!(error.error_type, ErrorKind::PolicyNtlmOnly);
+        assert!(!exchange.peer.binding_verified);
+    }
+
+    #[rstest]
+    #[case::kerberos(Exchange::new(CredSspMode::WithCredentials, false))]
+    #[case::restricted_admin_after_ntlm(Exchange::with_ntlm(CredSspMode::CredentialLess))]
+    fn credssp_sspi_that_refuses_ntlm_delegation_finishes(#[case] mut exchange: Exchange) {
+        exchange.client = exchange.client.with_ntlm_delegation(NtlmDelegation::Refused);
+
+        exchange.finish(false);
     }
 
     #[test]
