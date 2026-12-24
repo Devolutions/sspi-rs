@@ -45,9 +45,7 @@ use secrecy::{ExposeSecret, SecretBox, SecretSlice};
 use crate::kerberos::client::generators::nonce_to_asn1;
 use crate::kerberos::test_data::{fake_client, fake_server};
 use crate::private::Sealed;
-use crate::{
-    AuthIdentityBuffers, CredentialsBuffers, EncryptionFlags, Sspi as _, SspiEx as _, Utf16String, ZeroizedUtf16String,
-};
+use crate::{AuthIdentityBuffers, CredentialsBuffers, EncryptionFlags, Sspi as _, SspiEx as _, Utf16String};
 
 const REALM: &str = "EXAMPLE.COM";
 const USER: &str = "alice";
@@ -4652,7 +4650,7 @@ fn rcg_client_with_password(password: &str) -> Kerberos {
     kerberos.auth_identity = Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
         user: Utf16String::from_str("fake_user"),
         domain: Utf16String::from_str("FAKE_DOMAIN"),
-        password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str(password)))),
+        password: SecretBox::new(Box::new(password.into())),
     }));
     kerberos
 }

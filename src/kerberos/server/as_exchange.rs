@@ -58,7 +58,7 @@ pub(crate) async fn request_tgt(
         CredentialsBuffers::AuthIdentity(auth_identity) => {
             let username = auth_identity.user.to_string();
             let domain = auth_identity.domain.to_string();
-            let password = SecretString::from(auth_identity.password.expose_secret().as_ref().to_string());
+            let password = auth_identity.password.expose_secret().to_text();
 
             let realm = get_client_principal_realm(&username, &domain);
             let cname_type = get_client_principal_name_type(&username, &domain);

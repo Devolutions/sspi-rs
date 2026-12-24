@@ -143,7 +143,7 @@ impl NtlmCredential {
             return Ok(None);
         };
 
-        let password = identity.password.expose_secret().0.as_slice();
+        let password = identity.password.expose_secret().as_slice();
         if password.is_empty() || identity.user.is_empty() {
             return Ok(None);
         }

@@ -4,8 +4,7 @@ use std::ops::Not;
 use picky_krb::crypto::CipherSuite;
 use secrecy::{ExposeSecret, SecretBox, SecretSlice, SecretString};
 
-use crate::utf16string::ZeroizedUtf16String;
-use crate::{Error, Utf16String, Utf16StringExt};
+use crate::{Error, Utf16Password, Utf16String, Utf16StringExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UsernameError {
@@ -385,12 +384,12 @@ pub struct AuthIdentityBuffers {
     pub domain: Utf16String,
     /// Password.
     ///
-    /// Must be UTF-16 encoded.
+    /// Its UTF-16 code units need not be valid text: see [`Utf16Password`].
     ///
     /// If the password is an NT hash, it should be prefixed with [`NTLM_HASH_PREFIX`](crate::NTLM_HASH_PREFIX) followed by the hash in hexadecimal format.
     ///
     /// See [`NtlmHash`](crate::NtlmHash) for more details.
-    pub password: SecretBox<ZeroizedUtf16String>,
+    pub password: SecretBox<Utf16Password>,
 }
 
 impl AuthIdentityBuffers {
@@ -401,7 +400,7 @@ impl AuthIdentityBuffers {
         Self {
             user,
             domain,
-            password: SecretBox::new(Box::new(ZeroizedUtf16String(password))),
+            password: SecretBox::new(Box::new(password.into())),
         }
     }
 
@@ -416,7 +415,7 @@ impl AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from(password)))),
+            password: SecretBox::new(Box::new(password.into())),
         }
     }
 
@@ -425,9 +424,7 @@ impl AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from(
-                nt_hash.to_sspi_password(),
-            )))),
+            password: SecretBox::new(Box::new(nt_hash.to_sspi_password().as_str().into())),
         }
     }
 }
@@ -468,7 +465,7 @@ impl From<AuthIdentity> for AuthIdentityBuffers {
         Self {
             user: user.into(),
             domain: domain.into(),
-            password: SecretBox::new(Box::new(ZeroizedUtf16String(password.into()))),
+            password: SecretBox::new(Box::new(password.into())),
         }
     }
 }
@@ -486,7 +483,7 @@ impl TryFrom<&AuthIdentityBuffers> for AuthIdentity {
             .then(|| credentials_buffers.domain.to_string());
 
         let username = Username::new(&account_name, domain_name.as_deref())?;
-        let password = credentials_buffers.password.expose_secret().as_ref().to_string().into();
+        let password = credentials_buffers.password.expose_secret().to_text();
 
         Ok(Self { username, password })
     }
@@ -776,14 +773,12 @@ impl CredentialsBuffers {
     }
 
     pub fn extract_password(&self) -> SecretString {
-        SecretString::from(match self {
-            CredentialsBuffers::AuthIdentity(auth_identity) => {
-                auth_identity.password.expose_secret().as_ref().to_string()
-            }
+        match self {
+            CredentialsBuffers::AuthIdentity(auth_identity) => auth_identity.password.expose_secret().to_text(),
             #[cfg(feature = "scard")]
-            CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.expose_secret().as_ref().to_string(),
-            CredentialsBuffers::Keytab(_keytab) => String::new(),
-        })
+            CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.expose_secret().as_ref().to_string().into(),
+            CredentialsBuffers::Keytab(_keytab) => SecretString::default(),
+        }
     }
 }
 

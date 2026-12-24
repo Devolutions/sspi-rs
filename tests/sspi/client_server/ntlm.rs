@@ -1,15 +1,18 @@
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
-    DataRepresentation, EncryptionFlags, InitializeSecurityContextResult, Ntlm, SecurityBuffer, SecurityBufferFlags,
-    SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, Username,
+    CredentialsBuffers, DataRepresentation, EncryptionFlags, InitializeSecurityContextResult, Ntlm, SecurityBuffer,
+    SecurityBufferFlags, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, Username, Utf16Password,
 };
 
-use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
+use crate::client_server::{
+    NT_HASH_OF_RANDOM_PASSWORD, TARGET_NAME, random_password, test_encryption, test_rpc_request_encryption,
+    test_stream_buffer_encryption,
+};
 
 // Simulates readonly buffers encryption. In that case, the NTLM security package should not encrypt the data,
 // but instead compute the checksum and write into the token buffer.
@@ -44,6 +47,17 @@ fn test_readonly_buffers_encryption(client: &mut SspiContext, server: &mut SspiC
 }
 
 fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, password: &str) {
+    run_ntlm_with(config, target_name, username, password, None);
+}
+
+/// `client_password` is the password of the client, if it is not `password`.
+fn run_ntlm_with(
+    config: NtlmConfig,
+    target_name: Option<&str>,
+    username: &str,
+    password: &str,
+    client_password: Option<Utf16Password>,
+) {
     let capture = LogCapture::start(tracing::Level::TRACE);
     if !password.is_empty() {
         LogCapture::record_secret("password", password.as_bytes());
@@ -66,6 +80,14 @@ fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, passw
         .with_credential_use(CredentialUse::Outbound)
         .execute(&mut client)
         .unwrap();
+
+    // As a caller gives a password that is not valid text.
+    if let Some(password) = client_password {
+        let identity = client_credentials_handle
+            .as_mut()
+            .and_then(CredentialsBuffers::as_mut_auth_identity);
+        identity.unwrap().password = SecretBox::new(Box::new(password));
+    }
 
     let builder = AcquireCredentialsHandle::<'_, _, _, WithoutCredentialUse>::new();
     let AcquireCredentialsHandleResult {
@@ -126,6 +148,18 @@ fn run_ntlm(config: NtlmConfig, target_name: Option<&str>, username: &str, passw
     }
 
     panic!("NTLM authentication should not exceed 3 steps")
+}
+
+/// The server has the NT hash that Windows computes for the password of the client, which is not valid text.
+#[test]
+fn ntlm_password_with_lone_surrogates() {
+    run_ntlm_with(
+        NtlmConfig::default(),
+        Some(TARGET_NAME),
+        "service$",
+        NT_HASH_OF_RANDOM_PASSWORD,
+        Some(random_password()),
+    );
 }
 
 #[test]

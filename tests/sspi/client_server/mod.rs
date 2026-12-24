@@ -8,9 +8,21 @@ mod ntlm;
 
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
-use sspi::{EncryptionFlags, SecurityBufferFlags, SecurityBufferRef, Sspi};
+use sspi::{EncryptionFlags, SecurityBufferFlags, SecurityBufferRef, Sspi, Utf16Password};
 
 const TARGET_NAME: &str = "TERMSRV/DESKTOP-8F33RFH.example.com";
+
+/// A password like that of a group managed service account, with lone surrogates.
+fn random_password() -> Utf16Password {
+    let units = [
+        0xDC00_u16, 0x41, 0xD800, 0x42, 0xDFFF, 0xD801, 0xD83D, 0xDE00, 0xFFFE, 0xFFFF, 0xFDD0, 0x1, 0xE000, 0xD8FF,
+    ];
+    let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+    Utf16Password::from_bytes_le(bytes).unwrap()
+}
+
+/// Its hash, as `SystemFunction007` of Windows computes it, in the form that a password can have.
+const NT_HASH_OF_RANDOM_PASSWORD: &str = "$NTLM$:fa438a920a5693029b43d7ad916d82d0";
 
 fn test_encryption(client: &mut SspiContext, server: &mut SspiContext) {
     let plain_message = b"Devolutions/sspi-rs";

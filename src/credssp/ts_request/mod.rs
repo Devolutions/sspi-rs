@@ -11,7 +11,7 @@ use secrecy::{ExposeSecret, SecretBox};
 use widestring::Utf16String;
 
 use super::CredSspMode;
-use crate::utf16string::ZeroizedUtf16String;
+use crate::utf16string::Utf16Password;
 use crate::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, Result, Utf16StringExt, ber};
 
 pub(super) const TS_REQUEST_VERSION: u32 = 6;
@@ -383,7 +383,7 @@ fn write_password_credentials(
     /* [1] userName (OCTET STRING) */
     ber::write_sequence_octet_string(&mut buffer, 1, identity.user.as_bytes_le())?;
     /* [2] password (OCTET STRING) */
-    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.expose_secret().0.as_bytes_le())?;
+    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.expose_secret().as_bytes_le())?;
 
     Ok(SecretBox::new(Box::new(buffer)))
 }
@@ -400,7 +400,7 @@ fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffe
     Ok(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user_name.0.0)?,
         domain: Utf16String::from_bytes_le(domain_name.0.0)?,
-        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.0.0)?)),
+        password: SecretBox::new(Box::new(Utf16Password::from_bytes_le(password.0.0)?)),
     })
 }
 
@@ -448,7 +448,6 @@ fn sizeof_ts_password_creds(identity: &AuthIdentityBuffers) -> io::Result<u16> {
     let password_len = identity
         .password
         .expose_secret()
-        .0
         .as_bytes_le()
         .len()
         .try_into()

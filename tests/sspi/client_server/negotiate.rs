@@ -1,19 +1,33 @@
-use secrecy::SecretString;
+use secrecy::{SecretBox, SecretString};
 use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
-    DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, SecurityBuffer, SecurityStatus,
-    ServerRequestFlags, Sspi, Username,
+    CredentialsBuffers, DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig,
+    SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi, Username, Utf16Password,
 };
 
-use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
+use crate::client_server::{
+    NT_HASH_OF_RANDOM_PASSWORD, TARGET_NAME, random_password, test_encryption, test_rpc_request_encryption,
+    test_stream_buffer_encryption,
+};
 
 const CLIENT_COMPUTER_NAME: &str = "DESKTOP-IHPPQ95.example.com";
 
 fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mic_expected: bool) {
+    run_spnego_ntlm_with(target_name, username, password, mic_expected, None);
+}
+
+/// `client_password` is the password of the client, if it is not `password`.
+fn run_spnego_ntlm_with(
+    target_name: Option<&str>,
+    username: &str,
+    password: &str,
+    mic_expected: bool,
+    client_password: Option<Utf16Password>,
+) {
     let capture = LogCapture::start(tracing::Level::TRACE);
     if !password.is_empty() {
         LogCapture::record_secret("password", password.as_bytes());
@@ -56,6 +70,14 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
         .with_credential_use(CredentialUse::Outbound)
         .execute(&mut client)
         .unwrap();
+
+    // As a caller gives a password that is not valid text.
+    if let Some(password) = client_password {
+        let identity = client_credentials_handle
+            .as_mut()
+            .and_then(CredentialsBuffers::as_mut_auth_identity);
+        identity.unwrap().password = SecretBox::new(Box::new(password));
+    }
 
     let builder = AcquireCredentialsHandle::<'_, _, _, WithoutCredentialUse>::new();
     let AcquireCredentialsHandleResult {
@@ -125,6 +147,17 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
     }
 
     panic!("SPNEGO authentication should not exceed 4 steps")
+}
+
+#[test]
+fn spnego_ntlm_password_with_lone_surrogates() {
+    run_spnego_ntlm_with(
+        Some(TARGET_NAME),
+        "service$",
+        NT_HASH_OF_RANDOM_PASSWORD,
+        true,
+        Some(random_password()),
+    );
 }
 
 #[test]

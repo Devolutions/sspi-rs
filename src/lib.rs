@@ -108,7 +108,8 @@ pub use rustls::install_default_crypto_provider_if_necessary;
 use secrecy::SecretSlice;
 pub use security_buffer::SecurityBufferRef;
 pub use utf16string::{
-    NonEmpty, U16CStr, U16CString, U16CStringExt, Utf16Str, Utf16String, Utf16StringExt, ZeroizedUtf16String,
+    NonEmpty, U16CStr, U16CString, U16CStringExt, Utf16Password, Utf16Str, Utf16String, Utf16StringExt,
+    ZeroizedUtf16String,
 };
 use utils::map_keb_error_code_to_sspi_error;
 pub use utils::modpow;

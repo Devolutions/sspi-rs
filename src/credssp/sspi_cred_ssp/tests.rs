@@ -12,7 +12,7 @@ fn assert_auth_identity_buffers_eq(actual: Option<&CredentialsBuffers>, expected
     };
     assert_eq!(actual.user, expected.user);
     assert_eq!(actual.domain, expected.domain);
-    assert_eq!(actual.password.expose_secret().0, expected.password.expose_secret().0);
+    assert!(actual.password.expose_secret() == expected.password.expose_secret());
 }
 
 const COMPUTER: &str = "synthetic.example.com";

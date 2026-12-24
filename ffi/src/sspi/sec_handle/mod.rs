@@ -351,7 +351,7 @@ impl CredentialsHandle {
                 hasher.update([0]);
                 add_bytes(&mut hasher, identity.user.as_bytes_le());
                 add_bytes(&mut hasher, identity.domain.as_bytes_le());
-                add_bytes(&mut hasher, identity.password.expose_secret().0.as_bytes_le());
+                add_bytes(&mut hasher, identity.password.expose_secret().as_bytes_le());
             }
             #[cfg(feature = "scard")]
             CredentialsBuffers::SmartCard(identity) => {

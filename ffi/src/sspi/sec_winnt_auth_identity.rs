@@ -13,7 +13,7 @@ use libc::c_void;
 #[cfg(any(target_os = "windows", feature = "tsssp"))]
 use secrecy::ExposeSecretMut;
 use secrecy::{ExposeSecret, SecretBox, SecretSlice};
-use sspi::utf16string::ZeroizedUtf16String;
+use sspi::utf16string::{Utf16Password, ZeroizedUtf16String};
 use sspi::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Utf16String, Utf16StringExt};
 #[cfg(feature = "scard")]
 use sspi::{SmartCardIdentityBuffers, SmartCardType};
@@ -303,7 +303,7 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
+            password: SecretBox::new(Box::new(Utf16Password::from_bytes_le(password.expose_secret())?)),
         }))
     } else {
         let auth_data = p_auth_data.cast::<SecWinntAuthIdentityA>();
@@ -342,7 +342,7 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
+            password: SecretBox::new(Box::new(Utf16Password::from_bytes_le(password.expose_secret())?)),
         }))
     }
 }
@@ -443,7 +443,7 @@ pub unsafe fn auth_data_to_identity_buffers_w(
     Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user)?,
         domain: Utf16String::from_bytes_le(domain)?,
-        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
+        password: SecretBox::new(Box::new(Utf16Password::from_bytes_le(password.expose_secret())?)),
     }))
 }
 
@@ -933,7 +933,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
     // So, password data is a C string and we need to delete the NULL terminator.
     password.expose_secret_mut().pop();
     let password = str::from_utf8(password.expose_secret())?;
-    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str(password))));
+    auth_identity_buffers.password = SecretBox::new(Box::new(password.into()));
 
     Ok(CredentialsBuffers::AuthIdentity(auth_identity_buffers))
 }
@@ -1193,7 +1193,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
     // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
     // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
     // So, password data is a wide C string and we need to delete the NULL terminator.
-    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le_truncate(
+    auth_identity_buffers.password = SecretBox::new(Box::new(Utf16Password::from_bytes_le_truncate(
         password.expose_secret(),
     )?));
 
@@ -1351,9 +1351,13 @@ mod tests {
 
     use libc::c_void;
     use num_traits::ToPrimitive;
+    use secrecy::ExposeSecret;
     use sspi::ErrorKind;
 
-    use super::{SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity};
+    use super::{
+        SEC_WINNT_AUTH_IDENTITY_UNICODE, SecWinntAuthIdentityW, SspiEncodeStringsAsAuthIdentity, SspiFreeAuthIdentity,
+        auth_data_to_identity_buffers,
+    };
 
     fn get_user_credentials() -> ([u16; 5], [u16; 5], [u16; 7]) {
         // (user, pass, domain)
@@ -1393,6 +1397,28 @@ mod tests {
         let status = unsafe { SspiFreeAuthIdentity(auth_data) };
 
         assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn a_password_need_not_be_valid_text() {
+        let user = [0x75_u16];
+        let password = [0xDC00_u16, 0x41, 0xD800];
+        let auth_data = SecWinntAuthIdentityW {
+            user: user.as_ptr(),
+            user_length: 1,
+            domain: null(),
+            domain_length: 0,
+            password: password.as_ptr(),
+            password_length: 3,
+            flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+        };
+
+        // SAFETY: The lengths are those of the arrays, which outlive the call.
+        let credentials = unsafe { auth_data_to_identity_buffers("ntlm", (&raw const auth_data).cast(), &mut None) };
+
+        let credentials = credentials.unwrap();
+        let identity = credentials.as_auth_identity().unwrap();
+        assert_eq!(identity.password.expose_secret().as_slice(), password);
     }
 
     #[test]

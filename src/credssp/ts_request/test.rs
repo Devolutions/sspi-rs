@@ -529,7 +529,7 @@ fn assert_auth_identity_eq(expected: &CredentialsBuffers, actual: &CredentialsBu
     };
     assert_eq!(expected.user, actual.user);
     assert_eq!(expected.domain, actual.domain);
-    assert_eq!(expected.password.expose_secret().0, actual.password.expose_secret().0);
+    assert!(expected.password.expose_secret() == actual.password.expose_secret());
 }
 
 #[test]
@@ -676,8 +676,8 @@ fn smart_card_credentials() -> CredentialsBuffers {
         reader_name: "synthetic reader".into(),
         container_name: crate::NonEmpty::new("synthetic container".into()),
         csp_name: "synthetic provider".into(),
-        pin: SecretBox::new(Box::new(ZeroizedUtf16String("12345678".into()))),
-        private_key_pem: crate::NonEmpty::new(ZeroizedUtf16String(
+        pin: SecretBox::new(Box::new(crate::ZeroizedUtf16String("12345678".into()))),
+        private_key_pem: crate::NonEmpty::new(crate::ZeroizedUtf16String(
             format!("-----BEGIN PRIVATE KEY-----\n{SMART_CARD_PRIVATE_KEY_BODY}\n-----END PRIVATE KEY-----").into(),
         ))
         .map(|v| SecretBox::new(Box::new(v))),

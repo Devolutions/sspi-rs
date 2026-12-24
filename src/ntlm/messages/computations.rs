@@ -177,11 +177,14 @@ pub(super) fn compute_message_integrity_check(
 
 pub(super) fn compute_ntlm_v2_hash(identity: &AuthIdentityBuffers) -> crate::Result<[u8; HASH_SIZE]> {
     if !identity.is_empty() {
-        let password_bytes = identity.password.expose_secret().0.as_bytes_le();
-        let password_str = identity.password.expose_secret().0.to_string();
+        let password_bytes = identity.password.expose_secret().as_bytes_le();
+        let password_text = identity.password.expose_secret().to_text();
 
         // Check if the password field contains an NT hash with the prefix.
-        let hmac_key = if let Some(hash_hex) = password_str.strip_prefix(crate::ntlm::hash::NTLM_HASH_PREFIX) {
+        let hmac_key = if let Some(hash_hex) = password_text
+            .expose_secret()
+            .strip_prefix(crate::ntlm::hash::NTLM_HASH_PREFIX)
+        {
             let nt_hash: NtlmHash = hash_hex.parse().map_err(|e| match e {
                 NtlmHashError::StringLength => crate::Error::new(
                     crate::ErrorKind::InvalidToken,

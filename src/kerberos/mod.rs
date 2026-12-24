@@ -1247,7 +1247,7 @@ pub mod test_data {
     use super::{EncryptionParams, KdcCache, KerberosConfig, KerberosState};
     use crate::kerberos::ServerProperties;
     use crate::kerberos::config::KdcResolution;
-    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Utf16String, ZeroizedUtf16String};
+    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Utf16String};
 
     /// Layout of the U2U `mechToken` that a Windows SSPI initiator or FreeRDP sends, with example names.
     /// The `TGT-REQ` is for `TERMSRV/VM1.example.com` and has `server-realm [3]`.
@@ -1275,7 +1275,7 @@ pub mod test_data {
             auth_identity: Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
                 user: Utf16String::from_str("fake_user"),
                 domain: Utf16String::from_str("FAKE_DOMAIN"),
-                password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str("fake_password")))),
+                password: SecretBox::new(Box::new("fake_password".into())),
             })),
             encryption_params: EncryptionParams {
                 encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),

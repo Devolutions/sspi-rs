@@ -1152,8 +1152,9 @@ fn acquiring_same_user_with_different_password_does_not_replace_credentials_or_a
             .unwrap()
             .password
             .expose_secret()
-            .0,
-        Utf16String::from_str("badpass")
+            .to_text()
+            .expose_secret(),
+        "badpass"
     );
     assert_eq!(
         good_credentials
@@ -1162,8 +1163,9 @@ fn acquiring_same_user_with_different_password_does_not_replace_credentials_or_a
             .unwrap()
             .password
             .expose_secret()
-            .0,
-        Utf16String::from_str("goodpass")
+            .to_text()
+            .expose_secret(),
+        "goodpass"
     );
     assert_eq!(
         bad_credentials.attributes.workstation.as_deref(),

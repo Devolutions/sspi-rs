@@ -1,6 +1,6 @@
 use std::ops::Not;
 
-use secrecy::CloneableSecret;
+use secrecy::{CloneableSecret, SecretString};
 pub use widestring::error::Utf16Error;
 pub use widestring::{U16CStr, U16CString, Utf16Str, Utf16String};
 use zeroize::Zeroize;
@@ -216,6 +216,88 @@ impl AsRef<Utf16Str> for ZeroizedUtf16String {
 
 impl CloneableSecret for ZeroizedUtf16String {}
 
+/// A password in UTF-16 code units, which need not be valid text.
+///
+/// The password of a group managed service account is random ([MS-ADTS] 3.1.1.4.5.39), and nearly always has lone
+/// surrogates. Like Windows, NTLM hashes the code units as they are, and Kerberos derives the AES keys from
+/// [`to_text`](Self::to_text).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Utf16Password(Vec<u16>);
+
+impl Utf16Password {
+    /// The password in UTF-16LE, without a null at the end.
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if `bytes` has an odd number of elements.
+    pub fn from_bytes_le(bytes: impl AsRef<[u8]>) -> Result<Self, Error> {
+        Ok(Self(bytes_le_to_vec_u16(bytes)?))
+    }
+
+    /// Like [`Self::from_bytes_le`], up to the first null character.
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if `bytes` has an odd number of elements.
+    pub fn from_bytes_le_truncate(bytes: impl AsRef<[u8]>) -> Result<Self, Error> {
+        let bytes = bytes.as_ref();
+        let end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]);
+
+        Self::from_bytes_le(end.map_or(bytes, |units| &bytes[..units * 2]))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The code units.
+    pub fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+
+    /// The code units as bytes, assuming the little endianness.
+    pub fn as_bytes_le(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.0)
+    }
+
+    /// The password as text, with U+FFFD in the place of each lone surrogate, as Windows converts it for the AES keys
+    /// of Kerberos.
+    pub fn to_text(&self) -> SecretString {
+        let chars = || char::decode_utf16(self.0.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+
+        // The exact capacity, so that no copy stays behind in memory.
+        let mut text = String::with_capacity(chars().map(char::len_utf8).sum());
+        text.extend(chars());
+
+        text.into()
+    }
+}
+
+impl From<&str> for Utf16Password {
+    fn from(password: &str) -> Self {
+        let mut units = Vec::with_capacity(password.encode_utf16().count());
+        units.extend(password.encode_utf16());
+
+        Self(units)
+    }
+}
+
+impl From<Utf16String> for Utf16Password {
+    fn from(password: Utf16String) -> Self {
+        Self(password.into_vec())
+    }
+}
+
+impl Zeroize for Utf16Password {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl CloneableSecret for Utf16Password {}
+
 #[derive(Zeroize, Clone, Eq, PartialEq, Default, Debug)]
 pub struct NonEmpty<T: AsRef<Utf16Str>>(T);
 
@@ -240,10 +322,40 @@ impl<T: AsRef<Utf16Str>> AsRef<T> for NonEmpty<T> {
 #[cfg(test)]
 mod tests {
 
+    use secrecy::ExposeSecret;
     use widestring::U16CString;
 
-    use super::{Utf16String, Utf16StringExt};
+    use super::{Utf16Password, Utf16String, Utf16StringExt};
     use crate::{ErrorKind, NonEmpty, U16CStringExt};
+
+    #[test]
+    fn password_with_lone_surrogates() {
+        let units = [0xDC00, 0x41, 0xD800, 0xD83D, 0xDE00, 0x1, 0xD8FF];
+        let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+
+        let password = Utf16Password::from_bytes_le(&bytes).unwrap();
+
+        assert_eq!(password.as_slice(), units);
+        assert_eq!(password.as_bytes_le(), bytes);
+        assert_eq!(
+            password.to_text().expose_secret(),
+            "\u{FFFD}A\u{FFFD}\u{1F600}\u{1}\u{FFFD}"
+        );
+        assert!(Utf16Password::from_bytes_le([0x41]).is_err());
+    }
+
+    #[test]
+    fn password_ends_at_the_first_null_character() {
+        // The null bytes in the middle are halves of two characters.
+        let password = Utf16Password::from_bytes_le_truncate([0x41, 0, 0, 0x42, 0, 0, 0x43, 0]).unwrap();
+        assert_eq!(password.as_slice(), [0x41, 0x4200]);
+
+        assert!(Utf16Password::from_bytes_le_truncate([0, 0]).unwrap().is_empty());
+        assert_eq!(
+            Utf16Password::from_bytes_le_truncate([0x41, 0]).unwrap().as_slice(),
+            [0x41]
+        );
+    }
 
     #[test]
     fn utf16_from_bytes_le_lone_byte() {

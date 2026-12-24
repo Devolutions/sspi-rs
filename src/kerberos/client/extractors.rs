@@ -612,9 +612,11 @@ pub(crate) mod as_rep_regressions {
         EncryptedData, EncryptionKey, EtypeInfo2Entry, KerberosFlags, KerberosTime, LastReq, Microseconds, TicketInner,
     };
     use picky_krb::messages::{KdcRep, KrbErrorInner};
+    use secrecy::SecretBox;
     use time::OffsetDateTime;
 
     use super::*;
+    use crate::{AuthIdentityBuffers, CredentialsBuffers, Utf16Password};
 
     const SESSION_KEY: [u8; 32] = [0x3d; 32];
     const PASSWORD: &str = "Correct horse battery staple!";
@@ -656,6 +658,37 @@ pub(crate) mod as_rep_regressions {
         KerberosTime::from(GeneralizedTime::from(
             OffsetDateTime::from_unix_timestamp(seconds).unwrap(),
         ))
+    }
+
+    // oracle: `HashPassword` of the encryption systems of cryptdll.dll, on Windows 11
+    #[test]
+    fn password_key_of_a_password_with_lone_surrogates() {
+        let units = [
+            0xDC00_u16, 0x41, 0xD800, 0x42, 0xDFFF, 0xD801, 0xD83D, 0xDE00, 0xFFFE, 0xFFFF, 0xFDD0, 0x1, 0xE000, 0xD8FF,
+        ];
+        let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut identity = AuthIdentityBuffers::from_utf8("gmsa$", "EXAMPLE.COM", "");
+        identity.password = SecretBox::new(Box::new(Utf16Password::from_bytes_le(bytes).unwrap()));
+        let password = CredentialsBuffers::AuthIdentity(identity).extract_password();
+
+        for (suite, expected) in [
+            (
+                CipherSuite::Aes256CtsHmacSha196,
+                "883fbaf8e21762544a3a3657a5b1a3b09c2e3dd3bce2904926e5623edf03fca5",
+            ),
+            (CipherSuite::Aes128CtsHmacSha196, "e5cef543a22f9314912a110b55443777"),
+        ] {
+            let params = EncryptionParams {
+                encryption_type: Some(suite),
+                ..EncryptionParams::default_for_client()
+            };
+            let key = password_key(password.expose_secret(), "EXAMPLE.COMhostgmsa.example.com", &params).unwrap();
+
+            assert_eq!(
+                key.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                expected
+            );
+        }
     }
 
     fn encrypted_as_rep(tag: u8, salt: &str) -> (AsRep, Vec<u8>) {

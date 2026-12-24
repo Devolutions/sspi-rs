@@ -10,8 +10,9 @@ use crate::negotiate::generators::{
     generate_final_neg_token_targ, generate_mech_type_list, generate_neg_token_init, generate_neg_token_targ_1,
 };
 use crate::{
-    AuthIdentity, BufferType, ClientRequestFlags, ClientResponseFlags, CredentialsBuffers, Error, ErrorKind,
-    InitializeSecurityContextResult, Negotiate, NegotiatedProtocol, Result, SecurityBuffer, SecurityStatus, SspiImpl,
+    AuthIdentity, AuthIdentityBuffers, BufferType, ClientRequestFlags, ClientResponseFlags, CredentialsBuffers, Error,
+    ErrorKind, InitializeSecurityContextResult, Negotiate, NegotiatedProtocol, Result, SecurityBuffer, SecurityStatus,
+    SspiImpl,
 };
 
 /// If the Kerberos context returns an Error, then we check for `error_type` and see if we can fallback to NTLM.
@@ -52,6 +53,7 @@ pub(crate) async fn initialize_security_context<'a>(
     }
 
     if let Some(Some(CredentialsBuffers::AuthIdentity(identity))) = builder.credentials_handle {
+        let password = identity.password.clone();
         let auth_identity =
             AuthIdentity::try_from(&*identity).map_err(|e| Error::new(ErrorKind::InvalidParameter, e))?;
         let account_name = auth_identity.username.account_name();
@@ -59,7 +61,11 @@ pub(crate) async fn initialize_security_context<'a>(
         // as a best-effort realm/Azure-AD hint for protocol negotiation, not as an identity.
         let domain_name = get_client_principal_name(&auth_identity.username).realm_domain;
         negotiate.negotiate_protocol(account_name, domain_name)?;
-        negotiate.auth_identity = Some(CredentialsBuffers::AuthIdentity(auth_identity.into()));
+        negotiate.auth_identity = Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
+            // `AuthIdentity` has the password as text, and NTLM needs its code units.
+            password,
+            ..auth_identity.into()
+        }));
     }
 
     #[cfg(feature = "scard")]
