@@ -244,7 +244,7 @@ fn credssp_server_refuses_a_client_of_a_version_without_a_nonce(#[case] version:
     assert_eq!(error.error.error_type, ErrorKind::UnsupportedFunction);
     let answer = error.ts_request.expect("the client must be told");
     assert_eq!(answer.version, 6);
-    assert!(answer.error_code.is_some());
+    assert_eq!(answer.error_code.unwrap().0, 0xc000_00bb, "STATUS_NOT_SUPPORTED");
 }
 
 // oracle: MS-CSSP §3.1.5: the server compares the hash with that of its own key, and stops if they differ
@@ -277,6 +277,34 @@ fn credssp_server_refuses_a_client_that_saw_another_public_key() {
 
     assert_eq!(error.error.error_type, ErrorKind::MessageAltered);
     assert_eq!(error.error.description, "could not verify a public key hash");
+}
+
+// oracle: MS-CSSP §3.1.5 and MS-ERREF §2.3.1: the client gets `STATUS_LOGON_FAILURE` for a wrong password
+#[test]
+fn credssp_server_tells_the_client_that_the_logon_failed() {
+    let identity = ntlm_identity();
+    let mut other = identity.clone();
+    other.password = SecretString::from("another password");
+    let (client, _) = ntlm_pair_of_version(&other, 6);
+    let (_, server) = ntlm_pair_of_version(&identity, 6);
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+    let mut network = NetworkClientMock { kdc: KdcMock::empty() };
+    let mut answer = TsRequest::default();
+    let refusal = loop {
+        let ClientState::ReplyNeeded(request) = client.process(answer).resolve_with_client(&mut network).unwrap()
+        else {
+            panic!("the client must not finish before the server sends its hash")
+        };
+        answer = match server.process(request).resolve_with_client(&mut network) {
+            Ok(ServerState::ReplyNeeded(answer)) => answer,
+            Ok(ServerState::Finished(_)) => panic!("the server must not finish"),
+            Err(error) => break *error.ts_request.expect("the client must be told"),
+        };
+    };
+
+    let error = client.process(refusal).resolve_with_client(&mut network).unwrap_err();
+
+    assert_eq!(error.nstatus.unwrap().0, 0xc000_006d);
 }
 
 #[test]

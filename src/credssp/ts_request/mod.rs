@@ -534,6 +534,7 @@ impl NStatusCode {
     pub const PASSWORD_EXPIRED: Self = Self(0xc000_0071);
     pub const ACCOUNT_DISABLED: Self = Self(0xc000_0072);
     pub const IO_TIMEOUT: Self = Self(0xc000_00b5);
+    pub const NOT_SUPPORTED: Self = Self(0xc000_00bb);
     pub const NOT_LOGON_PROCESS: Self = Self(0xc000_00ed);
     pub const LOGON_SESSION_EXISTS: Self = Self(0xc000_00ee);
     pub const BAD_LOGON_SESSION_STATE: Self = Self(0xc000_0104);
@@ -580,6 +581,7 @@ impl NStatusCode {
             Self::PASSWORD_EXPIRED => "STATUS_PASSWORD_EXPIRED",
             Self::ACCOUNT_DISABLED => "STATUS_ACCOUNT_DISABLED",
             Self::IO_TIMEOUT => "STATUS_IO_TIMEOUT",
+            Self::NOT_SUPPORTED => "STATUS_NOT_SUPPORTED",
             Self::NOT_LOGON_PROCESS => "STATUS_NOT_LOGON_PROCESS",
             Self::LOGON_SESSION_EXISTS => "STATUS_LOGON_SESSION_EXISTS",
             Self::BAD_LOGON_SESSION_STATE => "STATUS_BAD_LOGON_SESSION_STATE",

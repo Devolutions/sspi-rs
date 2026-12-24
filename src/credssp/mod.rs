@@ -1600,21 +1600,39 @@ fn public_key_hash(
     ))
 }
 
-fn construct_error(e: &Error) -> NStatusCode {
-    #[expect(
-        clippy::as_conversions,
-        reason = "enum repr cast for error_type to i64, then truncating cast to u32 for NTSTATUS code construction"
-    )]
-    let code = ((e.error_type as i64 & 0x0000_FFFF) | (0x7 << 16) | 0xC000_0000) as u32;
-    NStatusCode(code)
+/// Returns the code that tells the client why the server refuses it.
+///
+/// [Processing Events and Sequencing Rules](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/385a7489-d46b-464c-b224-f7340e308a5c)
+///
+/// The client learns no more than that the logon failed, unless it can do something about the reason.
+fn construct_error(error: &Error) -> NStatusCode {
+    match error.error_type {
+        ErrorKind::UnsupportedFunction => NStatusCode::NOT_SUPPORTED,
+        ErrorKind::NoAuthenticatingAuthority => NStatusCode::NO_LOGON_SERVERS,
+        ErrorKind::TimeSkew => NStatusCode::TIME_DIFFERENCE_AT_DC,
+        _ => NStatusCode::LOGON_FAILURE,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use static_assertions::assert_impl_one;
 
-    use super::{CredSspClient, CredSspContext, SspiContext};
-    use crate::{ErrorKind, Ntlm};
+    use super::{CredSspClient, CredSspContext, SspiContext, construct_error};
+    use crate::{Error, ErrorKind, Ntlm};
+
+    // oracle: MS-CSSP §3.1.5 (`STATUS_NOT_SUPPORTED` for the version), and the values of MS-ERREF §2.3.1
+    #[rstest::rstest]
+    #[case::version(ErrorKind::UnsupportedFunction, 0xc000_00bb)]
+    #[case::no_domain_controller(ErrorKind::NoAuthenticatingAuthority, 0xc000_005e)]
+    #[case::clocks(ErrorKind::TimeSkew, 0xc000_0133)]
+    #[case::denied(ErrorKind::LogonDenied, 0xc000_006d)]
+    #[case::unknown_user(ErrorKind::NoCredentials, 0xc000_006d)]
+    #[case::altered(ErrorKind::MessageAltered, 0xc000_006d)]
+    #[case::internal(ErrorKind::InternalError, 0xc000_006d)]
+    fn a_refusal_has_an_ntstatus(#[case] error_type: ErrorKind, #[case] expected: u32) {
+        assert_eq!(construct_error(&Error::new(error_type, "")).0, expected);
+    }
 
     #[test]
     fn a_short_encrypted_message_is_an_error() {
