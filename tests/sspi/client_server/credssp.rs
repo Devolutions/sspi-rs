@@ -2551,7 +2551,7 @@ mod sspi_exchange {
             picky_asn1_der::from_bytes(&encoded.credentials.0.0).unwrap();
         assert_eq!(password.domain_name.0.0, expected.domain.to_bytes_le());
         assert_eq!(password.user_name.0.0, expected.user.to_bytes_le());
-        assert_eq!(password.password.0.0, expected.password.expose_secret().0.to_bytes_le());
+        assert_eq!(password.password.0.0, expected.password.expose_secret().as_bytes_le());
         assert!(exchange.peer.binding_verified);
         // Kerberos clears unsupported GSS ticket delegation; CredSSP delegates the password above.
         assert_eq!(exchange.peer.gss_flags, Some(0x02));
@@ -2584,7 +2584,7 @@ mod sspi_exchange {
                     picky_asn1_der::from_bytes(&encoded.credentials.0.0).unwrap();
                 assert_eq!(password.domain_name.0.0, expected.domain.to_bytes_le());
                 assert_eq!(password.user_name.0.0, expected.user.to_bytes_le());
-                assert_eq!(password.password.0.0, expected.password.expose_secret().0.to_bytes_le());
+                assert_eq!(password.password.0.0, expected.password.expose_secret().as_bytes_le());
             }
             assert!(exchange.requests.lock().unwrap().is_empty());
             assert_eq!(
