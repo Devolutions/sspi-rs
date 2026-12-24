@@ -28,13 +28,17 @@ const TLS_APPLICATION_DATA_CONTENT_TYPE: u8 = 0x17;
 // The CredSSP server does not request the client's X.509 certificate (thus far, the client is anonymous).
 // Also, the CredSSP Protocol does not require the client to have a commonly trusted certification authority root with the CredSSP server.
 //
-// This configuration just accepts any certificate
+// This configuration accepts any certificate, and requires the server to have the key of the one that it shows.
+// The CredSSP exchange then authenticates that key.
 pub(super) mod danger {
+    use std::sync::Arc;
+
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
     use rustls::{DigitallySignedStruct, Error, SignatureScheme, pki_types};
 
     #[derive(Debug)]
-    pub(crate) struct NoCertificateVerification;
+    pub(crate) struct NoCertificateVerification(pub(crate) Arc<CryptoProvider>);
 
     impl ServerCertVerifier for NoCertificateVerification {
         fn verify_server_cert(
@@ -50,38 +54,34 @@ pub(super) mod danger {
 
         fn verify_tls12_signature(
             &self,
-            _: &[u8],
-            _: &pki_types::CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
+            verify_tls12_signature(
+                message,
+                certificate,
+                signature,
+                &self.0.signature_verification_algorithms,
+            )
         }
 
         fn verify_tls13_signature(
             &self,
-            _: &[u8],
-            _: &pki_types::CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
+            verify_tls13_signature(
+                message,
+                certificate,
+                signature,
+                &self.0.signature_verification_algorithms,
+            )
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA1,
-                SignatureScheme::ECDSA_SHA1_Legacy,
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA384,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::RSA_PKCS1_SHA512,
-                SignatureScheme::ECDSA_NISTP521_SHA512,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::RSA_PSS_SHA512,
-                SignatureScheme::ED25519,
-                SignatureScheme::ED448,
-            ]
+            self.0.signature_verification_algorithms.supported_schemes()
         }
     }
 }

@@ -8,6 +8,7 @@ use picky_asn1_x509::Certificate;
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
 use rustls::client::ClientConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConnection, Connection};
 
 use self::tls_connection::{TlsConnection, danger};
@@ -550,10 +551,13 @@ impl SspiCredSsp {
                             )
                         })?)?;
 
+                    let crypto_provider = Arc::clone(CryptoProvider::get_default().ok_or_else(|| {
+                        Error::new(ErrorKind::InternalError, "the TLS crypto provider is not installed")
+                    })?);
                     // The keys of the session never leave it: `key_log` stays the default one, which drops them.
                     let client_config = ClientConfig::builder()
                         .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification))
+                        .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification(crypto_provider)))
                         .with_no_client_auth();
 
                     let config = Arc::new(client_config);

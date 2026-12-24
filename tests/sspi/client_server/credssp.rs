@@ -1845,7 +1845,8 @@ mod sspi_exchange {
 
     use super::*;
 
-    static TLS_CONFIG: LazyLock<(Arc<rustls::ServerConfig>, Vec<u8>)> = LazyLock::new(|| {
+    /// The certificate of the server, and its key in PKCS #8.
+    static TLS_CERTIFICATE: LazyLock<(Vec<u8>, Vec<u8>)> = LazyLock::new(|| {
         // This key and certificate exist only in memory for these tests.
         let key = PrivateKey::generate_rsa(2048).unwrap();
         let cert = CertificateBuilder::new()
@@ -1854,8 +1855,13 @@ mod sspi_exchange {
             .signature_hash_type(SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256))
             .build()
             .unwrap();
-        let der = cert.to_der().unwrap();
-        let cert: picky_asn1_x509::Certificate = picky_asn1_der::from_bytes(&der).unwrap();
+
+        (cert.to_der().unwrap(), key.to_pkcs8().unwrap())
+    });
+
+    static TLS_CONFIG: LazyLock<(Arc<rustls::ServerConfig>, Vec<u8>)> = LazyLock::new(|| {
+        let (der, key) = &*TLS_CERTIFICATE;
+        let cert: picky_asn1_x509::Certificate = picky_asn1_der::from_bytes(der).unwrap();
         let picky_asn1_x509::PublicKey::Rsa(public_key) =
             cert.tbs_certificate.subject_public_key_info.subject_public_key
         else {
@@ -1865,8 +1871,8 @@ mod sspi_exchange {
         let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(der)],
-                PrivatePkcs8KeyDer::from(key.to_pkcs8().unwrap()).into(),
+                vec![CertificateDer::from(der.clone())],
+                PrivatePkcs8KeyDer::from(key.clone()).into(),
             )
             .unwrap();
         (Arc::new(config), public_key)
@@ -2057,6 +2063,51 @@ mod sspi_exchange {
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         assert!(!was_written);
+    }
+
+    /// The configuration of a server that shows the certificate of [`TLS_CONFIG`] and signs with another key.
+    fn config_with_another_key(version: &'static rustls::SupportedProtocolVersion) -> rustls::ServerConfig {
+        #[derive(Debug)]
+        struct Resolver(Arc<rustls::sign::CertifiedKey>);
+
+        impl rustls::server::ResolvesServerCert for Resolver {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let key = PrivateKey::generate_rsa(2048).unwrap();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let key = provider
+            .key_provider
+            .load_private_key(PrivatePkcs8KeyDer::from(key.to_pkcs8().unwrap()).into())
+            .unwrap();
+        let resolver = Resolver(Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(TLS_CERTIFICATE.0.clone())],
+            key,
+        )));
+
+        rustls::ServerConfig::builder_with_protocol_versions(&[version])
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver))
+    }
+
+    // oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3: the server signs the handshake with the key of its certificate
+    #[rstest]
+    #[case::tls_1_2(&rustls::version::TLS12)]
+    #[case::tls_1_3(&rustls::version::TLS13)]
+    fn credssp_sspi_refuses_a_server_without_the_key_of_its_certificate(
+        #[case] version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let mut exchange = Exchange::new(CredSspMode::WithCredentials, true);
+        exchange.tls = rustls::ServerConnection::new(Arc::new(config_with_another_key(version))).unwrap();
+        exchange.step(false).unwrap();
+
+        let (result, _) = exchange.initialize(Some(TARGET_NAME), ClientRequestFlags::empty());
+
+        let error = result.unwrap_err();
+        assert_eq!(error.error_type, ErrorKind::EncryptFailure);
+        assert!(error.description.contains("BadSignature"), "{error}");
     }
 
     // oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on
