@@ -498,6 +498,30 @@ fn ntlm_encode_with_error_code() {
     assert_eq!(buffer.as_slice(), expected_buffer.as_ref());
 }
 
+// oracle: MS-CSSP §3.1.5: a server tells its error to a client of version 3 or greater. The bytes are encoded by hand
+// from the ASN.1 of §2.2.1.
+#[test]
+fn encode_error_code_in_version_5() {
+    const EXPECTED: [u8; 15] = [
+        0x30, 0x0d, 0xa0, 0x03, 0x02, 0x01, 0x05, 0xa4, 0x06, 0x02, 0x04, 0xc0, 0x00, 0x00, 0x6d,
+    ];
+    let ts_request = TsRequest {
+        version: 5,
+        error_code: Some(NStatusCode::LOGON_FAILURE),
+        ..Default::default()
+    };
+
+    let mut buffer = Vec::new();
+    ts_request.encode_ts_request(&mut buffer).unwrap();
+
+    assert_eq!(buffer, EXPECTED);
+    assert_eq!(usize::from(ts_request.buffer_len().unwrap()), EXPECTED.len());
+    assert_eq!(
+        TsRequest::from_buffer(&buffer).unwrap().error_code,
+        Some(NStatusCode::LOGON_FAILURE)
+    );
+}
+
 fn assert_auth_identity_eq(expected: &CredentialsBuffers, actual: &CredentialsBuffers) {
     let (CredentialsBuffers::AuthIdentity(expected), CredentialsBuffers::AuthIdentity(actual)) = (expected, actual)
     else {

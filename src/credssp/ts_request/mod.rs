@@ -480,7 +480,7 @@ fn get_nego_tokens_len(nego_tokens: &Option<Vec<u8>>) -> io::Result<u16> {
 
 fn get_error_code_len(version: u32, error_code: impl Into<Option<NStatusCode>>) -> (u16, u16) {
     match error_code.into() {
-        Some(error_code) if version >= 3 && version != 5 => {
+        Some(error_code) if version >= 3 => {
             let len = ber::sizeof_integer(error_code.0);
             let context_len = ber::sizeof_contextual_tag(len);
 
