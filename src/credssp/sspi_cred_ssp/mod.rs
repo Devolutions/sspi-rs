@@ -192,25 +192,39 @@ impl SspiCredSsp {
     /// Decrypts and checks the TsRequest of the server.
     ///
     /// The result has the version of the client, which answers in it.
-    fn receive_ts_request(&mut self, input: &mut [SecurityBuffer]) -> Result<TsRequest> {
+    /// It is `None` if the input has only messages of TLS itself.
+    fn receive_ts_request(&mut self, input: &mut [SecurityBuffer]) -> Result<Option<TsRequest>> {
         let encrypted_ts_request = SecurityBuffer::find_buffer_mut(input, BufferType::Token)?;
-        let DecryptionResult::Success(DecryptionResultBuffers {
-            header: _,
-            decrypted: raw_ts_request,
-            extra: _,
-        }) = self
+        let raw_ts_request = self
             .tls_connection_mut()?
-            .decrypt_tls(&mut encrypted_ts_request.buffer)?
-        else {
-            return Err(Error::new(ErrorKind::IncompleteMessage, "Input token is too short"));
-        };
+            .decrypt_all(&mut encrypted_ts_request.buffer)?;
+        if raw_ts_request.is_empty() {
+            return Ok(None);
+        }
 
-        let mut ts_request = TsRequest::from_buffer(raw_ts_request)?;
+        let mut ts_request = TsRequest::from_buffer(&raw_ts_request)?;
         ts_request.check_error()?;
         self.cred_ssp_context.check_peer_version(ts_request.version)?;
         ts_request.version = TS_REQUEST_VERSION;
 
-        Ok(ts_request)
+        Ok(Some(ts_request))
+    }
+
+    /// Asks the caller for more input, after an input with only messages of TLS itself.
+    ///
+    /// The output is empty, unless TLS has an answer to them.
+    fn wait_for_ts_request(
+        &mut self,
+        builder: &mut builders::FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
+    ) -> Result<InitializeSecurityContextResult> {
+        let output_token = SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
+        output_token.buffer = self.tls_connection_mut()?.take_output()?;
+
+        Ok(InitializeSecurityContextResult {
+            status: SecurityStatus::ContinueNeeded,
+            flags: ClientResponseFlags::empty(),
+            expiry: None,
+        })
     }
 
     fn tls_connection_mut(&mut self) -> Result<&mut TlsConnection> {
@@ -566,29 +580,35 @@ impl SspiCredSsp {
                     .and_then(|buffers| SecurityBuffer::find_buffer_mut(buffers, BufferType::Token).ok())
                     .map(|sec_buffer| sec_buffer.buffer.as_slice())
                     .unwrap_or_default();
-                let (bytes_written, tls_buffer) = self.tls_connection_mut()?.process_tls_packets(input_token)?;
+                let tls_connection = self.tls_connection_mut()?;
+                tls_connection.process_handshake(input_token)?;
 
-                if bytes_written == 0 {
+                if !tls_connection.is_handshaking() {
                     self.state = CredSspState::NegoToken;
 
                     // delete the previous TLS message
                     builder.input = None;
 
+                    // In TLS 1.3 the client has the last word in the handshake, and the server then waits for the
+                    // first TsRequest. So the output has both.
                     return self.initialize_security_context_impl(yield_point, builder).await;
                 }
 
                 let output_token = SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
-                output_token.buffer = tls_buffer;
+                output_token.buffer = self.tls_connection_mut()?.take_output()?;
 
                 SecurityStatus::ContinueNeeded
             }
             CredSspState::NegoToken => {
                 // The client sends the first TsRequest, so there is no input at that point.
-                let mut ts_request = builder
+                let ts_request = builder
                     .input
                     .as_mut()
                     .map(|input| self.receive_ts_request(input))
-                    .unwrap_or_else(|| Ok(TsRequest::default()))?;
+                    .unwrap_or_else(|| Ok(Some(TsRequest::default())))?;
+                let Some(mut ts_request) = ts_request else {
+                    return self.wait_for_ts_request(builder);
+                };
 
                 let mut input_token = vec![SecurityBuffer::new(
                     ts_request.nego_tokens.take().unwrap_or_default(),
@@ -649,11 +669,14 @@ impl SspiCredSsp {
                 SecurityStatus::ContinueNeeded
             }
             CredSspState::AuthInfo => {
-                let mut ts_request = builder
+                let ts_request = builder
                     .input
                     .as_mut()
                     .map(|input| self.receive_ts_request(input))
-                    .unwrap_or_else(|| Ok(TsRequest::default()))?;
+                    .unwrap_or_else(|| Ok(Some(TsRequest::default())))?;
+                let Some(mut ts_request) = ts_request else {
+                    return self.wait_for_ts_request(builder);
+                };
 
                 ts_request.nego_tokens = None;
 

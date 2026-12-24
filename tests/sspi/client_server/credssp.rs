@@ -1839,8 +1839,8 @@ mod sspi_exchange {
     use sspi::credssp::SspiContext;
     use sspi::credssp::sspi_cred_ssp::SspiCredSsp;
     use sspi::{
-        BufferType, ClientRequestFlags, DataRepresentation, SecurityBuffer, SecurityStatus, Sspi as _, SspiEx as _,
-        Utf16StringExt as _,
+        BufferType, ClientRequestFlags, DataRepresentation, SecurityBuffer, SecurityBufferRef, SecurityStatus,
+        Sspi as _, SspiEx as _, Utf16StringExt as _,
     };
 
     use super::*;
@@ -1895,6 +1895,8 @@ mod sspi_exchange {
         final_output: bool,
         /// The version that the server announces.
         server_version: u32,
+        /// Whether the messages that TLS adds after its handshake reach the client alone, and not with a reply.
+        sends_tickets_alone: bool,
     }
 
     impl Exchange {
@@ -1961,6 +1963,7 @@ mod sspi_exchange {
                 input: Vec::new(),
                 final_output: false,
                 server_version: 6,
+                sends_tickets_alone: false,
             }
         }
 
@@ -1998,11 +2001,21 @@ mod sspi_exchange {
             let status = result?;
             self.final_output = status == SecurityStatus::Ok;
             self.input.clear();
+            let was_handshaking = self.tls.is_handshaking();
             let mut output = output.as_slice();
             let mut state = self.tls.process_new_packets().unwrap();
             while !output.is_empty() {
                 self.tls.read_tls(&mut output).unwrap();
                 state = self.tls.process_new_packets().unwrap();
+            }
+            if self.sends_tickets_alone && was_handshaking && !self.tls.is_handshaking() {
+                self.tls.write_tls(&mut self.input).unwrap();
+                assert!(!self.input.is_empty());
+                let (result, output) =
+                    self.initialize((!omit_target).then_some(target.as_str()), ClientRequestFlags::empty());
+                assert_eq!(result?, SecurityStatus::ContinueNeeded);
+                assert!(output.is_empty());
+                self.input.clear();
             }
             if state.plaintext_bytes_to_read() != 0 {
                 let mut plaintext = vec![0; state.plaintext_bytes_to_read()];
@@ -2142,20 +2155,94 @@ mod sspi_exchange {
             exchange.peer.public_key = public_key_info[public_key_info.len() - POINT_LEN..].to_vec();
             exchange
         }
+
+        /// Decrypts one message of the server, as a caller of the finished context does.
+        fn decrypt(&mut self, message: &mut [u8]) -> sspi::Result<Vec<u8>> {
+            let mut buffers = [
+                SecurityBufferRef::data_buf(message),
+                SecurityBufferRef::extra_buf(&mut []),
+                SecurityBufferRef::extra_buf(&mut []),
+                SecurityBufferRef::extra_buf(&mut []),
+            ];
+            self.client.decrypt_message(&mut buffers)?;
+            assert_eq!(buffers[0].buffer_type(), BufferType::StreamHeader);
+            Ok(buffers[1].data().to_vec())
+        }
     }
 
     // oracle: MS-CSSP §3.1.5: the key is the `subjectPublicKey` without the tag and the length of its ASN.1 encoding
+    // oracle: RFC 8446 §2: the client ends the handshake of TLS 1.3, and may send its data right after that
     #[rstest]
-    #[case::tls_1_2(&rustls::version::TLS12)]
-    #[case::tls_1_3(&rustls::version::TLS13)]
+    #[case::tls_1_2(&rustls::version::TLS12, false)]
+    #[case::tls_1_3(&rustls::version::TLS13, false)]
+    #[case::tls_1_3_with_tickets_alone(&rustls::version::TLS13, true)]
     fn credssp_sspi_authenticates_to_a_server_with_an_ec_key(
         #[case] version: &'static rustls::SupportedProtocolVersion,
+        #[case] sends_tickets_alone: bool,
     ) {
         let mut exchange = Exchange::with_ec_server(version, 1);
+        exchange.sends_tickets_alone = sends_tickets_alone;
 
         exchange.finish(false);
 
         assert!(exchange.peer.binding_verified);
+    }
+
+    #[rstest]
+    #[case::tls_1_2(&rustls::version::TLS12)]
+    #[case::tls_1_3(&rustls::version::TLS13)]
+    fn credssp_sspi_reads_a_long_chain_of_certificates(#[case] version: &'static rustls::SupportedProtocolVersion) {
+        let mut exchange = Exchange::with_ec_server(version, 30);
+
+        exchange.finish(false);
+
+        assert!(exchange.peer.binding_verified);
+    }
+
+    // oracle: RFC 8446 §5.2 and RFC 5288 §3: a record of TLS 1.2 with AES-GCM has 8 bytes of a nonce, one of TLS 1.3 none
+    #[rstest]
+    #[case::tls_1_2(&rustls::version::TLS12, 13)]
+    #[case::tls_1_3(&rustls::version::TLS13, 5)]
+    fn credssp_sspi_protects_the_messages_after_the_logon(
+        #[case] version: &'static rustls::SupportedProtocolVersion,
+        #[case] header_len: usize,
+    ) {
+        let mut exchange = Exchange::with_ec_server(version, 1);
+        exchange.finish(false);
+
+        let mut message = Vec::new();
+        for text in [b"first".as_slice(), b"second"] {
+            exchange.tls.writer().write_all(text).unwrap();
+            exchange.tls.write_tls(&mut message).unwrap();
+        }
+        let mut buffers = [
+            SecurityBufferRef::data_buf(&mut message),
+            SecurityBufferRef::extra_buf(&mut []),
+            SecurityBufferRef::extra_buf(&mut []),
+            SecurityBufferRef::extra_buf(&mut []),
+        ];
+        exchange.client.decrypt_message(&mut buffers).unwrap();
+        assert_eq!(buffers[0].data().len(), header_len);
+        assert_eq!(buffers[1].data(), b"first");
+        let mut second = buffers[3].data().to_vec();
+        assert_eq!(exchange.decrypt(&mut second).unwrap(), b"second");
+    }
+
+    // oracle: RFC 8446 §6.1: data after `close_notify` is ignored
+    #[test]
+    fn credssp_sspi_refuses_data_after_the_end_of_the_session() {
+        let mut exchange = Exchange::with_ec_server(&rustls::version::TLS13, 1);
+        exchange.finish(false);
+
+        let mut message = Vec::new();
+        exchange.tls.send_close_notify();
+        exchange.tls.write_tls(&mut message).unwrap();
+        let mut more = message.clone();
+        assert!(exchange.decrypt(&mut message).unwrap().is_empty());
+        assert_eq!(
+            exchange.decrypt(&mut more).unwrap_err().error_type,
+            ErrorKind::ContextExpired
+        );
     }
 
     // oracle: MS-CSSP §3.1.5: `pubKeyAuth` is the hash of the nonce and the key from version 5 on

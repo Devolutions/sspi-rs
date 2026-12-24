@@ -16,6 +16,9 @@ pub(super) const TLS_PACKET_HEADER_LEN: u8 = 1 /* ContentType */ + 2 /* Protocol
 // https://datatracker.ietf.org/doc/html/rfc6101#page-14
 //
 // ...Sequence numbers are of type uint64 and may not exceed 2^64-1.
+//
+// Only the versions before TLS 1.3 send it.
+// In TLS 1.3 the encrypted data follows the header: https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2
 const TLS_PACKET_SEQUENCE_NUMBER_LEN: usize = size_of::<u64>();
 
 // The Secure Sockets Layer (SSL) Protocol Version 3.0
@@ -156,13 +159,83 @@ impl TlsConnection {
     pub(super) fn encrypt_tls(&mut self, plain_data: &[u8]) -> Result<Vec<u8>> {
         match self {
             TlsConnection::Rustls(tls_connection) => {
-                let mut writer = tls_connection.writer();
-                let _bytes_written = writer.write(plain_data)?;
+                tls_connection.writer().write_all(plain_data)?;
 
+                self.take_output()
+            }
+        }
+    }
+
+    /// Returns the TLS packets that wait to be sent.
+    pub(super) fn take_output(&mut self) -> Result<Vec<u8>> {
+        match self {
+            TlsConnection::Rustls(tls_connection) => {
                 let mut tls_buffer = Vec::new();
-                let _bytes_written = tls_connection.write_tls(&mut tls_buffer)?;
+                while tls_connection.wants_write() {
+                    tls_connection.write_tls(&mut tls_buffer)?;
+                }
 
                 Ok(tls_buffer)
+            }
+        }
+    }
+
+    pub(super) fn is_handshaking(&self) -> bool {
+        match self {
+            TlsConnection::Rustls(tls_connection) => tls_connection.is_handshaking(),
+        }
+    }
+
+    /// Reads whole TLS packets, and returns the data that they protect.
+    ///
+    /// The data is empty if the packets are messages of TLS itself.
+    /// `error_kind` is the kind of the error if TLS refuses a packet.
+    fn read_packets(connection: &mut Connection, mut packets: &[u8], error_kind: ErrorKind) -> Result<Vec<u8>> {
+        let mut plain_data = Vec::new();
+
+        while !packets.is_empty() {
+            // One call reads only a part of a long input, and nothing once the peer has closed the session.
+            if connection.read_tls(&mut packets)? == 0 {
+                return Err(Error::new(
+                    ErrorKind::ContextExpired,
+                    "the peer has closed the TLS session",
+                ));
+            }
+
+            let tls_state = connection
+                .process_new_packets()
+                .map_err(|err| Error::new(error_kind, err.to_string()))?;
+
+            let decrypted_data_len = plain_data.len();
+            plain_data.resize(decrypted_data_len + tls_state.plaintext_bytes_to_read(), 0);
+            connection.reader().read_exact(&mut plain_data[decrypted_data_len..])?;
+        }
+
+        Ok(plain_data)
+    }
+
+    /// Decrypts all the TLS packets of the input.
+    ///
+    /// The result is empty if the packets are messages of TLS itself, such as the session tickets of TLS 1.3.
+    /// If the last packet is not complete, it fails with [`ErrorKind::IncompleteMessage`] and consumes nothing,
+    /// so that the caller can come back with the same input and the rest of it.
+    pub(super) fn decrypt_all(&mut self, payload: &mut [u8]) -> Result<Vec<u8>> {
+        match self {
+            TlsConnection::Rustls(tls_connection) => {
+                let mut start = 0;
+                loop {
+                    match TlsConnection::find_tls_data_to_decrypt(tls_connection, &mut payload[start..])? {
+                        FindTlsPacketResult::TlsPacket(packet) => start += packet.len(),
+                        FindTlsPacketResult::Missing(_) => {
+                            return Err(Error::new(ErrorKind::IncompleteMessage, "Input token is too short"));
+                        }
+                    }
+                    if start == payload.len() {
+                        break;
+                    }
+                }
+
+                TlsConnection::read_packets(tls_connection, payload, ErrorKind::DecryptFailure)
             }
         }
     }
@@ -231,7 +304,12 @@ impl TlsConnection {
     // * extra.
     // See the [TlsTrafficParts] documentation for a more detailed explanation of those buffers.
     fn split_tls_traffic<'a>(connection: &Connection, payload: &'a mut [u8]) -> Result<TlsTrafficParts<'a>> {
-        let tls_packet_prefix_len = usize::from(TLS_PACKET_HEADER_LEN) + TLS_PACKET_SEQUENCE_NUMBER_LEN;
+        let sequence_number_len = if connection.protocol_version() == Some(ProtocolVersion::TLSv1_3) {
+            0
+        } else {
+            TLS_PACKET_SEQUENCE_NUMBER_LEN
+        };
+        let tls_packet_prefix_len = usize::from(TLS_PACKET_HEADER_LEN) + sequence_number_len;
 
         if payload.len() < tls_packet_prefix_len {
             return Err(Error::new(ErrorKind::InvalidToken, "Input TLS buffer is too short."));
@@ -278,10 +356,9 @@ impl TlsConnection {
         // Safe: payload length is checked above.
         let (header, rest) = payload.split_at_mut(tls_packet_prefix_len);
         // `encrypted_application_data_len` is a len of the encrypted data with the sequence number.
-        // But here we need the encrypted data *WITHOUT* a sequence number, so we subtract TLS_PACKET_SEQUENCE_NUMBER_LEN
+        // But here we need the encrypted data *WITHOUT* a sequence number, so we subtract the length of it
         // from the overall data length.
-        let (application_data, extra) =
-            rest.split_at_mut(encrypted_application_data_len - TLS_PACKET_SEQUENCE_NUMBER_LEN);
+        let (application_data, extra) = rest.split_at_mut(encrypted_application_data_len - sequence_number_len);
 
         Ok(TlsTrafficParts {
             header,
@@ -296,28 +373,14 @@ impl TlsConnection {
     pub(super) fn decrypt_tls<'a>(&mut self, payload: &'a mut [u8]) -> Result<DecryptionResult<'a>> {
         match self {
             TlsConnection::Rustls(tls_connection) => {
-                let mut tls_packet: &[u8] = match TlsConnection::find_tls_data_to_decrypt(tls_connection, payload)? {
+                let tls_packet = match TlsConnection::find_tls_data_to_decrypt(tls_connection, payload)? {
                     FindTlsPacketResult::TlsPacket(data) => data,
                     FindTlsPacketResult::Missing(needed_bytes_amount) => {
                         return Ok(DecryptionResult::IncompleteMessage(needed_bytes_amount));
                     }
                 };
 
-                let mut plain_data = Vec::with_capacity(tls_packet.len());
-
-                while !tls_packet.is_empty() {
-                    let _ = tls_connection.read_tls(&mut tls_packet)?;
-
-                    let tls_state = tls_connection
-                        .process_new_packets()
-                        .map_err(|err| Error::new(ErrorKind::DecryptFailure, err.to_string()))?;
-
-                    let decrypted_data_len = plain_data.len();
-                    plain_data.resize(decrypted_data_len + tls_state.plaintext_bytes_to_read(), 0);
-
-                    let mut reader = tls_connection.reader();
-                    let _plain_data_len = reader.read(&mut plain_data[decrypted_data_len..])?;
-                }
+                let plain_data = TlsConnection::read_packets(tls_connection, tls_packet, ErrorKind::DecryptFailure)?;
 
                 let TlsTrafficParts {
                     header,
@@ -353,21 +416,11 @@ impl TlsConnection {
         }
     }
 
-    pub(super) fn process_tls_packets(&mut self, mut input_token: &[u8]) -> Result<(usize, Vec<u8>)> {
+    /// Processes the TLS packets of the handshake.
+    pub(super) fn process_handshake(&mut self, packets: &[u8]) -> Result<()> {
         match self {
             TlsConnection::Rustls(tls_connection) => {
-                if !input_token.is_empty() {
-                    let _bytes_read = tls_connection.read_tls(&mut input_token)?;
-                }
-
-                let _io_status = tls_connection
-                    .process_new_packets()
-                    .map_err(|err| Error::new(ErrorKind::EncryptFailure, err.to_string()))?;
-
-                let mut tls_buffer = Vec::new();
-                let bytes_written = tls_connection.write_tls(&mut tls_buffer)?;
-
-                Ok((bytes_written, tls_buffer))
+                TlsConnection::read_packets(tls_connection, packets, ErrorKind::EncryptFailure).map(|_| ())
             }
         }
     }
