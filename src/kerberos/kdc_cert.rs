@@ -23,6 +23,11 @@ const KDC_PURPOSE: &str = "1.3.6.1.5.2.3.5";
 /// [KDC Certificate](https://www.rfc-editor.org/rfc/rfc4556.html#section-3.2.4)
 const KRB5_PRINCIPAL_NAME: &str = "1.3.6.1.5.2.2";
 
+/// The most certificates that a KDC reply can have besides the one of the KDC.
+///
+/// The limit bounds the work and the recursion of the search for a chain, because the reply is not trusted yet.
+const MAX_INTERMEDIATES: usize = 16;
+
 /// The KDC that the client asked for a ticket.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExpectedKdc<'a> {
@@ -211,20 +216,28 @@ fn verify_kdc_chain(
         })
         .collect::<Vec<_>>();
 
-    let mut used = vec![false; intermediates.len()];
+    if MAX_INTERMEDIATES < intermediates.len() {
+        return Err(Error::new(
+            ErrorKind::Pku2uCertFailure,
+            "KDC reply has too many certificates",
+        ));
+    }
 
-    verify_path(&kdc_cert, signer_der, &intermediates, &mut used, trust_anchors, now)
+    let mut visited = vec![false; intermediates.len()];
+
+    verify_path(&kdc_cert, signer_der, &intermediates, &mut visited, trust_anchors, now)
 }
 
-/// Searches for a path from `current` to one of the `trust_anchors`, backtracking over the candidates.
+/// Searches for a path from `current` to one of the `trust_anchors`.
 ///
-/// `current_der` is the encoding of `current`. Each intermediate is used at most once on a path,
-/// which bounds the path length and rules out loops.
+/// `current_der` is the encoding of `current`.
+/// Each intermediate is visited at most once in the whole search, which bounds its work and rules out loops.
+/// No path is missed, because whether an intermediate leads to an anchor does not depend on how it was reached.
 fn verify_path(
     current: &Certificate,
     current_der: &[u8],
     intermediates: &[(Certificate, &[u8])],
-    used: &mut [bool],
+    visited: &mut [bool],
     trust_anchors: &[Certificate],
     now: OffsetDateTime,
 ) -> Result<()> {
@@ -246,7 +259,7 @@ fn verify_path(
     }
 
     for (index, (intermediate, intermediate_der)) in intermediates.iter().enumerate() {
-        if used[index] || intermediate.tbs_certificate.subject != current.tbs_certificate.issuer {
+        if visited[index] || intermediate.tbs_certificate.subject != current.tbs_certificate.issuer {
             continue;
         }
 
@@ -257,11 +270,16 @@ fn verify_path(
             continue;
         }
 
-        used[index] = true;
-        let path = verify_path(intermediate, intermediate_der, intermediates, used, trust_anchors, now);
-        used[index] = false;
+        visited[index] = true;
 
-        match path {
+        match verify_path(
+            intermediate,
+            intermediate_der,
+            intermediates,
+            visited,
+            trust_anchors,
+            now,
+        ) {
             Ok(()) => return Ok(()),
             Err(path_error) => error = path_error,
         }
@@ -396,6 +414,9 @@ pub(crate) fn validate_content_type_attribute(signed_data: &SignedData) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+    use std::time::{Duration, Instant};
+
     use picky::key::PrivateKey;
     use picky::x509::Cert;
     use picky::x509::certificate::CertificateBuilder;
@@ -421,8 +442,8 @@ mod tests {
     use time::{Date, Month, OffsetDateTime};
 
     use super::{
-        ExpectedKdc, KDC_PURPOSE, KRB5_PRINCIPAL_NAME, check_kdc_certificate_subject, check_validity_period,
-        validate_kdc_certificate_chain,
+        ExpectedKdc, KDC_PURPOSE, KRB5_PRINCIPAL_NAME, MAX_INTERMEDIATES, check_kdc_certificate_subject,
+        check_validity_period, validate_kdc_certificate_chain,
     };
     use crate::ErrorKind;
 
@@ -669,6 +690,50 @@ mod tests {
         let kdc = issue(&renewed, "kdc", false, date(2026, 6), date(2028, 1));
 
         validate_in_2027(&[&kdc.ca, &expired.ca, &renewed.ca], &root.ca).unwrap();
+    }
+
+    /// Certificates of one CA, which all have its name and its key, so that each one is a valid issuer of the others.
+    fn same_ca_several_times(ca: &Pki, count: usize) -> Vec<Cert> {
+        (0..count)
+            .map(|_| {
+                issue_with_key(
+                    ca,
+                    ca.ca_key.clone(),
+                    "Test Intermediate",
+                    true,
+                    date(2026, 1),
+                    date(2030, 1),
+                )
+                .ca
+            })
+            .collect()
+    }
+
+    // oracle: mutant the search visits every certificate once, and not every order of the certificates
+    #[test]
+    fn search_among_intermediates_that_issue_each_other_ends() {
+        let intermediate = root_ca("Test Intermediate");
+        let kdc = issue(&intermediate, "kdc", false, date(2026, 6), date(2028, 1));
+        let intermediates = same_ca_several_times(&intermediate, 9);
+        let certificates = iter::once(&kdc.ca).chain(&intermediates).collect::<Vec<_>>();
+        let start = Instant::now();
+
+        let error = validate_in_2027(&certificates, &root_ca("Test Root").ca).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::Pku2uCertFailure);
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    // oracle: mutant the work of the client does not grow with the number of certificates that the KDC sends
+    #[test]
+    fn reply_with_too_many_certificates_is_rejected() {
+        let root = root_ca("Test Intermediate");
+        let kdc = issue(&root, "kdc", false, date(2026, 6), date(2028, 1));
+        let intermediates = same_ca_several_times(&root, MAX_INTERMEDIATES + 1);
+        let certificates = iter::once(&kdc.ca).chain(&intermediates).collect::<Vec<_>>();
+
+        validate_in_2027(&certificates[..=MAX_INTERMEDIATES], &root.ca).unwrap();
+        validate_in_2027(&certificates, &root.ca).unwrap_err();
     }
 
     #[test]
