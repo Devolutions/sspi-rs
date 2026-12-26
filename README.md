@@ -2,7 +2,7 @@
 
 [![](https://docs.rs/sspi/badge.svg)](https://docs.rs/sspi/) [![](https://img.shields.io/crates/v/sspi)](https://crates.io/crates/sspi)
 
-**sspi-rs** is a Rust implementation of [Security Support Provider Interface (SSPI)](https://docs.microsoft.com/en-us/windows/win32/rpc/security-support-provider-interface-sspi-). It ships with platform-independent implementations of [Security Support Providers (SSP)](https://docs.microsoft.com/en-us/windows/win32/rpc/security-support-providers-ssps-), and is able to utilize native Microsoft libraries when ran under Windows.
+**sspi-rs** is a Rust implementation of [Security Support Provider Interface (SSPI)](https://docs.microsoft.com/en-us/windows/win32/rpc/security-support-provider-interface-sspi-). It ships with platform-independent implementations of [Security Support Providers (SSP)](https://docs.microsoft.com/en-us/windows/win32/rpc/security-support-providers-ssps-).
 
 The purpose of sspi-rs is to clean the original interface from cluttering and provide users with Rust-friendly SSPs for execution under *nix or any other platform that is able to compile Rust.
 
@@ -66,13 +66,6 @@ fn main() {
     // ... exchange your token in output buffer with the server and repeat the process until either server is satisfied or an error is thrown
 }
 
-```
-
-Example of acquiring an SSP provided by Windows:
-```Rust
-let mut negotiate = SecurityPackage::from_package_type(
-    SecurityPackageType::Other(String::from("Negotiate"))
-);
 ```
 
 ## CredSSP delegation modes
